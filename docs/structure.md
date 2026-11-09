@@ -4,8 +4,35 @@
 
 | Path | Purpose |
 |------|---------|
-| `src/main.rs` | binary entry point |
-| `tests/cli.rs` | smoke test for the binary |
+| `src/main.rs` | the CLI: `serve`, `login`, `accounts`, `refresh`, `welfare` |
+| `src/lib.rs` | crate root: module list, re-exports, extension-point notes |
+| `src/config.rs` | environment-first settings with an optional `config.json` |
+| `src/error.rs` | the error type and its OpenAI / Anthropic mappings |
+| `src/realm.rs` | the two regions, their endpoints and the pinnable China base |
+| `src/identity.rs` | the desktop / VSCode / CLI outbound header families |
+| `src/account.rs` | the credential model, JWT claims, header sets |
+| `src/store.rs` | one JSON file per account under `accounts/` |
+| `src/pool.rs` | selection, cooldowns and in-flight slots |
+| `src/http.rs` | the shared `reqwest` client and JSON helpers |
+| `src/auth.rs` | device-code login and token rotation |
+| `src/catalog.rs` | the model catalogue and its bundled fallback |
+| `src/upstream/mod.rs` | the `ChatChannel` trait — the vendor seam |
+| `src/upstream/body.rs` | outbound body building and sanitisation |
+| `src/upstream/open.rs` | the `WorkBuddy` channel with account failover |
+| `src/upstream/sse.rs` | frame reading and the non-streaming fold |
+| `src/api/mod.rs` | router, shared state, client-facing error mapping |
+| `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
+| `src/api/claude.rs` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+| `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
+| `src/api/stream.rs` | the two client-facing SSE converters |
+| `src/api/session.rs` | session-key extraction and derivation |
+| `src/welfare/mod.rs` | the cycle runner |
+| `src/welfare/tasks.rs` | the task catalogue and its calls |
+| `src/welfare/events.rs` | the event payloads that light a task |
+| `src/welfare/routines.rs` | check-in, activity, travel, box, butler |
+| `src/scheduler.rs` | the background loop and its hour windows |
+| `tests/cli.rs` | binary smoke tests |
+| `tests/api.rs` | router tests over a stub upstream channel |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |
@@ -35,5 +62,6 @@
 | `.editorconfig` | cross-editor formatting basics |
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
 | `docs/` | modular documentation (this directory) |
+| `accounts/` | runtime credentials and `config.json` — git-ignored |
 
-See also: [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)
+See also: [Architecture](architecture.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)

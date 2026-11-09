@@ -12,13 +12,18 @@
 登录、每日福利自动领取，以及 OpenAI / Claude Messages 兼容端点。本项目仅用于
 协议学习与个人自用，请使用自己拥有的账号，不要使用主账号。
 
-## 当前状态
+## 范围
 
-crate 正在逐提交搭建。[CHANGELOG.md](CHANGELOG.md) 的 `## [Unreleased]`
-记录已经落地的内容；下面是目标范围。参考项目里的看板、多 API Key 权限分发、
-媒体生成、CodeArts 出口与更新检查都不在本次范围内。
+已实现：设备流账号登录（含刷新令牌轮换）、每日福利周期（签到、活跃上报、成长
+任务、猫猫旅行、Buddy 盲盒、连登管家），以及流式与非流式都支持的 OpenAI /
+Claude 兼容端点。
 
-目标范围：
+刻意未实现：看板、多 API Key 权限分发、媒体生成、CodeArts 出口、用量流水与
+更新检查。[`ChatChannel`](src/upstream/mod.rs) 接缝与声明式任务目录的存在，
+正是为了让这些后续能加进来而不用重构现有代码——详见
+[架构](docs/architecture.zh.md)。
+
+本工程做的事：
 
 - **账号登录** —— 对接 workbuddy.cn 插件端点的设备流 OAuth，支持刷新令牌
   轮换，凭证以 JSON 文件落盘。
@@ -62,10 +67,11 @@ just check
 just image
 ```
 
-`serve` 运行期间，在另一个终端登录账号：
+登录账号，然后启动网关：
 
 ```bash
 cargo run -- login --realm cn     # 打印授权 URL，然后轮询
+cargo run -- accounts             # 列出已存账号及其是否可用
 cargo run -- welfare              # 手动跑一轮福利
 ```
 
@@ -73,6 +79,7 @@ cargo run -- welfare              # 手动跑一轮福利
 
 | 文档 | 内容 |
 |------|------|
+| [docs/architecture.zh.md](docs/architecture.zh.md) | 模块布局、请求流转、扩展点、配置 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |
 | [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 及其级别、豁免规则 |
@@ -89,8 +96,9 @@ cargo run -- welfare              # 手动跑一轮福利
 
 ## 配置
 
-每个设置都有对应的环境变量；凭证在运行时写入 `accounts/`，永不提交。
-`docs/structure.zh.md` 列出源码布局。
+每个设置都有 `WB_` 前缀的环境变量和默认值，裸跑 `serve` 不需要配置文件。凭证在
+运行时写入 `accounts/`，永不提交。完整表格见
+[架构](docs/architecture.zh.md)。
 
 ## 贡献
 

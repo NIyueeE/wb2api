@@ -1,0 +1,129 @@
+# 架构
+
+> [English](architecture.md) | 简体中文
+
+本页说明 `wb2api` 是怎么拼起来的：每个模块负责什么、一次请求怎么流过它们、
+以及新行为从哪里接进去。
+
+## 请求的形状
+
+```
+client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶ workbuddy.cn
+                  │                     │
+                  │                     └─ pool（账号选择）
+                  │                     └─ identity（出站头族）
+                  │                     └─ sse（帧解析）
+                  │
+                  └─ api::translate（Anthropic ⇄ Chat Completions）
+                  └─ api::stream（面向客户端的 SSE 帧）
+```
+
+请求永远到不了某个具体上游：[`api`](../src/api/mod.rs) 只持有
+`Arc<dyn ChatChannel>` 并调用 [`upstream::ChatChannel::chat`]。`WorkBuddy`
+实现从池里租一个账号、组出站头、发送请求体，然后交回一串 SSE 行。API 层再把
+这个流折叠成一个 JSON 对象，或者逐帧转换成客户端要的形状。
+
+## 模块职责
+
+| 模块 | 负责 |
+|------|------|
+| `config` | 设置：环境变量优先，可选 `config.json` |
+| `error` | 错误类型及其 OpenAI / Anthropic 错误体映射 |
+| `realm` | 两个区域及其端点，含可固定的国内版 base |
+| `identity` | 桌面端 / VSCode / CLI 三套出站头族 |
+| `account` | 凭证模型、JWT 声明读取、出站头集 |
+| `store` | `accounts/` 下每个账号一个 JSON 文件 |
+| `pool` | 选择、冷却与在飞名额 |
+| `http` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
+| `auth` | 设备流登录与令牌轮换 |
+| `catalog` | `GET /v1/models` 背后的模型目录 |
+| `upstream` | 对话通道：请求体构造、故障转移、SSE 折叠 |
+| `api` | 路由、共享状态、面向客户端的错误映射 |
+| `welfare` | 每日福利周期及其各例行 |
+| `scheduler` | 驱动 `welfare` 的后台循环 |
+
+## 扩展点
+
+三个接缝承担了大部分后续工作：
+
+1. **新的上游出口。** 实现 [`upstream::ChatChannel`] 并交给
+   [`api::AppState::new`]。路由一行都不用改——API 层从不指名具体通道。同一模块
+   里的 `FailingChannel` 就是最小实现的可参照例子。
+
+2. **新区域或新身份。** [`realm::Realm`] 与 [`identity::Product`] 是封闭枚举，
+   背后是数据表（`_ENDPOINTS`、UA 与版本常量）。新区域就是表里加一行，再在每个
+   行为不同的方法里加一个 match 分支。
+
+3. **新成长任务。** 在 [`welfare::tasks::TASK_SPECS`] 里加一行；如果需要新的
+   事件形状，就在 [`welfare::events::build_events`] 里加一个分支。其余由 runner
+   下一轮自动接上。
+
+## 配置
+
+每个设置都有 `WB_` 前缀的环境变量和默认值，所以裸跑 `wb2api serve` 不需要任何
+配置文件。
+
+| 变量 | 默认值 | 含义 |
+|------|--------|------|
+| `WB_HOST` | `127.0.0.1` | 服务绑定的网卡 |
+| `WB_PORT` | `8788` | 服务绑定的端口 |
+| `WB_ACCOUNTS_DIR` | `accounts` | 凭证文件所在目录 |
+| `WB_API_KEYS` | *(空)* | 逗号分隔的 bearer 令牌；为空表示不鉴权 |
+| `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | 国内版对话主机 |
+| `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数 |
+| `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | 请求等待空闲账号名额的时长 |
+| `WB_WELFARE_ENABLED` | `true` | 后台循环是否运行 |
+| `WB_WELFARE_GAP_SECS` | `1.0` | 两次福利调用之间的间隔 |
+| `WB_MODELS_CACHE_TTL_SECS` | `300` | 拉到的目录缓存多久 |
+| `WB_CHECKIN_HOURS` | `0,8` | 允许签到的本地小时 |
+| `WB_TRAVEL_HOURS` | `1,9` | 允许旅行例行的本地小时 |
+| `WB_KEEPALIVE_HOURS` | `2` | 允许刷新令牌的本地小时 |
+| `WB_CAT_HOURS` | `1` | 允许夜猫子任务的本地小时 |
+
+`RUST_LOG` 控制 tracing 过滤器，默认 `wb2api=info,warn`。
+
+账号目录下可选的 `config.json` 先读，环境变量覆盖在它上面——密钥留在环境里，
+偏好留在文件里。未知键会被忽略，所以旧文件对新二进制照样可用。
+
+## 凭证文件
+
+每个账号一个 JSON 文件，名为 `<uid>.json`，用官方桌面客户端写出的 camelCase
+形状：
+
+```json
+{
+  "uid": "1234567890",
+  "nickname": "example",
+  "realm": "cn",
+  "product": "workbuddy",
+  "domain": "copilot.tencent.com",
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresAt": 1794320274,
+  "source": "oauth",
+  "enabled": true
+}
+```
+
+`realm` 取 `cn` 或 `intl`；`product` 取 `workbuddy`、`vscode` 或 `cli`。解析不了
+的文件只会带着警告被跳过，不会让网关起不来；目录本身已被 git 忽略。
+
+## 失败策略
+
+| 情况 | 报成 |
+|------|------|
+| 没有账号能服务该区域 | `503` / Anthropic `overloaded_error`，并逐账号说明原因 |
+| 上游返回非成功 | 原样透传上游状态码，响应体截到 600 字符 |
+| `401` | 先刷新一次令牌并用同一账号重试，之后才换号 |
+| 本机没有网络通路 | `503` 并提示检查本机网络，且**不**停放账号 |
+| 所有账号都忙 | 等 `WB_ACCOUNT_SLOT_WAIT_SECS` 后报 `503` |
+| 流在body中间断掉 | 客户端收到终止错误帧；一个字都没吐过的流会在同一账号上重试一次 |
+
+失败账号会被停放 60 秒并记下原因，下一个请求因此跳过它，`wb2api accounts`
+也能看到为什么。
+
+## 刻意没做的部分
+
+参考实现里的看板、多 Key 权限分发、媒体生成、CodeArts 出口、用量流水与更新
+检查都没有实现。[`upstream::ChatChannel`] 接缝与声明式任务目录的存在，正是为了
+让这些后续能加进来，而不用重构现在已经有的东西。

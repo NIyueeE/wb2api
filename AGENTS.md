@@ -281,10 +281,11 @@ code-level.**
 
 | Question | Where |
 |----------|-------|
-| How to derive and rename a new project | docs/using-this-template.md |
+| How this project was derived, and how to derive further | docs/using-this-template.md |
 | What each gate runs, how to handle a block | docs/checks.md |
 | Lint levels and waiver rules | docs/lint-policy.md |
 | Release mechanics, test builds | docs/release.md |
+| Module layout, request flow, extension points, configuration | docs/architecture.md |
 | What every file in this repo is for | docs/structure.md |
 | Current working state, decisions, open threads | HANDOFF.md |
 

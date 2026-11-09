@@ -1,0 +1,136 @@
+# Architecture
+
+> English | [简体中文](architecture.zh.md)
+
+This page describes how `wb2api` is put together: what each module owns, how a
+request travels through them, and where a new behaviour plugs in.
+
+## The shape of a request
+
+```
+client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶ workbuddy.cn
+                  │                     │
+                  │                     └─ pool (account selection)
+                  │                     └─ identity (outbound headers)
+                  │                     └─ sse (frame parsing)
+                  │
+                  └─ api::translate (Anthropic ⇄ Chat Completions)
+                  └─ api::stream (client-facing SSE frames)
+```
+
+A request never reaches a concrete upstream: [`api`](../src/api/mod.rs) holds an
+`Arc<dyn ChatChannel>` and calls [`upstream::ChatChannel::chat`]. The
+`WorkBuddy` implementation leases an account from the pool, builds the outbound
+headers, sends the body, and hands back a stream of SSE lines. The API layer
+then either folds that stream into one JSON object or converts it frame by frame
+into what the client asked for.
+
+## Module responsibilities
+
+| Module | Owns |
+|--------|------|
+| `config` | settings, resolved from the environment with an optional `config.json` |
+| `error` | the error type and its OpenAI / Anthropic body mappings |
+| `realm` | the two regions and their endpoints, including the pinnable China base |
+| `identity` | the desktop / VSCode / CLI outbound header families |
+| `account` | the credential model, JWT claim reading, header sets |
+| `store` | one JSON file per account under `accounts/` |
+| `pool` | selection, cooldowns and in-flight slots |
+| `http` | the shared `reqwest` client and JSON helpers |
+| `auth` | device-code login and token rotation |
+| `catalog` | the model catalogue behind `GET /v1/models` |
+| `upstream` | the chat channel: body building, failover, SSE folding |
+| `api` | the router, the shared state, the client-facing error mapping |
+| `welfare` | the daily cycle and its routines |
+| `scheduler` | the background loop that drives `welfare` |
+
+## Extension points
+
+Three seams carry most future work:
+
+1. **A new upstream exit.** Implement [`upstream::ChatChannel`] and hand it to
+   [`api::AppState::new`]. No route changes: the API layer never names a
+   concrete channel. `FailingChannel` in the same module is a worked example of
+   the smallest possible implementation.
+
+2. **A new region or identity.** [`realm::Realm`] and [`identity::Product`] are
+   closed enums backed by data tables (`_ENDPOINTS`, the UA and version
+   constants). A new region is one table row plus one match arm per method that
+   differs.
+
+3. **A new growth task.** Add a row to [`welfare::tasks::TASK_SPECS`] and, if it
+   needs a new event shape, one arm in [`welfare::events::build_events`]. The
+   runner picks the rest up on its next cycle.
+
+## Configuration
+
+Every setting has a `WB_`-prefixed environment variable and a default, so a bare
+`wb2api serve` works with no configuration file at all.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `WB_HOST` | `127.0.0.1` | the interface the server binds |
+| `WB_PORT` | `8788` | the port the server binds |
+| `WB_ACCOUNTS_DIR` | `accounts` | where credential files live |
+| `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens; empty means open |
+| `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
+| `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
+| `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
+| `WB_WELFARE_ENABLED` | `true` | whether the background loop runs |
+| `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
+| `WB_MODELS_CACHE_TTL_SECS` | `300` | how long a fetched catalogue stays fresh |
+| `WB_CHECKIN_HOURS` | `0,8` | local hours the check-in may run |
+| `WB_TRAVEL_HOURS` | `1,9` | local hours the travel routine may run |
+| `WB_KEEPALIVE_HOURS` | `2` | local hours the token refresh may run |
+| `WB_CAT_HOURS` | `1` | local hours the night-owl task may run |
+
+`RUST_LOG` controls the tracing filter and defaults to `wb2api=info,warn`.
+
+An optional `config.json` inside the accounts directory is read first and the
+environment wins on top, which keeps secrets in the environment and preferences
+in the file. Unknown keys are ignored so an older file keeps working.
+
+## Credential files
+
+One JSON file per account, named `<uid>.json`, with the camelCase shape the
+official desktop client writes:
+
+```json
+{
+  "uid": "1234567890",
+  "nickname": "example",
+  "realm": "cn",
+  "product": "workbuddy",
+  "domain": "copilot.tencent.com",
+  "accessToken": "…",
+  "refreshToken": "…",
+  "expiresAt": 1794320274,
+  "source": "oauth",
+  "enabled": true
+}
+```
+
+`realm` is `cn` or `intl`; `product` is `workbuddy`, `vscode` or `cli`. A file
+that cannot be parsed is skipped with a warning rather than stopping the
+gateway, and the directory itself is git-ignored.
+
+## Failure policy
+
+| Situation | Reported as |
+|-----------|-------------|
+| No account can serve the region | `503` / Anthropic `overloaded_error`, naming the reason per account |
+| Upstream answers non-success | the upstream's own status, with the body trimmed to 600 characters |
+| A `401` | the token is refreshed once and the same account retried, before rotating away |
+| The host has no network path | `503` with a "check this machine's network" message, and the account is **not** parked |
+| Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` |
+| The stream dies mid-body | the client gets a terminal error frame; a stream that emitted nothing is retried once on the same account |
+
+A failed account is parked for 60 seconds and its reason recorded, so the next
+request skips it and the CLI's `accounts` listing says why.
+
+## What is deliberately absent
+
+The dashboard, multi-key permissions, media generation, the CodeArts exit, the
+usage ledger and the update checker of the reference implementation are not
+implemented. The [`upstream::ChatChannel`] seam and the declarative task
+catalogue exist so those can be added without reshaping what is here.

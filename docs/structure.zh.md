@@ -4,36 +4,64 @@
 
 | 路径 | 用途 |
 |------|------|
-| `src/main.rs` | 二进制入口 |
+| `src/main.rs` | CLI：`serve`、`login`、`accounts`、`refresh`、`welfare` |
+| `src/lib.rs` | crate 根：模块清单、再导出、扩展点说明 |
+| `src/config.rs` | 环境变量优先的设置，可选 `config.json` |
+| `src/error.rs` | 错误类型及其 OpenAI / Anthropic 映射 |
+| `src/realm.rs` | 两个区域、它们的端点，以及可固定的国内版 base |
+| `src/identity.rs` | 桌面端 / VSCode / CLI 三套出站头族 |
+| `src/account.rs` | 凭证模型、JWT 声明、出站头集 |
+| `src/store.rs` | `accounts/` 下每个账号一个 JSON 文件 |
+| `src/pool.rs` | 选择、冷却与在飞名额 |
+| `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
+| `src/auth.rs` | 设备流登录与令牌轮换 |
+| `src/catalog.rs` | 模型目录及其内置兜底快照 |
+| `src/upstream/mod.rs` | `ChatChannel` trait——厂商接缝 |
+| `src/upstream/body.rs` | 出站请求体构造与净化 |
+| `src/upstream/open.rs` | 带账号故障转移的 `WorkBuddy` 通道 |
+| `src/upstream/sse.rs` | 帧读取与非流式折叠 |
+| `src/api/mod.rs` | 路由、共享状态、面向客户端的错误映射 |
+| `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
+| `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
+| `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
+| `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
+| `src/api/session.rs` | 会话键的提取与派生 |
+| `src/welfare/mod.rs` | 周期 runner |
+| `src/welfare/tasks.rs` | 任务目录及其调用 |
+| `src/welfare/events.rs` | 点亮任务的事件 payload |
+| `src/welfare/routines.rs` | 签到、活跃、旅行、盲盒、连登管家 |
+| `src/scheduler.rs` | 后台循环及其小时窗口 |
 | `tests/cli.rs` | 二进制冒烟测试 |
-| `Cargo.toml` | 清单:严格 `[lints]`、调优后的 release profile、包元数据 |
-| `Cargo.lock` | 入库提交(二进制模板惯例) |
+| `tests/api.rs` | 基于桩上游通道的路由测试 |
+| `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |
+| `Cargo.lock` | 已提交（二进制工程的模板约定） |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt 组件 |
-| `justfile` | `just setup`(hook + 工具)/ `fmt` / `test` / `check`(本地 hook)/ `verify`(CI/发布确定性门)/ `build-release` / `image`(静态 musl + GHCR smoke test)/ `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
-| `deny.toml` | cargo-deny 策略:许可证 / 禁用项 / 通告 / 来源 |
-| `githooks/pre-commit` | 快门:fmt、secrets、machete、docs、clippy;仅文档改动走两门路径 |
-| `githooks/pre-push` | 重门:audit、deny、test;仅文档推送走文档门;`v*` 标签推送先跑发布审查 |
-| `githooks/pre-tag` | 轻量发布审查:标签↔版本、`Cargo.lock`、changelog 形态、干净树 / 标签不存在、人工清单 |
-| `githooks/docs-only` | 改动集分类器:全部是文档路径 → 两门路径;CI 调用同一个脚本 |
-| `githooks/check-docs` | 文档与代码对齐门:双向命令、lint、recipe、镜像、CI/发布接线 |
-| `githooks/check-secrets` | 暂存区密钥扫描,或在 CI 中扫描 commit range |
-| `.github/actions/rust-setup/action.yml` | composite setup:Rust 工具链、缓存、cargo 工具、可选 `just` |
-| `.github/actions/rust-gates/action.yml` | composite gates:`just verify` / `build-release` / `deps` / `image` |
-| `.github/targets.json` | release 与 test-build 的目标矩阵:Linux x86_64/arm64、macOS arm64/x86_64、Windows x86_64 |
-| `.github/workflows/ci.yml` | CI:分类;diff 密钥扫描;共享 Rust gates;macOS/Windows 测试;actionlint/shellcheck/check-docs 自测;始终存在的 `full check chain` 门 |
-| `.github/workflows/release.yml` | 打 `v*` 标签 → preflight → draft release + 五份归档/校验和 + SBOM + attestations + GHCR 镜像 → 受保护的发布 |
-| `.github/workflows/test-build.yml` | 从共享目标配置手动为任意 commit 构建测试产物 |
-| `.github/workflows/security.yml` | 每周/手动 `cargo audit` + `cargo deny`;建议性 `cargo outdated` |
-| `.github/dependabot.yml` | 每周分组升级 actions + cargo 依赖 |
-| `AGENTS.md` | AI 编码代理(以及人类)的守则 |
-| `CONTRIBUTING.md` | 贡献指南 |
+| `justfile` | `just setup`（hooks + 工具）/ `fmt` / `test` / `check`（本地 hooks）/ `verify`（CI/发布确定性门禁）/ `build-release` / `image`（静态 musl + GHCR 冒烟）/ `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
+| `deny.toml` | cargo-deny 策略：许可证 / 禁用 / 公告 / 来源 |
+| `githooks/pre-commit` | 快检：fmt、secrets、machete、docs、clippy；docs-only 改动走两门路径 |
+| `githooks/pre-push` | 重检：audit、deny、test；docs-only 推送走 docs 门；推 `v*` tag 先跑发布评审 |
+| `githooks/pre-tag` | 轻量发布评审：tag↔版本、`Cargo.lock`、changelog 形状、干净工作树 / tag 不存在、建议清单 |
+| `githooks/docs-only` | 变更集分类器：全是 docs 路径 → 两门路径；CI 调用同一脚本 |
+| `githooks/check-docs` | docs ↔ code 对齐门：双向命令、lint、recipe、镜像、CI/发布接线 |
+| `githooks/check-secrets` | 对暂存变更（或 CI 里的提交区间）做密钥扫描 |
+| `.github/actions/rust-setup/action.yml` | 复合 setup：Rust 工具链、缓存、cargo 工具、可选 `just` |
+| `.github/actions/rust-gates/action.yml` | 复合门禁：`just verify` / `build-release` / `deps` / `image` |
+| `.github/targets.json` | 发布与 test-build 目标矩阵：Linux x86_64/arm64、macOS arm64/x86_64、Windows x86_64 |
+| `.github/workflows/ci.yml` | CI：分类；diff 密钥扫描；共享 Rust 门禁；macOS/Windows 测试；actionlint/shellcheck/check-docs 自测；常驻的 `full check chain` 门 |
+| `.github/workflows/release.yml` | 推 tag（`v*`）→ 预检 → 草稿 release + 五个归档/校验和 + SBOM + 构建证明 + GHCR 镜像 → 受保护发布 |
+| `.github/workflows/test-build.yml` | 从共享目标配置手动发起的逐提交测试构建 |
+| `.github/workflows/security.yml` | 每周/手动 `cargo audit` + `cargo deny`；建议性 `cargo outdated` |
+| `.github/dependabot.yml` | 每周分组的 actions + cargo 依赖更新 |
+| `AGENTS.md` | AI 编码智能体（以及人类）的规则 |
+| `CONTRIBUTING.md` | 如何贡献 |
 | `SECURITY.md` | 漏洞报告政策 |
-| `LICENSE`(+ `LICENSE-MIT` / `LICENSE-APACHE`)| MIT OR Apache-2.0 |
-| `Containerfile` | scratch 镜像;`BIN` build arg 由 `just image` 传入 |
-| `.dockerignore` | 镜像构建上下文:只含二进制和 `Containerfile` |
-| `tests/check-docs.sh` | 自测:坏掉的文档镜像必须失败 |
-| `.editorconfig` | 跨编辑器基础格式约定 |
-| `.agents/skills/` | 项目级 skill 根目录:每个 `<name>/SKILL.md`(或 `<name>.md`)会被本仓库会话发现;`.gitkeep` 用于跟踪空目录 |
-| `docs/` | 模块化文档(本目录) |
+| `LICENSE`（+ `LICENSE-MIT` / `LICENSE-APACHE`） | MIT OR Apache-2.0 |
+| `Containerfile` | scratch 镜像；`BIN` 构建参数来自 `just image` |
+| `.dockerignore` | 镜像构建上下文：只有二进制与 `Containerfile` |
+| `tests/check-docs.sh` | 自测：镜像坏掉必须失败 |
+| `.editorconfig` | 跨编辑器格式化基础 |
+| `.agents/skills/` | 项目级 skill 根：每个 `<name>/SKILL.md`（或 `<name>.md`）会被本仓库的会话发现；`.gitkeep` 让空目录被跟踪 |
+| `docs/` | 模块化文档（本目录） |
+| `accounts/` | 运行时凭证与 `config.json`——已被 git 忽略 |
 
-延伸阅读:[检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)
+另见：[架构](architecture.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)

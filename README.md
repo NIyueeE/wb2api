@@ -13,14 +13,20 @@ in Rust: device-code account login, automated daily welfare claiming, and
 OpenAI / Claude Messages compatible endpoints. It is a learning and personal-use
 project; run it against an account you own, never a primary one.
 
-## Status
+## Scope
 
-The crate is being built up commit by commit. [CHANGELOG.md](CHANGELOG.md)
-records what has landed so far under `## [Unreleased]`; the roadmap below is the
-target scope. The dashboard, multi-key permissions, media generation, CodeArts
-exit and update checker of the reference project are deliberately out of scope.
+Implemented: device-code account login with refresh-token rotation, the daily
+welfare cycle (check-in, activity reporting, growth tasks, cat travel, buddy
+boxes, the streak butler), and the OpenAI- and Claude-compatible endpoints with
+streaming and non-streaming responses.
 
-Target scope:
+Not implemented, and deliberately so: the dashboard, multi-key permissions,
+media generation, the CodeArts exit, the usage ledger and the update checker.
+The [`ChatChannel`](src/upstream/mod.rs) seam and the declarative task catalogue
+exist so those can be added without reshaping what is here — see
+[Architecture](docs/architecture.md).
+
+What the crate does:
 
 - **Account login** — device-code OAuth against the workbuddy.cn plugin
   endpoints, with refresh-token rotation and JSON credential files on disk.
@@ -67,10 +73,11 @@ just check
 just image
 ```
 
-Log an account in from another terminal while `serve` is running:
+Log an account in, then start the gateway:
 
 ```bash
 cargo run -- login --realm cn     # prints an authorization URL, then polls
+cargo run -- accounts             # list what is stored and whether it is ready
 cargo run -- welfare              # run one welfare cycle by hand
 ```
 
@@ -78,6 +85,7 @@ cargo run -- welfare              # run one welfare cycle by hand
 
 | Document | Content |
 |----------|---------|
+| [docs/architecture.md](docs/architecture.md) | module layout, request flow, extension points, configuration |
 | [docs/using-this-template.md](docs/using-this-template.md) | where this project came from, and how to derive further |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |
 | [docs/lint-policy.md](docs/lint-policy.md) | every lint and its level, waiver rules |
@@ -94,9 +102,10 @@ is mirrored too. Repository meta files (`AGENTS.md`, `HANDOFF.md`,
 
 ## Configuration
 
-Every setting has an environment variable; credentials are written to
-`accounts/` at runtime and never committed. `docs/structure.md` lists the
-source layout.
+Every setting has a `WB_`-prefixed environment variable and a default, so a bare
+`serve` works with no configuration file. Credentials are written to `accounts/`
+at runtime and never committed. The full table is in
+[Architecture](docs/architecture.md).
 
 ## Contributing
 
