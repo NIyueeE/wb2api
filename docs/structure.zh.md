@@ -15,6 +15,8 @@
 | `src/pool.rs` | 选择、冷却与在飞名额 |
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
+| `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
+| `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
 | `src/upstream/mod.rs` | `ChatChannel` trait——厂商接缝 |
 | `src/upstream/body.rs` | 出站请求体构造与净化 |

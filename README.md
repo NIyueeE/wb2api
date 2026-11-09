@@ -40,7 +40,8 @@ What the crate does:
   `POST /v1/messages` (plus `count_tokens`), streaming and non-streaming,
   backed by an account pool with failover.
 - **Operator routes** — `/admin/*` manages the pool live: import, list,
-  enable/disable, retire and refresh accounts without restarting the process.
+  enable/disable, retire and refresh accounts without restarting the process,
+  behind a password that the first start mints and prints once.
 
 ## Features
 
@@ -85,24 +86,30 @@ running a welfare cycle — is an HTTP route on it rather than a one-shot comman
 the loopback interface.
 
 ```bash
+# the first start mints an admin password and prints it once; exchange it for a
+# session token
+curl -s -X POST localhost:8788/admin/session \
+  -H 'Content-Type: application/json' -d '{"password":"…"}'
+
 # sign an account in: the answer carries the URL a human has to open
 curl -s -X POST localhost:8788/admin/login \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"realm":"cn"}'
 
 # then poll the state it returned, and the account is in the rotation
-curl -s -H 'Authorization: Bearer admin-key' localhost:8788/admin/login/<state>
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/login/<state>
 
 # or import a credential exported from the desktop client, with no restart
 curl -s -X POST localhost:8788/admin/accounts \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d @credential.json
 ```
 
-[Usage](docs/usage.md) walks the whole operator path: the admin routes, the two
-key sets that guard the two halves of the surface, how `/v1/models` picks between
-the upstream's per-agent model lists, a worked example per route family, and what
-the account queue does when a credential fails.
+[Usage](docs/usage.md) walks the whole operator path: the initial password and
+the sessions it mints, the admin routes, the two key sets that guard the two
+halves of the surface, how `/v1/models` picks between the upstream's per-agent
+model lists, a worked example per route family, and what the account queue does
+when a credential fails.
 
 ## Documentation
 

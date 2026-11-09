@@ -19,7 +19,7 @@ wb2api serve --host 0.0.0.0 --port 9000
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
 wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
-wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close it
+wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys
 ```
 
 `--host` 和 `--port`（或 `WB_HOST` / `WB_PORT`）决定监听位置；默认是回环地址，
@@ -30,24 +30,96 @@ wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close
 | 变量 | 守什么 |
 |------|--------|
 | `WB_API_KEYS` | LLM 路由（`/v1/*`） |
-| `WB_ADMIN_KEYS` | 运维路由（`/admin/*`）；为空则回退到 `WB_API_KEYS` |
+| `WB_ADMIN_KEYS` | 运维路由（`/admin/*`），给没法跑登录的自动化用 |
 
 ```bash
 WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 ```
 
-不设 `WB_ADMIN_KEYS` 时 API 密钥也能开管理路由，所以单密钥部署只有一个值要轮
-换。两套都不设时两半都敞开——回环绑定没问题，公网绑定绝对不行。两套都设了之后
-彼此不能替代：聊天密钥管不了账号，管理密钥也花不掉一次聊天。
+API 密钥永远开不了管理路由，管理密钥也永远开不了聊天：两半的爆炸半径不同——
+一半花的是一次对话，另一半能导入和退役账号。两套都不设时，LLM 路由是敞开的
+（回环绑定没问题，公网绑定绝对不行），而管理路由是关着的——这正是下一节要讲的
+事。
 
 `Ctrl-C` 会干净地关停：HTTP 服务排空，福利循环取消，进程打印
 `wb2api: stopped`。
+
+## 登录
+
+全新安装既没有密钥也没有密码，所以第一次启动会生成一个：
+
+```
+wb2api: no admin password was set, so one was generated. It is shown once:
+wb2api:   951737ec04b24a4ebf2a016ae730edd0
+wb2api: sign in with POST /admin/session {"password":"…"}, then change it with POST /admin/password
+```
+
+它是随机的（122 bit），只打印一次，落盘时只有 PBKDF2-HMAC-SHA256 摘要——
+600,000 轮、每个密码独立盐值，永远不存明文。参考实现给的是一个默认口令
+`admin`；端口映射出去的服务上一个众所周知的凭证不叫管控，所以本网关没有默认
+口令。
+
+拿它换一个会话令牌：
+
+```bash
+curl -s -X POST localhost:8788/admin/session \
+  -H 'Content-Type: application/json' -d '{"password":"…"}'
+```
+
+```json
+{"token":"f2cd407ca5a94115…","expiresInSecs":43200,"mustChange":true}
+```
+
+令牌只放在之后每次管理调用的 `Authorization` 头里，别的地方都不收。会话放进查
+询串会从浏览器历史、`Referer` 头和链路上每一个代理的访问日志里漏出去，所以没
+有一条路由接受那种形式。
+
+在它之上搭看板之前，有三个性质值得知道：
+
+- **十二小时，不是七天。** 看板会话不是刷新令牌；窗口越短，漏出去的令牌越不
+  值钱。`WB_ADMIN_SESSION_TTL_SECS` 可以调整。
+- **重启即失效。** 会话按设计只在进程内，所以重启网关会把每个浏览器登出。密
+  码倒是能留下——死的只是令牌。
+- **最多同时十六个。** 忘了关的看板不会把运维者锁在自己的网关外面；被淘汰的是
+  最快过期的那个会话。
+
+`mustChange: true` 表示在用的还是第一次启动那个口令。只要它还是 `true` 并且绑
+定不是回环，每次启动都会重复这个警告——因为"公网绑定 + 没改过的口令"正是这套
+机制唯一要防的配置。
+
+查一个令牌，或者作废一个：
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/session
+curl -s -X DELETE -H 'Authorization: Bearer <token>' localhost:8788/admin/session
+```
+
+改密码：
+
+```bash
+curl -s -X POST localhost:8788/admin/password \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"current":"…","new":"a much longer passphrase"}'
+```
+
+即使调用方拿着管理密钥，也必须提供当前口令：换门应该用已经在门里的那把钥
+匙。新口令唯一的规则是长度——至少十二个字符——因为组合规则会把人推向可预测的
+替换，而一个长口令既好记又难猜。密码一改，所有会话全部作废，所以在它之前签发
+的令牌活不过这次修改。
+
+失败登录按一个全局预算限流：每滚动分钟五次，跨所有客户端累计，成功一次就清
+零。按对端地址记预算意味着相信套接字说的任何话——或者，在反代后面，相信一个攻
+击者能控制的头。全局预算没法靠轮换源地址绕过去。这个选择的代价是：正当运维者
+连错五次要等一分钟；答案是带 `Retry-After` 的 `429`，不是悄悄锁死。
+
+派生跑在阻塞线程上，所以 600,000 轮 PBKDF2 永远不会占住 async worker——这点
+要紧，因为登录和别的请求一样，网关在核对它的同时照常服务聊天。
 
 ## 登录账号
 
 ```bash
 curl -s -X POST http://127.0.0.1:8788/admin/login \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"realm":"cn","platform":"CLI"}'
 ```
 
@@ -59,7 +131,7 @@ curl -s -X POST http://127.0.0.1:8788/admin/login \
 在浏览器里打开这个 URL 并确认，然后轮询这个 state：
 
 ```bash
-curl -s -H 'Authorization: Bearer admin-key' \
+curl -s -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/login/st-…
 ```
 
@@ -86,7 +158,7 @@ curl -s -H 'Authorization: Bearer admin-key' \
 
 ```bash
 curl -s -X POST http://127.0.0.1:8788/admin/accounts \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"uid":"demo-uid-0002","nickname":"二号账号","realm":"cn",
        "product":"workbuddy","accessToken":"…","refreshToken":"…",
        "expiresAt":4102444800,"source":"import"}'
@@ -109,7 +181,7 @@ POST /v2/chat/completions  X-User-Id: demo-uid-0002
 ## 读取和修改池子
 
 ```bash
-curl -s -H 'Authorization: Bearer admin-key' http://127.0.0.1:8788/admin/accounts
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```
 
 ```json
@@ -127,12 +199,12 @@ curl -s -H 'Authorization: Bearer admin-key' http://127.0.0.1:8788/admin/account
 ```bash
 # 让它退出 API 派发
 curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"enabled":false}'
 
 # 或者让它退出福利周期
 curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"tasksEnabled":false}'
 ```
 
@@ -147,7 +219,7 @@ POST /v2/chat/completions  X-User-Id: demo-uid-0001
 彻底退役一个：
 
 ```bash
-curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
+curl -s -X DELETE -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204，文件一并删除
 ```
 
@@ -155,11 +227,11 @@ curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
 
 ```bash
 # 一个账号
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0001/refresh
 
 # 所有需要刷新的账号
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/refresh
 ```
 
@@ -336,17 +408,17 @@ curl -s http://127.0.0.1:8788/v1/messages \
 
 ```bash
 # 所有开了任务的国内账号，领取
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{}' \
   http://127.0.0.1:8788/admin/welfare
 
 # 只跑这一个
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"uid":"demo-uid-0001"}' \
   http://127.0.0.1:8788/admin/welfare
 
 # 只汇报进度，不领奖
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"claim":false}' \
   http://127.0.0.1:8788/admin/welfare
 ```
@@ -387,8 +459,12 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # 或者 ANTHROPIC_API_KEY
 ```bash
 podman run -d --rm -p 8788:8788 \
   -e WB_HOST=0.0.0.0 \
-  -e WB_API_KEYS=key-one -e WB_ADMIN_KEYS=admin-key \
+  -e WB_API_KEYS=key-one \
   -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+
+管理密码是在容器里第一次启动时生成的，所以要用它之前先从日志里读——
+`podman logs <container>`。挂上 accounts 目录能让它跨重启存活；一个没有卷的新容
+器会生成一个新的。
 ```
 
 两个细节要紧。`WB_HOST=0.0.0.0` 是发布端口能连上进程的前提，因为默认绑的是容器
@@ -407,7 +483,9 @@ podman run -d --rm -p 8788:8788 \
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
 | `every cn account is busy (2 in flight)` | 并发超过了账号数 × 2 | 加账号，或者调大 `WB_ACCOUNT_SLOT_WAIT_SECS` |
 | `401` 带 `missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
-| `401` 带 `missing or invalid admin key` | 设了 `WB_ADMIN_KEYS`，但调用方用的是 API 密钥 | 换管理密钥，或者不设 `WB_ADMIN_KEYS` |
+| `401` 带 `missing or invalid admin credential` | 没有会话，且密钥不在 `WB_ADMIN_KEYS` 里 | 用 `POST /admin/session` 登录，或者发管理密钥 |
+| `429` 带 `too many login attempts` | 一分钟内错了五次 | 等 `Retry-After` 那么久再试 |
+| 启动时说生成了密码但你没看到 | 一次性打印滚过去了 | 删掉 `accounts/auth.json` 再重启，会生成新的 |
 | `/v1/models` 列出了没想到的 id | 答话的是内置快照 | 上游抓取失败了；检查网络，并确认有账号是 `ready` |
 | 导入后 `/admin/accounts` 是空的 | 导入被拒绝了 | 答案里写了原因；没有 uid 的凭证会被拒 |
 | `503` 里带 `check this machine's network` | 到上游主机没有路由 | 修网络；账号不会被停 |

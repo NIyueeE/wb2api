@@ -108,11 +108,27 @@ async fn serve(
         std::sync::Arc::clone(&pool),
         settings.account_slot_wait,
     ));
+    // The admin password is loaded — or minted, on the very first start — before
+    // the router exists, because the router's state holds it.
+    let (password, minted) = wb2api::password::PasswordRecord::load_or_bootstrap(
+        &settings.accounts_dir,
+    )
+    .map_err(|err| {
+        wb2api::error::Error::Io(std::io::Error::other(format!(
+            "cannot prepare the admin password in {}: {err}",
+            settings.accounts_dir.display()
+        )))
+    })?;
     let state = wb2api::api::AppState::with_pool(
         std::sync::Arc::new(settings.clone()),
         std::sync::Arc::clone(&pool),
         channel,
-    );
+    )
+    .with_password(password);
+    let still_bootstrap = state
+        .password
+        .lock()
+        .is_ok_and(|record| record.is_bootstrap());
 
     let router = wb2api::api::router(state);
     let listener = tokio::net::TcpListener::bind(settings.bind_address())
@@ -135,10 +151,19 @@ async fn serve(
             "wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it"
         );
     }
-    if settings.admin_key_set().is_empty() {
+    if settings.admin_keys.is_empty() {
         println!(
-            "wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close it"
+            "wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys"
         );
+    }
+    if let Some(minted) = minted {
+        println!("wb2api: no admin password was set, so one was generated. It is shown once:");
+        println!("wb2api:   {minted}");
+        println!(
+            "wb2api: sign in with POST /admin/session {{\"password\":\"…\"}}, then change it with POST /admin/password"
+        );
+    } else if still_bootstrap {
+        warn_bootstrap_password(&settings);
     }
 
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -161,4 +186,22 @@ async fn serve(
     outcome.map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
     println!("wb2api: stopped");
     Ok(())
+}
+
+/// Warns when the first-start password is still in use.
+///
+/// Only worth saying when the gateway is reachable from somewhere other than
+/// this machine: on a loopback bind the exposure is whoever already has the
+/// shell, and repeating the warning on every start trains an operator to ignore
+/// it.
+fn warn_bootstrap_password(settings: &Settings) {
+    let loopback = matches!(settings.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if loopback {
+        return;
+    }
+    println!(
+        "wb2api: warning — the admin password has never been changed and this gateway binds {}",
+        settings.bind_address()
+    );
+    println!("wb2api: warning — change it with POST /admin/password before you leave it reachable");
 }

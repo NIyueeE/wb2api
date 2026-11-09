@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **An initial admin password.** A fresh install has no keys, so the first start
+  mints a random password, prints it once, and stores only a PBKDF2-HMAC-SHA256
+  digest in `accounts/auth.json` — 600,000 iterations, a per-password salt, the
+  OWASP figure for this KDF. There is no default password: the reference
+  implementation's `admin` is a well-known credential on a port-mapped service,
+  which is not a control. `mustChange` is reported until an operator replaces it,
+  and a non-loopback bind repeats the warning on every start while it is true.
+- `POST /admin/session` exchanges that password for a session token;
+  `GET`/`DELETE /admin/session` check and revoke one. Tokens live in the
+  `Authorization` header only — a session in a query string leaks through browser
+  history, `Referer` and every proxy access log — for twelve hours, at most
+  sixteen at a time, and never across a restart.
+- `POST /admin/password` replaces the password, requiring the current one even
+  for a caller holding an admin key, and revoking every session afterwards so a
+  token issued before the change cannot outlive it.
+- A global login budget: five wrong passwords per rolling minute, cleared by a
+  success, answered with `429` and a `Retry-After`. Keying it on the peer address
+  would mean trusting a socket — or, behind a proxy, a header an attacker
+  controls; a global budget cannot be walked around by rotating source
+  addresses. The derivation runs on a blocking thread so 600,000 iterations
+  never occupy an async worker.
+- `WB_ADMIN_SESSION_TTL_SECS` moves the session lifetime (default 12 hours).
+
+### Changed
+
+- **`WB_ADMIN_KEYS` no longer falls back to `WB_API_KEYS`.** The two halves of
+  the surface have different blast radii — one spends a conversation, the other
+  imports and retires accounts — so a chat key never opens `/admin/*` and an
+  admin key never opens `/v1/*`. With neither set the LLM routes stay open as
+  before and the admin routes are closed, which is the point of the initial
+  password.
+- `config.json` now also accepts `models_cache_ttl_secs`, which the environment
+  supported but the file did not.
+
+### Fixed
+
+- The accounts listing and the admin routes are unchanged in shape, but the
+  admin surface is no longer reachable without a credential on a fresh install.
+
+
 - `/admin/*`: the operator surface, as routes rather than commands. `POST
   /admin/login` starts a device-code login and returns the URL a human has to
   open; `GET /admin/login/{state}` reports `pending` / `completed` / `expired` /

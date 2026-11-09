@@ -9,12 +9,11 @@
 //!
 //! These routes are the sensitive half of the surface: they can add an account,
 //! retire one, and spend its welfare. They therefore take their own key set
-//! ([`Settings::admin_key_set`]), which falls back to the API keys when
-//! `WB_ADMIN_KEYS` is unset.
+//! (`WB_ADMIN_KEYS`), which is deliberately a separate set from the API keys.
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
@@ -54,6 +53,22 @@ pub struct WelfareRequest {
     pub claim: Option<bool>,
 }
 
+/// The body of `POST /admin/session`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionRequest {
+    /// The admin password.
+    pub password: Option<String>,
+}
+
+/// The body of `POST /admin/password`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PasswordChangeRequest {
+    /// The password in use.
+    pub current: Option<String>,
+    /// The password to move to.
+    pub new: Option<String>,
+}
+
 /// `GET /admin/config`: the settings this process resolved.
 ///
 /// The keys are reported as counts only — an operator needs to know whether the
@@ -67,7 +82,7 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "bind": settings.bind_address(),
         "accountsDir": settings.accounts_dir.display().to_string(),
         "apiKeys": settings.api_keys.len(),
-        "adminKeys": settings.admin_key_set().len(),
+        "adminKeys": settings.admin_keys.len(),
         "maxConcurrentChat": settings.max_concurrent_chat,
         "accountSlotWaitSecs": settings.account_slot_wait.as_secs(),
         "modelsCacheTtlSecs": settings.models_cache_ttl.as_secs(),
@@ -386,9 +401,27 @@ async fn run_one(
     body
 }
 
-/// Whether the request carries an accepted admin key.
+/// Whether the request may manage the gateway.
+///
+/// Two credentials open the admin routes, and the order matters: a live session
+/// token always works, and an explicitly configured admin key works when the
+/// operator set one. When no key is configured the *only* way in is a session,
+/// which is what stops a fresh install from starting wide open — the bootstrap
+/// password is the door until someone sets `WB_ADMIN_KEYS`.
 fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
-    super::authorized_with(headers, state.settings.admin_key_set())
+    if let Some(token) = super::bearer(headers)
+        && state.sessions.valid(token)
+    {
+        return true;
+    }
+    let keys = &state.settings.admin_keys;
+    if keys.is_empty() {
+        return false;
+    }
+    super::bearer(headers).is_some_and(|token| {
+        keys.iter()
+            .any(|key| crate::password::constant_time_eq(token.as_bytes(), key.as_bytes()))
+    })
 }
 
 /// The 401 the admin routes answer with.
@@ -396,11 +429,151 @@ fn deny() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({
-            "error": "missing or invalid admin key",
-            "hint": "set WB_ADMIN_KEYS, or reuse the API key when it is the only one",
+            "error": "missing or invalid admin credential",
+            "hint": "sign in with POST /admin/session, or set WB_ADMIN_KEYS",
         })),
     )
         .into_response()
+}
+
+/// `POST /admin/session`: exchange the admin password for a session token.
+///
+/// The token goes in the `Authorization` header of every later admin call,
+/// never in a query string: a URL is logged by browsers, by `Referer` and by
+/// every proxy in the path. The derivation runs on a blocking thread, because
+/// 600,000 PBKDF2 iterations must not occupy an async worker.
+pub async fn session_start(
+    State(state): State<AppState>,
+    Json(body): Json<SessionRequest>,
+) -> Response {
+    if let Err(wait) = state.login_limiter.record() {
+        return too_many_attempts(wait);
+    }
+    let Some(password) = body.password.filter(|value| !value.is_empty()) else {
+        return deny();
+    };
+    // Clone the record and drop the lock before the derivation, so a password
+    // change on another connection is never blocked behind 600,000 iterations.
+    let record = match state.password.lock() {
+        Ok(record) => record.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let candidate = password.clone();
+    let probe = record.clone();
+    let ok = match tokio::task::spawn_blocking(move || probe.verify(&candidate)).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            tracing::warn!("the password check could not run: {err}");
+            false
+        }
+    };
+    if !ok {
+        return deny();
+    }
+    state.login_limiter.clear();
+    let token = state.sessions.issue();
+    Json(serde_json::json!({
+        "token": token,
+        "expiresInSecs": state.settings.session_ttl.as_secs(),
+        "mustChange": record.is_bootstrap(),
+    }))
+    .into_response()
+}
+
+/// `GET /admin/session`: whether the presented token still works.
+pub async fn session_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = super::bearer(&headers) else {
+        return deny();
+    };
+    match state.sessions.expires_in(token) {
+        Some(left) => Json(serde_json::json!({
+            "valid": true,
+            "expiresInSecs": left.as_secs(),
+        }))
+        .into_response(),
+        None => deny(),
+    }
+}
+
+/// `DELETE /admin/session`: sign this session out.
+pub async fn session_revoke(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = super::bearer(&headers) else {
+        return deny();
+    };
+    let revoked = state.sessions.revoke(token);
+    Json(serde_json::json!({"ok": revoked})).into_response()
+}
+
+/// `POST /admin/password`: replace the admin password.
+///
+/// The current password is required even for a caller holding an admin key:
+/// changing the door should need the key that is already in it. Every session is
+/// revoked afterwards, so a token issued before the change cannot outlive it.
+pub async fn password_change(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChangeRequest>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let current = body.current.unwrap_or_default();
+    let new = body.new.unwrap_or_default();
+    let mut record = match state.password.lock() {
+        Ok(record) => record,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let outcome = {
+        let mut candidate = record.clone();
+        let result = candidate.change(&current, &new);
+        if result.is_ok() {
+            *record = candidate;
+        }
+        result
+    };
+    match outcome {
+        Ok(()) => {
+            // A change that cannot be written to disk is still a change for this
+            // process, and the next start would mint a new bootstrap password —
+            // so say so rather than letting an operator discover it later.
+            let persisted = record
+                .save(&state.settings.accounts_dir)
+                .map_err(|err| err.to_string());
+            state.sessions.revoke_all();
+            match persisted {
+                Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+                Err(err) => Json(serde_json::json!({
+                    "ok": true,
+                    "warning": format!("the new password could not be written to disk: {err}"),
+                }))
+                .into_response(),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// The 429 a spent login budget answers with.
+fn too_many_attempts(wait: std::time::Duration) -> Response {
+    let seconds = wait.as_secs().max(1);
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "error": format!("too many login attempts, please wait {seconds}s"),
+            "retryAfterSecs": seconds,
+        })),
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// Every account in the pool.

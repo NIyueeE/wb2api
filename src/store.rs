@@ -37,7 +37,12 @@ impl AccountStore {
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
-                if path.file_name().and_then(|n| n.to_str()) == Some("config.json") {
+                // `config.json` holds preferences and `auth.json` the admin
+                // password digest; neither is a credential file.
+                if matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("config.json" | "auth.json")
+                ) {
                     continue;
                 }
                 match std::fs::read_to_string(&path) {
@@ -290,6 +295,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join("config.json"), r#"{"port":9000}"#)
             .unwrap_or_else(|e| panic!("{e}"));
+        let store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_password_file_is_not_an_account() {
+        let dir = unique_dir("auth");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"passwordHash":"ab","passwordSalt":"cd","passwordRounds":1000}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
         assert!(store.is_empty());
         let _ = std::fs::remove_dir_all(&dir);

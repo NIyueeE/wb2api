@@ -17,6 +17,8 @@
 //! | [`pool`] | account selection, cooldowns and in-flight slots |
 //! | [`http`] | the shared HTTP client and JSON helpers |
 //! | [`auth`] | device-code OAuth login and token refresh |
+//! | [`password`] | the operator password: digest, verification, change |
+//! | [`session`] | the admin sessions a password login mints |
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
 //! | [`api`] | the HTTP router: `OpenAI` / Claude endpoints plus `/admin` |
@@ -45,9 +47,11 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod identity;
+pub mod password;
 pub mod pool;
 pub mod realm;
 pub mod scheduler;
+pub mod session;
 pub mod store;
 pub mod upstream;
 pub mod welfare;

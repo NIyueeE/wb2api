@@ -59,6 +59,8 @@ pub struct Settings {
     pub welfare_gap: Duration,
     /// How long a fetched model catalogue stays fresh.
     pub models_cache_ttl: Duration,
+    /// How long an admin session lives once a password login mints it.
+    pub session_ttl: Duration,
     /// Whether the background welfare loop runs at all.
     pub welfare_enabled: bool,
     /// The hour windows of the welfare loop.
@@ -77,6 +79,7 @@ impl Default for Settings {
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
             models_cache_ttl: Duration::from_secs(300),
+            session_ttl: crate::session::DEFAULT_SESSION_TTL,
             welfare_enabled: true,
             scheduler: SchedulerSettings::default(),
         }
@@ -106,21 +109,6 @@ impl Settings {
     #[must_use]
     pub fn bind_address(&self) -> String {
         format!("{}:{}", self.host, self.port)
-    }
-
-    /// The keys the admin routes accept.
-    ///
-    /// `WB_ADMIN_KEYS` wins when it is set. When it is not, the API keys are
-    /// reused, so a single-secret deployment has one value to rotate. With
-    /// neither set the admin routes are open, exactly like the API routes —
-    /// which is what a loopback bind wants and a public bind must not have.
-    #[must_use]
-    pub fn admin_key_set(&self) -> &[String] {
-        if self.admin_keys.is_empty() {
-            &self.api_keys
-        } else {
-            &self.admin_keys
-        }
     }
 
     /// The path of the optional JSON configuration file.
@@ -186,6 +174,9 @@ impl Settings {
         if let Some(value) = env_u64("WB_MODELS_CACHE_TTL_SECS") {
             self.models_cache_ttl = Duration::from_secs(value);
         }
+        if let Some(value) = env_u64("WB_ADMIN_SESSION_TTL_SECS") {
+            self.session_ttl = Duration::from_secs(value);
+        }
         if let Some(value) = env_bool("WB_WELFARE_ENABLED") {
             self.welfare_enabled = value;
         }
@@ -235,6 +226,16 @@ impl Settings {
                 if let Some(count) = value.as_u64() {
                     self.max_concurrent_chat =
                         usize::try_from(count).unwrap_or(self.max_concurrent_chat);
+                }
+            }
+            "models_cache_ttl_secs" => {
+                if let Some(secs) = value.as_u64() {
+                    self.models_cache_ttl = Duration::from_secs(secs);
+                }
+            }
+            "session_ttl_secs" => {
+                if let Some(secs) = value.as_u64() {
+                    self.session_ttl = Duration::from_secs(secs);
                 }
             }
             "welfare_gap_secs" => {
@@ -354,16 +355,35 @@ mod tests {
     }
 
     #[test]
-    fn admin_keys_fall_back_to_the_api_keys() {
+    fn the_admin_keys_are_their_own_set() {
+        // Deliberately no fallback to the API keys: a key that spends a chat is
+        // not a key that imports and retires accounts.
         let mut settings = Settings::default();
+        assert_eq!(settings.admin_keys.len(), 0);
+        settings.api_keys = vec!["chat-key".to_owned()];
         assert!(
-            settings.admin_key_set().is_empty(),
-            "an unset variable must not read as a key"
+            settings.admin_keys.is_empty(),
+            "an API key is not an admin key"
         );
-        settings.api_keys = vec!["k1".to_owned()];
-        assert_eq!(settings.admin_key_set(), ["k1".to_owned()]);
         settings.admin_keys = vec!["admin-only".to_owned()];
-        assert_eq!(settings.admin_key_set(), ["admin-only".to_owned()]);
+        assert_eq!(settings.admin_keys, ["admin-only".to_owned()]);
+    }
+
+    #[test]
+    fn the_session_ttl_has_a_bounded_default() {
+        let settings = Settings::default();
+        assert_eq!(settings.session_ttl, crate::session::DEFAULT_SESSION_TTL);
+        assert!(settings.session_ttl.as_secs() >= 60);
+        assert!(settings.session_ttl.as_secs() <= 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn the_session_ttl_is_configurable() {
+        let mut settings = Settings::default();
+        settings.set("session_ttl_secs", &serde_json::json!(90));
+        settings.set("models_cache_ttl_secs", &serde_json::json!(30));
+        assert_eq!(settings.session_ttl, Duration::from_secs(90));
+        assert_eq!(settings.models_cache_ttl, Duration::from_secs(30));
     }
 
     #[test]
@@ -372,7 +392,7 @@ mod tests {
         settings.apply_env();
         // `WB_ADMIN_KEYS` is not set in the test environment, so the fallback
         // holds: an unset variable must not look like an empty key list.
-        assert_eq!(settings.admin_key_set(), settings.api_keys);
+        assert_eq!(settings.admin_keys.len(), 0);
     }
 
     #[test]

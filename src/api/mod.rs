@@ -24,7 +24,9 @@ use axum::routing::{delete, get, patch, post};
 use crate::auth::AuthFlow;
 use crate::config::Settings;
 use crate::error::Error;
+use crate::password::PasswordRecord;
 use crate::pool::AccountPool;
+use crate::session::{LoginLimiter, Sessions};
 use crate::store::AccountStore;
 use crate::upstream::ChatChannel;
 use crate::welfare::WelfareRunner;
@@ -42,6 +44,12 @@ pub struct AppState {
     pub auth: Arc<AuthFlow>,
     /// The welfare cycle the admin welfare route triggers.
     pub welfare: Arc<WelfareRunner>,
+    /// The stored admin password, behind a lock because a change rewrites it.
+    pub password: Arc<std::sync::Mutex<PasswordRecord>>,
+    /// The sessions a password login has minted.
+    pub sessions: Arc<Sessions>,
+    /// The rolling budget of failed password logins.
+    pub login_limiter: Arc<LoginLimiter>,
 }
 
 impl AppState {
@@ -74,6 +82,16 @@ impl AppState {
         Self::assemble(settings, pool, channel)
     }
 
+    /// Replaces the admin password this state guards.
+    ///
+    /// `serve` bootstraps one before it builds the router; a test that needs a
+    /// cheap digest uses this instead of paying for 600,000 iterations per case.
+    #[must_use]
+    pub fn with_password(mut self, record: PasswordRecord) -> Self {
+        self.password = Arc::new(std::sync::Mutex::new(record));
+        self
+    }
+
     /// Builds the shared pieces every constructor needs.
     fn assemble(
         settings: Arc<Settings>,
@@ -88,12 +106,19 @@ impl AppState {
             client.clone(),
             settings.welfare_gap,
         ));
+        let sessions = Arc::new(Sessions::new(settings.session_ttl));
+        // The record is replaced by the caller once one has been bootstrapped;
+        // this default exists so a state is never without a door.
+        let (password, _) = PasswordRecord::bootstrap();
         Self {
             settings,
             pool,
             channel,
             auth: Arc::new(AuthFlow::new(client)),
             welfare,
+            password: Arc::new(std::sync::Mutex::new(password)),
+            sessions,
+            login_limiter: Arc::new(LoginLimiter::default()),
         }
     }
 }
@@ -203,6 +228,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/login", post(admin::login_start))
         .route("/admin/login/{state}", get(admin::login_status))
         .route("/admin/login/{state}", delete(admin::login_cancel))
+        .route("/admin/session", post(admin::session_start))
+        .route("/admin/session", get(admin::session_status))
+        .route("/admin/session", delete(admin::session_revoke))
+        .route("/admin/password", post(admin::password_change))
         .route("/admin/welfare", post(admin::welfare))
         .with_state(state)
 }
@@ -224,7 +253,9 @@ pub fn authorized(headers: &axum::http::HeaderMap, settings: &Settings) -> bool 
 /// Whether the request carries a key from an explicit set.
 ///
 /// The admin routes share this so their fallback key set behaves exactly like
-/// the API one: an empty set means "no key required".
+/// the API one: an empty set means "no key required". The comparison is
+/// constant-time per candidate, so a caller cannot learn a key one character at
+/// a time from how long a wrong one takes to refuse.
 #[must_use]
 pub fn authorized_with(headers: &axum::http::HeaderMap, keys: &[String]) -> bool {
     if keys.is_empty() {
@@ -237,5 +268,17 @@ pub fn authorized_with(headers: &axum::http::HeaderMap, keys: &[String]) -> bool
         return false;
     };
     let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
-    keys.iter().any(|key| key == supplied)
+    keys.iter()
+        .any(|key| crate::password::constant_time_eq(supplied.as_bytes(), key.as_bytes()))
+}
+
+/// The bearer value a request carries, whatever prefix it used.
+#[must_use]
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
+    (!supplied.is_empty()).then_some(supplied)
 }

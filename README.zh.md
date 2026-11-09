@@ -35,7 +35,7 @@ Claude 兼容端点。
   `POST /v1/messages`（含 `count_tokens`），流式与非流式皆可，底层是带故障
   转移的账号池。
 - **运维路由** —— `/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
-  号，都不用重启进程。
+  号，都不用重启进程；门口是第一次启动生成并只打印一次的那个口令。
 
 ## 特性
 
@@ -76,23 +76,27 @@ just image
 （或 `WB_HOST` / `WB_PORT`）决定绑定位置，默认回环地址。
 
 ```bash
+# 第一次启动会生成管理口令并只打印一次；拿它换一个会话令牌
+curl -s -X POST localhost:8788/admin/session \
+  -H 'Content-Type: application/json' -d '{"password":"…"}'
+
 # 登录账号：答案里带着要人打开的 URL
 curl -s -X POST localhost:8788/admin/login \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"realm":"cn"}'
 
 # 然后轮询它返回的 state，账号就进轮询了
-curl -s -H 'Authorization: Bearer admin-key' localhost:8788/admin/login/<state>
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/login/<state>
 
 # 或者直接导入桌面端导出的凭证，不用重启
 curl -s -X POST localhost:8788/admin/accounts \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d @credential.json
 ```
 
-[使用](docs/usage.zh.md) 走完整条运维路径：管理路由、守着两半界面的两套密钥、
-`/v1/models` 怎么在上游各 agent 的模型列表之间挑、每种路由家族一个可跑的例
-子，以及凭证失败时账号队列会怎么做。
+[使用](docs/usage.zh.md) 走完整条运维路径：初始口令和它签发的会话、管理路由、
+守着两半界面的两套密钥、`/v1/models` 怎么在上游各 agent 的模型列表之间挑、每种
+路由家族一个可跑的例子，以及凭证失败时账号队列会怎么做。
 
 ## 文档
 

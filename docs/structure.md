@@ -15,6 +15,8 @@
 | `src/pool.rs` | selection, cooldowns and in-flight slots |
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |
+| `src/password.rs` | the admin password: PBKDF2 digest, verification, change |
+| `src/session.rs` | the in-memory sessions and the login rate budget |
 | `src/catalog.rs` | the model catalogue and its bundled fallback |
 | `src/upstream/mod.rs` | the `ChatChannel` trait — the vendor seam |
 | `src/upstream/body.rs` | outbound body building and sanitisation |

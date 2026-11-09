@@ -42,6 +42,8 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `pool` | 选择、冷却与在飞名额 |
 | `http` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `auth` | 设备流登录与令牌轮换 |
+| `password` | 运维口令：摘要、校验、修改 |
+| `session` | 口令登录签发的会话，以及登录预算 |
 | `catalog` | `GET /v1/models` 背后的模型目录 |
 | `upstream` | 对话通道：请求体构造、故障转移、SSE 折叠 |
 | `api` | 路由、共享状态、面向客户端的错误映射 |
@@ -79,14 +81,15 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `WB_HOST` | `127.0.0.1` | 服务绑定的网卡 |
 | `WB_PORT` | `8788` | 服务绑定的端口 |
 | `WB_ACCOUNTS_DIR` | `accounts` | 凭证文件所在目录 |
-| `WB_API_KEYS` | *(空)* | 逗号分隔的 bearer 令牌；为空表示不鉴权 |
-| `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；为空则回退到 `WB_API_KEYS` |
+| `WB_API_KEYS` | *(空)* | LLM 路由的逗号分隔 bearer 令牌；为空表示不鉴权 |
+| `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；独立的一套，不回退 |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | 国内版对话主机 |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数 |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | 请求等待空闲账号名额的时长 |
 | `WB_WELFARE_ENABLED` | `true` | 后台循环是否运行 |
 | `WB_WELFARE_GAP_SECS` | `1.0` | 两次福利调用之间的间隔 |
 | `WB_MODELS_CACHE_TTL_SECS` | `300` | 拉到的目录缓存多久 |
+| `WB_ADMIN_SESSION_TTL_SECS` | `43200` | 口令会话活多久 |
 | `WB_CHECKIN_HOURS` | `0,8` | 允许签到的本地小时 |
 | `WB_TRAVEL_HOURS` | `1,9` | 允许旅行例行的本地小时 |
 | `WB_KEEPALIVE_HOURS` | `2` | 允许刷新令牌的本地小时 |

@@ -22,7 +22,7 @@ wb2api serve --host 0.0.0.0 --port 9000
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
 wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
-wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close it
+wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys
 ```
 
 `--host` and `--port` (or `WB_HOST` / `WB_PORT`) decide where it listens; the
@@ -35,26 +35,108 @@ separate:
 | Variable | Guards |
 |----------|--------|
 | `WB_API_KEYS` | the LLM routes (`/v1/*`) |
-| `WB_ADMIN_KEYS` | the operator routes (`/admin/*`); empty falls back to `WB_API_KEYS` |
+| `WB_ADMIN_KEYS` | the operator routes (`/admin/*`), for automation that cannot log in |
 
 ```bash
 WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 ```
 
-With `WB_ADMIN_KEYS` unset the API key opens the admin routes too, so a
-single-secret deployment has one value to rotate. With neither set both halves
-are open — fine on a loopback bind, never on a public one. The two sets do not
-substitute for each other once both are set: a chat key cannot manage accounts,
-and an admin key cannot spend a chat.
+An API key never opens an admin route, and an admin key never opens a chat: the
+two halves have different blast radii — one spends a conversation, the other
+imports and retires accounts. With neither set the LLM routes are open (fine on
+a loopback bind, never on a public one) and the admin routes are closed, which
+is what the next section is about.
 
 `Ctrl-C` shuts down cleanly: the HTTP server drains, the welfare loop is
 cancelled, and the process prints `wb2api: stopped`.
+
+## Sign in
+
+A fresh install has no keys and no password, so the first start mints one:
+
+```
+wb2api: no admin password was set, so one was generated. It is shown once:
+wb2api:   951737ec04b24a4ebf2a016ae730edd0
+wb2api: sign in with POST /admin/session {"password":"…"}, then change it with POST /admin/password
+```
+
+It is random (122 bits), it is printed exactly once, and it lives in
+`accounts/auth.json` as a PBKDF2-HMAC-SHA256 digest — 600,000 iterations, a
+per-password salt, never the password itself. The reference implementation
+ships a default password of `admin` instead; a well-known credential on a
+port-mapped service is not a control, so this gateway has no default.
+
+Exchange it for a session token:
+
+```bash
+curl -s -X POST localhost:8788/admin/session \
+  -H 'Content-Type: application/json' -d '{"password":"…"}'
+```
+
+```json
+{"token":"f2cd407ca5a94115…","expiresInSecs":43200,"mustChange":true}
+```
+
+The token goes in the `Authorization` header of every later admin call, and
+only there. A session in a query string leaks through browser history, the
+`Referer` header and every proxy access log in the path, so no route accepts
+one.
+
+Three properties are worth knowing before a dashboard is built on this:
+
+- **Twelve hours, not seven days.** A dashboard session is not a refresh token;
+  the shorter the window, the less a leaked token is worth.
+  `WB_ADMIN_SESSION_TTL_SECS` moves it.
+- **Nothing survives a restart.** Sessions are process-local by design, so
+  restarting the gateway logs every browser out. The password does survive —
+  only the tokens die.
+- **At most sixteen at once.** A forgotten dashboard cannot lock an operator
+  out of their own gateway; the session closest to expiry is evicted instead.
+
+`mustChange: true` means the password in use is still the first-start one. The
+gateway repeats the warning on every start while that is true and the bind is
+not loopback, because a public bind with an unchanged password is the one
+configuration this whole mechanism exists to prevent.
+
+Check a token, or drop one:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/session
+curl -s -X DELETE -H 'Authorization: Bearer <token>' localhost:8788/admin/session
+```
+
+Change the password:
+
+```bash
+curl -s -X POST localhost:8788/admin/password \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"current":"…","new":"a much longer passphrase"}'
+```
+
+The current password is required even for a caller holding an admin key:
+changing the door should need the key that is already in it. The only rule on
+the new one is length — twelve characters or more — because composition rules
+push people towards predictable substitutions, while a passphrase is both easier
+to remember and harder to guess. Every session is revoked when the password
+changes, so a token issued before it cannot outlive it.
+
+Failed logins are rate-limited as a single global budget: five per rolling
+minute, across all clients, and a success clears it. Keying the budget on the
+peer address would mean trusting whatever the socket says — or, behind a proxy,
+trusting a header an attacker controls. A global budget cannot be walked around
+by rotating source addresses. The cost of that choice is that a legitimate
+operator who fat-fingers five times waits a minute; the answer is a `429` with
+a `Retry-After`, not a silent lockout.
+
+The derivation runs on a blocking thread, so 600,000 PBKDF2 iterations never
+occupy an async worker — which matters, because a login is a request like any
+other and the gateway keeps serving chats while one is being checked.
 
 ## Sign an account in
 
 ```bash
 curl -s -X POST http://127.0.0.1:8788/admin/login \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"realm":"cn","platform":"CLI"}'
 ```
 
@@ -66,7 +148,7 @@ curl -s -X POST http://127.0.0.1:8788/admin/login \
 Open that URL in a browser and approve it, then poll the state:
 
 ```bash
-curl -s -H 'Authorization: Bearer admin-key' \
+curl -s -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/login/st-…
 ```
 
@@ -94,7 +176,7 @@ exported from the desktop client can be posted as-is:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8788/admin/accounts \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"uid":"demo-uid-0002","nickname":"二号账号","realm":"cn",
        "product":"workbuddy","accessToken":"…","refreshToken":"…",
        "expiresAt":4102444800,"source":"import"}'
@@ -119,7 +201,7 @@ stored as an empty account.
 ## Read and change the pool
 
 ```bash
-curl -s -H 'Authorization: Bearer admin-key' http://127.0.0.1:8788/admin/accounts
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```
 
 ```json
@@ -138,12 +220,12 @@ Change one in place, without touching the file:
 ```bash
 # keep it out of API dispatch
 curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"enabled":false}'
 
 # keep it out of the welfare cycle instead
 curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
-  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"tasksEnabled":false}'
 ```
 
@@ -159,7 +241,7 @@ POST /v2/chat/completions  X-User-Id: demo-uid-0001
 Retire one for good:
 
 ```bash
-curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
+curl -s -X DELETE -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204, file deleted
 ```
 
@@ -167,11 +249,11 @@ curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
 
 ```bash
 # one account
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0001/refresh
 
 # every account that needs it
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/refresh
 ```
 
@@ -371,17 +453,17 @@ account would get:
 
 ```bash
 # every task-enabled China account, claiming
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{}' \
   http://127.0.0.1:8788/admin/welfare
 
 # just this one
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"uid":"demo-uid-0001"}' \
   http://127.0.0.1:8788/admin/welfare
 
 # report progress, claim nothing
-curl -s -X POST -H 'Authorization: Bearer admin-key' \
+curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"claim":false}' \
   http://127.0.0.1:8788/admin/welfare
 ```
@@ -426,8 +508,13 @@ assuming a vendor's naming.
 ```bash
 podman run -d --rm -p 8788:8788 \
   -e WB_HOST=0.0.0.0 \
-  -e WB_API_KEYS=key-one -e WB_ADMIN_KEYS=admin-key \
+  -e WB_API_KEYS=key-one \
   -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+
+The admin password is minted on the first start inside the container, so read it
+from the logs — `podman logs <container>` — before you need it. Mounting the
+accounts directory keeps it across restarts; a fresh container with no volume
+mints a new one.
 ```
 
 Two details matter. `WB_HOST=0.0.0.0` is required for a published port to reach
@@ -448,7 +535,9 @@ in instead of mounting it.
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
 | `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 | add accounts, or raise `WB_ACCOUNT_SLOT_WAIT_SECS` |
 | `401` with `missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
-| `401` with `missing or invalid admin key` | the caller used the API key while `WB_ADMIN_KEYS` is set | send the admin key, or unset `WB_ADMIN_KEYS` |
+| `401` with `missing or invalid admin credential` | no session, and the key is not in `WB_ADMIN_KEYS` | sign in with `POST /admin/session`, or send the admin key |
+| `429` with `too many login attempts` | five wrong passwords inside a minute | wait for the `Retry-After`, then try again |
+| the startup says a password was generated and you missed it | the one-time print scrolled past | delete `accounts/auth.json` and restart; a new one is minted |
 | `/v1/models` lists ids you did not expect | the bundled snapshot is answering | the upstream fetch failed; check the network and that an account is `ready` |
 | `/admin/accounts` is empty after an import | the import was refused | the answer says why; a credential with no uid is rejected |
 | `check this machine's network` in a `503` | no route to the upstream host | fix the network; the account is not parked |

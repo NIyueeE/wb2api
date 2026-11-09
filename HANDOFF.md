@@ -101,12 +101,33 @@ something the next session needs to know.
   are the bind options. `AuthFlow::run_to_completion` went with the CLI: the
   polling loop belongs to the caller now, and the ten-minute window is enforced
   inside `AuthFlow::poll`.
-- **The admin routes take their own key set.** `WB_ADMIN_KEYS` falls back to
-  `WB_API_KEYS` when unset (one secret to rotate in a single-key deployment) and
-  overrides it when set. The two sets do not substitute for each other once both
-  exist: a chat key cannot import an account and an admin key cannot spend a
-  chat. A listing never carries a token — `GET /admin/accounts` answers from the
-  summary shape rather than the credential, which is what makes it safe to log.
+- **The admin routes take their own key set, with no fallback.** `WB_API_KEYS`
+  guards the LLM routes and `WB_ADMIN_KEYS` the operator routes, and neither
+  substitutes for the other: a chat key cannot import an account and an admin
+  key cannot spend a chat. An earlier build let the API key open `/admin/*` when
+  no admin key was set; that fallback is gone, because the two halves have
+  different blast radii. A listing never carries a token — `GET /admin/accounts`
+  answers from the summary shape rather than the credential, which is what makes
+  it safe to log.
+- **A fresh install is not open on the admin surface.** The first start mints a
+  random password, prints it once, and stores only a PBKDF2-HMAC-SHA256 digest
+  (600,000 iterations, per-password salt). The reference implementation ships
+  `admin` instead, which on a port-mapped service is not a control. The password
+  is the only credential until `WB_ADMIN_KEYS` is set, `mustChange` is reported
+  until it is replaced, and a non-loopback bind repeats the warning on every
+  start while it is true.
+- **Sessions are process-local, header-only, twelve hours.** In-memory so a
+  restart logs every browser out and a stolen token dies with the process;
+  header-only because a URL is logged by browsers, by `Referer` and by every
+  proxy; twelve hours rather than the reference's seven days because a dashboard
+  session is not a refresh token. At most sixteen live, the soonest to expire
+  evicted first, so a forgotten dashboard cannot lock an operator out.
+- **The login budget is global, not per address.** Keying it on the peer address
+  means trusting a socket, or — behind a reverse proxy — a header an attacker
+  controls. Five wrong passwords per rolling minute across all clients, cleared
+  by a success, answered with `429` + `Retry-After` rather than a sleep, which
+  would block a runtime worker. The PBKDF2 derivation runs on `spawn_blocking`
+  for the same reason.
 
 ## Open threads
 
@@ -151,6 +172,7 @@ Every gate in the chain was run on the final commit:
 | `just build-release` | release binary built, stripped |
 | `just image` (podman) | static musl binary + scratch image, smoke test ok |
 | `just check` (pre-commit + pre-push) | passed |
+| `cargo test` after the auth change | 5 suites green (213 unit + 37 router + 5 CLI) |
 | `just tag-check` | correctly reports **not releasable**: no dated `## [0.1.0]` section. Do not tag without an explicit human request (AGENTS.md §5). |
 
 A second pass re-ran the operator path against a local stub upstream
@@ -173,6 +195,17 @@ key is refused on `/v1/*` once `WB_ADMIN_KEYS` is set. Two bugs were caught by
 the new router tests and fixed in the same change — the accounts listing
 serialised the credential instead of the summary, and the admin `deny` answered
 `200` instead of `401`.
+
+A fourth pass added the initial authentication and drove it end to end: the first
+start printed a random password once and wrote only its digest to
+`accounts/auth.json`; `/admin/accounts` answered `401` with no credential, with
+the API key, and with a wrong password; the printed password returned a
+64-hex-character token with `mustChange: true`; that token opened `/admin/*`
+and was refused on `/v1/*`; five wrong passwords produced a `429` with
+`Retry-After`; changing the password returned `ok` and killed both the old token
+and the old password; and after a restart no new password was printed and the
+changed one still worked. `ring` is reused for the derivation — it is already in
+the tree as rustls's crypto provider, so the dependency surface did not grow.
 
 Container smoke test: `podman run --network host --userns=keep-id` over the stub
 served a real chat. Without `--userns=keep-id` the rootless uid mapping leaves a

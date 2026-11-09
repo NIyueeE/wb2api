@@ -45,6 +45,8 @@ into what the client asked for.
 | `pool` | selection, cooldowns and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
+| `password` | the operator password: digest, verification, change |
+| `session` | the sessions a password login mints, and the login budget |
 | `catalog` | the model catalogue behind `GET /v1/models` |
 | `upstream` | the chat channel: body building, failover, SSE folding |
 | `api` | the router, the shared state, the client-facing error mapping |
@@ -85,14 +87,15 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_HOST` | `127.0.0.1` | the interface the server binds |
 | `WB_PORT` | `8788` | the port the server binds |
 | `WB_ACCOUNTS_DIR` | `accounts` | where credential files live |
-| `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens; empty means open |
-| `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; empty falls back to `WB_API_KEYS` |
+| `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens for the LLM routes; empty means open |
+| `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; a separate set, no fallback |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
 | `WB_WELFARE_ENABLED` | `true` | whether the background loop runs |
 | `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
 | `WB_MODELS_CACHE_TTL_SECS` | `300` | how long a fetched catalogue stays fresh |
+| `WB_ADMIN_SESSION_TTL_SECS` | `43200` | how long a password session lives |
 | `WB_CHECKIN_HOURS` | `0,8` | local hours the check-in may run |
 | `WB_TRAVEL_HOURS` | `1,9` | local hours the travel routine may run |
 | `WB_KEEPALIVE_HOURS` | `2` | local hours the token refresh may run |

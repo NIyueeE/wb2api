@@ -364,11 +364,15 @@ fn seeded_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The admin key the admin-route tests present.
+const ADMIN_KEY: &str = "admin-key";
+
 /// Builds the router over a seeded accounts directory.
 fn admin_app(tag: &str) -> axum::Router {
     router(AppState::new(
         Arc::new(Settings {
-            api_keys: vec!["test-key".to_owned()],
+            api_keys: vec!["chat-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
         AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
@@ -381,7 +385,7 @@ fn admin_app_with_keys(tag: &str) -> axum::Router {
     router(AppState::new(
         Arc::new(Settings {
             api_keys: vec!["test-key".to_owned()],
-            admin_keys: vec!["admin-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
         AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
@@ -422,7 +426,7 @@ async fn send(
 
 #[tokio::test]
 async fn the_admin_config_route_reports_the_resolved_settings() {
-    let (status, body) = get(admin_app("config"), "/admin/config", Some("test-key")).await;
+    let (status, body) = get(admin_app("config"), "/admin/config", Some(ADMIN_KEY)).await;
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     assert_eq!(parsed["bind"], "127.0.0.1:8788");
@@ -433,7 +437,7 @@ async fn the_admin_config_route_reports_the_resolved_settings() {
 
 #[tokio::test]
 async fn the_admin_accounts_route_lists_the_pool() {
-    let (status, body) = get(admin_app("list"), "/admin/accounts", Some("test-key")).await;
+    let (status, body) = get(admin_app("list"), "/admin/accounts", Some(ADMIN_KEY)).await;
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let entry = &parsed["data"][0];
@@ -463,14 +467,14 @@ async fn an_imported_account_joins_the_pool_without_a_restart() {
         "POST",
         "/admin/accounts",
         Some(credential),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(body.contains("\"uid\":\"hot-added\""), "{body}");
 
     // The very next read of the pool sees it: no restart happened.
-    let (status, body) = get(app, "/admin/accounts", Some("test-key")).await;
+    let (status, body) = get(app, "/admin/accounts", Some(ADMIN_KEY)).await;
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let uids: Vec<&str> = parsed["data"]
@@ -487,7 +491,7 @@ async fn an_account_without_a_uid_is_refused() {
         "POST",
         "/admin/accounts",
         Some(serde_json::json!({"nickname": "anonymous"})),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -502,7 +506,7 @@ async fn disabling_an_account_changes_what_the_pool_can_serve() {
         "PATCH",
         "/admin/accounts/seeded-1",
         Some(serde_json::json!({"enabled": false})),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -515,7 +519,7 @@ async fn disabling_an_account_changes_what_the_pool_can_serve() {
         "PATCH",
         "/admin/accounts/seeded-1",
         Some(serde_json::json!({"tasksEnabled": false})),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -531,7 +535,7 @@ async fn a_removed_account_leaves_the_pool_and_the_disk() {
         "DELETE",
         "/admin/accounts/seeded-1",
         None,
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -549,7 +553,7 @@ async fn the_welfare_route_reports_an_unknown_account() {
         "POST",
         "/admin/welfare",
         Some(serde_json::json!({"uid": "ghost"})),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -563,7 +567,7 @@ async fn a_login_start_reports_an_unreachable_upstream() {
         "POST",
         "/admin/login",
         Some(serde_json::json!({"realm": "cn"})),
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     // The route answers in the gateway's own vocabulary rather than panicking.
@@ -580,7 +584,7 @@ async fn polling_an_unknown_login_state_fails_cleanly() {
     let (status, body) = get(
         admin_app("login-poll"),
         "/admin/login/bogus",
-        Some("test-key"),
+        Some(ADMIN_KEY),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -588,30 +592,302 @@ async fn polling_an_unknown_login_state_fails_cleanly() {
 }
 
 #[tokio::test]
-async fn the_admin_routes_take_their_own_key() {
-    // With no admin key set, the API key opens the admin routes: one secret to
-    // rotate in a single-key deployment.
-    let fallback = admin_app("keys-fallback");
-    let (status, _) = get(fallback, "/admin/accounts", Some("test-key")).await;
-    assert_eq!(status, StatusCode::OK);
+async fn an_api_key_does_not_open_the_admin_routes() {
+    // The two surfaces have different blast radii: one spends a chat, the other
+    // imports and retires accounts. A key for the first is not a key for the
+    // second, whether or not WB_ADMIN_KEYS happens to be set.
+    let (status, body) = get(
+        admin_app("keys-fallback"),
+        "/admin/accounts",
+        Some("chat-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("admin credential"), "{body}");
+}
 
-    // With one set, the API key stops working and the admin key takes over.
+#[tokio::test]
+async fn the_admin_routes_take_their_own_key() {
+    // With an admin key configured, that key opens the admin routes directly —
+    // the escape hatch for automation that cannot run a password login.
     let strict = admin_app_with_keys("keys-strict");
     let (status, body) = get(strict.clone(), "/admin/accounts", Some("test-key")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert!(body.contains("admin key"), "{body}");
+    assert!(body.contains("admin credential"), "{body}");
 
-    let (status, body) = get(strict, "/admin/accounts", Some("admin-key")).await;
+    let (status, body) = get(strict, "/admin/accounts", Some(ADMIN_KEY)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("seeded-1"), "{body}");
 }
 
+// ---------------------------------------------------------------------------
+// The initial authentication: password login, sessions, password change.
+// ---------------------------------------------------------------------------
+
+/// A record cheap enough for the test suite.
+fn cheap_record(password: &str, bootstrap: bool) -> wb2api::password::PasswordRecord {
+    let salt: Vec<u8> = (0..16u8).collect();
+    let rounds = 1_000u32;
+    let mut key = [0u8; 32];
+    let rounds = std::num::NonZeroU32::new(rounds).unwrap_or_else(|| unreachable!());
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        &salt,
+        password.as_bytes(),
+        &mut key,
+    );
+    let hex = |bytes: &[u8]| {
+        bytes.iter().fold(String::new(), |mut out, b| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    };
+    wb2api::password::PasswordRecord {
+        password_hash: hex(&key),
+        password_salt: hex(&salt),
+        password_rounds: rounds.get(),
+        created_at: 0.0,
+        bootstrap,
+    }
+}
+
+/// Builds the router with a known admin password and no configured keys.
+fn session_app(tag: &str) -> axum::Router {
+    router(
+        AppState::new(
+            Arc::new(Settings::default()),
+            AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+            Arc::new(StubChannel),
+        )
+        .with_password(cheap_record("the initial password", true)),
+    )
+}
+
+/// Signs in and returns the session token.
+async fn sign_in(app: axum::Router, password: &str) -> (StatusCode, String) {
+    send(
+        app,
+        "POST",
+        "/admin/session",
+        Some(serde_json::json!({"password": password})),
+        None,
+    )
+    .await
+}
+
 #[tokio::test]
-async fn an_open_admin_surface_needs_no_key() {
-    let settings = Arc::new(Settings::default());
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-admin-open"))
+async fn a_wrong_password_is_refused() {
+    let (status, body) = sign_in(session_app("bad-pw"), "not the password").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("admin credential"), "{body}");
+}
+
+#[tokio::test]
+async fn a_missing_password_is_refused() {
+    let (status, _) = send(
+        session_app("no-pw"),
+        "POST",
+        "/admin/session",
+        Some(serde_json::json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_correct_password_issues_a_session() {
+    let (status, body) = sign_in(session_app("good-pw"), "the initial password").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let token = parsed["token"].as_str().unwrap_or_default();
+    assert_eq!(token.len(), 64, "a session token is 256 bits of hex");
+    assert_eq!(parsed["mustChange"], true, "the bootstrap flag is reported");
+    assert!(parsed["expiresInSecs"].as_u64().unwrap_or(0) > 0);
+
+    // The token opens the admin routes and nothing else.
+    let settings = Arc::new(Settings {
+        api_keys: vec!["chat-key".to_owned()],
+        ..Settings::default()
+    });
+    let app = router(
+        AppState::new(
+            settings,
+            AccountStore::open(std::path::Path::new("/nonexistent-wb2api-session-use"))
+                .unwrap_or_default(),
+            Arc::new(StubChannel),
+        )
+        .with_password(cheap_record("the initial password", true)),
+    );
+    let (_, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/session",
+        Some(serde_json::json!({"password": "the initial password"})),
+        None,
+    )
+    .await;
+    let token: String = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v["token"].as_str().map(str::to_owned))
         .unwrap_or_default();
-    let app = router(AppState::new(settings, store, Arc::new(StubChannel)));
-    let (status, _) = get(app, "/admin/config", None).await;
+    let (status, body) = send(app.clone(), "GET", "/admin/accounts", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = send(app, "GET", "/v1/models", None, Some(&token)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a session is not an API key"
+    );
+}
+
+#[tokio::test]
+async fn a_session_can_be_revoked() {
+    let app = session_app("revoke");
+    let (_, body) = sign_in(app.clone(), "the initial password").await;
+    let token: String = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v["token"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let (status, body) = send(app.clone(), "GET", "/admin/session", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"valid\":true"), "{body}");
+
+    let (status, _) = send(app.clone(), "DELETE", "/admin/session", None, Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(app, "GET", "/admin/session", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_login_budget_is_spent_and_then_refuses() {
+    let app = session_app("budget");
+    for _ in 0..wb2api::session::LOGIN_ATTEMPTS {
+        let (status, _) = sign_in(app.clone(), "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = sign_in(app, "the initial password").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("too many login attempts"), "{body}");
+}
+
+#[tokio::test]
+async fn a_successful_login_clears_the_budget() {
+    let app = session_app("budget-clear");
+    let (status, _) = sign_in(app.clone(), "wrong password").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = sign_in(app.clone(), "the initial password").await;
+    assert_eq!(status, StatusCode::OK);
+    // One more failure must not trip the limiter: the success reset it.
+    let (status, _) = sign_in(app.clone(), "wrong password").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = sign_in(app, "the initial password").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn changing_the_password_needs_the_current_one() {
+    let app = session_app("change");
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/admin/password",
+        Some(serde_json::json!({"current": "wrong one", "new": "a brand new password"})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no session and no key");
+
+    // Sign in, then change with the current password.
+    let (_, body) = sign_in(app.clone(), "the initial password").await;
+    let token: String = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v["token"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/password",
+        Some(serde_json::json!({"current": "wrong one", "new": "a brand new password"})),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("must differ"), "{body}");
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/password",
+        Some(serde_json::json!({"current": "the initial password", "new": "short"})),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("at least"), "{body}");
+}
+
+#[tokio::test]
+async fn a_changed_password_replaces_the_old_one() {
+    let app = session_app("changed");
+    let (_, body) = sign_in(app.clone(), "the initial password").await;
+    let token: String = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v["token"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/password",
+        Some(serde_json::json!({
+            "current": "the initial password",
+            "new": "a brand new password",
+        })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The old password no longer opens a session, and the token was revoked.
+    let (status, _) = sign_in(app.clone(), "the initial password").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(app.clone(), "GET", "/admin/session", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = sign_in(app, "a brand new password").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_admin_key_still_opens_the_admin_routes() {
+    let settings = Arc::new(Settings {
+        admin_keys: vec!["admin-key".to_owned()],
+        ..Settings::default()
+    });
+    let app = router(
+        AppState::new(
+            settings,
+            AccountStore::open(std::path::Path::new("/nonexistent-wb2api-key-open"))
+                .unwrap_or_default(),
+            Arc::new(StubChannel),
+        )
+        .with_password(cheap_record("the initial password", false)),
+    );
+    let (status, _) = get(app, "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_fresh_install_is_not_open_on_the_admin_routes() {
+    // No keys, no session: the only way in is the bootstrap password.
+    let (status, _) = get(session_app("closed"), "/admin/accounts", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = get(
+        session_app("closed-key"),
+        "/admin/accounts",
+        Some("anything"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
