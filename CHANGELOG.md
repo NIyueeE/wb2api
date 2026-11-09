@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Account::note_failure` takes a `Duration` rather than a second count.
 
+### Added (login)
+
+- `auth`: the device-code login flow (`wb2api login`) and access-token refresh
+  (`wb2api refresh`), plus the `accounts` listing that shows each credential's
+  live state. The flow is headless by design — the URL is printed and polled,
+  with no local redirect server.
+
 - Project skeleton derived from
   [`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template):
   strict `[lints]`, layered git hooks, bilingual docs and CI/CD. The `deny.toml`

@@ -1,11 +1,17 @@
 //! The `wb2api` command line.
 //!
 //! The binary has one long-running mode (`serve`) and three one-shot modes
-//! (`login`, `accounts`, `welfare`). Until the gateway modules land, running
-//! with no subcommand prints the resolved configuration, which is the fastest
-//! way to check that the environment is being read the way an operator expects.
+//! (`login`, `accounts`, `refresh`). Because the gateway is headless, `login`
+//! drives the whole device-code flow from the terminal: it prints the
+//! authorization URL, polls until the browser approves, and stores the account.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+
+use wb2api::auth::AuthFlow;
+use wb2api::config::Settings;
+use wb2api::http::HttpClient;
+use wb2api::realm::Realm;
+use wb2api::store::AccountStore;
 
 /// A workbuddy.cn gateway: `OpenAI`- and Claude-compatible endpoints plus
 /// automated daily welfare claiming.
@@ -13,16 +19,87 @@ use clap::Parser;
 #[command(name = "wb2api", version, about, long_about = None)]
 struct Cli {
     /// The accounts directory.
-    #[arg(long, env = "WB_ACCOUNTS_DIR", default_value = "accounts")]
+    #[arg(
+        long,
+        env = "WB_ACCOUNTS_DIR",
+        global = true,
+        default_value = "accounts"
+    )]
     accounts_dir: std::path::PathBuf,
+
+    /// The command to run; defaults to printing the resolved configuration.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Sign an account in through the device-code flow.
+    Login {
+        /// The region to sign in to.
+        #[arg(long, default_value = "cn")]
+        realm: String,
+        /// The platform string the upstream records.
+        #[arg(long, default_value = "CLI")]
+        platform: String,
+    },
+    /// List the stored accounts.
+    Accounts,
+    /// Refresh one account's access token, or every account that needs it.
+    Refresh {
+        /// The account uid; defaults to every account that needs it.
+        uid: Option<String>,
+    },
 }
 
 fn main() {
+    init_tracing();
     let cli = Cli::parse();
-    let mut settings = wb2api::Settings::from_env();
-    if cli.accounts_dir.as_os_str() != "accounts" {
-        settings.accounts_dir = cli.accounts_dir;
+    let mut settings = Settings::from_env();
+    settings.accounts_dir = cli.accounts_dir;
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("wb2api: cannot start the async runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let outcome = match cli.command {
+        None => {
+            print_configuration(&settings);
+            Ok(())
+        }
+        Some(Command::Login { realm, platform }) => {
+            runtime.block_on(login(&settings, &realm, &platform))
+        }
+        Some(Command::Accounts) => list_accounts(&settings),
+        Some(Command::Refresh { uid }) => runtime.block_on(refresh(&settings, uid.as_deref())),
+    };
+    if let Err(err) = outcome {
+        eprintln!("wb2api: {err}");
+        std::process::exit(1);
     }
+}
+
+/// Installs the tracing subscriber.
+///
+/// `RUST_LOG` wins when set; otherwise the gateway logs at `info` and its
+/// dependencies stay quiet, so an operator sees the gateway's own progress
+/// without a wall of connection chatter.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wb2api=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
+/// Prints the resolved configuration.
+fn print_configuration(settings: &Settings) {
     println!(
         "wb2api {} — resolved configuration",
         env!("CARGO_PKG_VERSION")
@@ -45,14 +122,99 @@ fn main() {
         settings.welfare_gap.as_secs_f64()
     );
     println!("  checkin hours   {:?}", settings.scheduler.checkin_hours);
-    match wb2api::AccountStore::open(&settings.accounts_dir) {
+    match AccountStore::open(&settings.accounts_dir) {
         Ok(store) => println!("  accounts        {}", store.len()),
-        Err(err) => {
-            eprintln!(
-                "wb2api: cannot read {}: {err}",
-                settings.accounts_dir.display()
-            );
-            std::process::exit(1);
+        Err(err) => eprintln!(
+            "  accounts        unreadable ({}): {err}",
+            settings.accounts_dir.display()
+        ),
+    }
+}
+
+/// Runs the device-code login and stores the account.
+async fn login(settings: &Settings, realm: &str, platform: &str) -> wb2api::error::Result<()> {
+    let realm = Realm::parse(realm);
+    let client = HttpClient::new()?;
+    let flow = AuthFlow::new(client);
+    let account = flow.run_to_completion(realm, platform).await?;
+    let mut store = AccountStore::open(&settings.accounts_dir)?;
+    store.upsert(account.clone())?;
+    let name = if account.nickname.is_empty() {
+        account.uid.as_str()
+    } else {
+        account.nickname.as_str()
+    };
+    println!(
+        "wb2api: signed in as {name} ({}) in the {realm} region",
+        account.uid
+    );
+    Ok(())
+}
+
+/// Lists the stored accounts with their live state.
+fn list_accounts(settings: &Settings) -> wb2api::error::Result<()> {
+    let store = AccountStore::open(&settings.accounts_dir)?;
+    if store.is_empty() {
+        println!("no accounts yet — run `wb2api login --realm cn`");
+        return Ok(());
+    }
+    for account in store.accounts() {
+        let state = if account.is_ready() {
+            "ready".to_owned()
+        } else {
+            account.unavailable_reason()
+        };
+        let name = if account.nickname.is_empty() {
+            account.uid.chars().take(8).collect::<String>()
+        } else {
+            account.nickname.clone()
+        };
+        println!(
+            "{:<28} {:<6} {:<10} {}",
+            name, account.realm, account.product, state
+        );
+    }
+    Ok(())
+}
+
+/// Refreshes the access token of one or every account.
+async fn refresh(settings: &Settings, uid: Option<&str>) -> wb2api::error::Result<()> {
+    let client = HttpClient::new()?;
+    let flow = AuthFlow::new(client);
+    let mut store = AccountStore::open(&settings.accounts_dir)?;
+    let targets: Vec<String> = match uid {
+        Some(uid) => vec![uid.to_owned()],
+        None => store
+            .accounts()
+            .iter()
+            .filter(|account| account.needs_refresh())
+            .map(|account| account.uid.clone())
+            .collect(),
+    };
+    if targets.is_empty() {
+        println!("nothing to refresh");
+        return Ok(());
+    }
+    for target in targets {
+        let Some(mut account) = store.get(&target).cloned() else {
+            eprintln!("wb2api: no account with uid {target}");
+            continue;
+        };
+        match flow.refresh(&mut account).await {
+            Ok(()) => {
+                store.update(&account.uid, |stored| {
+                    *stored = account.clone();
+                })?;
+                println!("wb2api: refreshed {}", account.uid);
+            }
+            Err(err) => {
+                let expired = account.token_expired;
+                store.update(&target, |stored| {
+                    stored.token_expired = expired;
+                })?;
+                eprintln!("wb2api: refresh failed for {target}: {err}");
+            }
         }
     }
+    Ok(())
 }

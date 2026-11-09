@@ -407,7 +407,9 @@ fn jwt_claims(token: &str) -> Option<serde_json::Value> {
 }
 
 /// The `sub` claim, the account's stable id.
-fn jwt_uid(token: &str) -> Option<String> {
+///
+/// Public because the login flow reads it before an [`Account`] exists.
+pub fn jwt_uid(token: &str) -> Option<String> {
     jwt_claims(token)?
         .get("sub")?
         .as_str()
@@ -416,7 +418,8 @@ fn jwt_uid(token: &str) -> Option<String> {
 }
 
 /// The `exp` claim, in Unix seconds.
-fn jwt_exp(token: &str) -> Option<i64> {
+#[must_use]
+pub fn jwt_exp(token: &str) -> Option<i64> {
     jwt_claims(token)?.get("exp")?.as_i64()
 }
 
