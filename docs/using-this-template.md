@@ -14,9 +14,9 @@ be applied again.
 | # | File | Change |
 |---|------|--------|
 | 1 | `Cargo.toml` | `name` → `wb2api`, new `description` / `repository`, `version` reset to `0.1.0`. `[lints]` and `[profile.release]` are the template's, untouched. |
-| 2 | `deny.toml` | added `CDLA-Permissive-2.0` to the license allowlist: `reqwest`'s `rustls-tls` feature pulls in `webpki-roots`, which licenses the bundled Mozilla CA root store as data. |
-| 3 | `justfile` | the `image` recipe smoke-tests the binary by name instead of the template's greeting. |
-| 4 | `githooks/check-docs` | the matching assertion follows the `justfile` change above. |
+| 2 | `deny.toml` | added `CDLA-Permissive-2.0` to the license allowlist: `reqwest`'s `rustls-tls` feature pulls in `webpki-roots`, which licenses the bundled Mozilla CA root store as data. Later, `unused-allowed-license` was moved from `allow` to `deny` and the two allowances nothing exercised (`BSD-2-Clause`, `CC0-1.0`) were removed: an unused allowance is a standing permission for a future dependency of that license to slip in. |
+| 3 | `justfile` | the `image` recipe smoke-tests the binary instead of the template's greeting. It first asserted the binary's name; that was weaker than the template's check, because any binary printing its own name would pass, so it now runs `--version` and pins the answer to the manifest version. |
+| 4 | `githooks/check-docs` | the matching assertion follows the `justfile` change above, and still proves the recipe runs the binary. |
 | 5 | `tests/cli.rs` | the smoke test asserts `--help` succeeds and names the binary. |
 | 6 | `README.md` / `README.zh.md` | project title, badges, clone URL, scope and docs index. |
 | 7 | `CHANGELOG.md` | history reset; the project starts under `## [Unreleased]`. |

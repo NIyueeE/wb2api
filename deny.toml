@@ -8,9 +8,11 @@ all-features = true
 
 [licenses]
 version = 2
-# The allowlist is deliberately wider than this template's empty dependency
-# graph; an allowance nothing exercises yet is not a policy failure.
-unused-allowed-license = "allow"
+# An allowance nothing exercises is a standing permission for a future
+# dependency of that license to slip in unnoticed, so an unused entry fails the
+# check instead of being tolerated: the allowlist has to say what this graph
+# actually uses and nothing more.
+unused-allowed-license = "deny"
 # permissive licenses accepted for dependencies; extend as needed
 # CDLA-Permissive-2.0 covers the `webpki-roots` crate that reqwest's
 # `rustls-tls` feature pulls in: it licenses the bundled Mozilla CA root
@@ -19,16 +21,19 @@ allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    "CC0-1.0",
 ]
 
 [bans]
+# Kept at "warn" rather than "deny" on purpose: the four duplicates in the graph
+# (base64, getrandom, syn, windows-sys) come from version floors inside proc-macro
+# crates such as clap_derive and displaydoc, which this project cannot pin away.
+# They stay visible on every run rather than being suppressed with `skip`, so the
+# day an upstream release resolves one, the warning disappearing is the signal.
 multiple-versions = "warn"
 wildcards = "deny"
 

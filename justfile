@@ -101,8 +101,12 @@ image:
         --build-arg "BIN=${package}" \
         --build-arg "SOURCE_URL=${SOURCE_URL:-}" \
         -f Containerfile -t "$image" .
-    "$engine" run --rm "$image" | grep -q 'wb2api'
-    echo "image ok: $image"
+    # Smoke-test the image: the binary must start and report the version the
+    # manifest declares. Asserting the name alone would pass on any binary that
+    # merely prints its own name, including a stale or wrong one.
+    version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+    "$engine" run --rm "$image" --version | grep -q "${package} ${version}"
+    echo "image ok: $image (${package} ${version})"
 
 # Dependency policy: unused dependencies + advisories/licenses. `just setup` installs the tools.
 deps:

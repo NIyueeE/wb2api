@@ -13,9 +13,9 @@
 | # | 文件 | 改动 |
 |---|------|------|
 | 1 | `Cargo.toml` | `name` → `wb2api`，新的 `description` / `repository`，`version` 重置为 `0.1.0`。`[lints]` 与 `[profile.release]` 沿用模板，未动。 |
-| 2 | `deny.toml` | license 白名单加 `CDLA-Permissive-2.0`：`reqwest` 的 `rustls-tls` 特性会带入 `webpki-roots`，它以数据许可发布内置的 Mozilla CA 根库。 |
-| 3 | `justfile` | `image` 配方改为按二进制名冒烟，而不是模板的那句问候语。 |
-| 4 | `githooks/check-docs` | 随上面的 `justfile` 改动同步对应断言。 |
+| 2 | `deny.toml` | license 白名单加 `CDLA-Permissive-2.0`：`reqwest` 的 `rustls-tls` 特性会带入 `webpki-roots`，它以数据许可发布内置的 Mozilla CA 根库。随后 `unused-allowed-license` 从 `allow` 改为 `deny`，并删掉两条什么都没覆盖的白名单项（`BSD-2-Clause`、`CC0-1.0`）：没人用的许可就是给未来某个同许可依赖留的常驻通行证。 |
+| 3 | `justfile` | `image` 配方改为对二进制本身冒烟，而不是模板的那句问候语。最早只断言二进制名；这比模板的检查更弱——任何会打印自己名字的二进制都能过——所以现在跑 `--version` 并把输出钉在清单声明的版本上。 |
+| 4 | `githooks/check-docs` | 随上面的 `justfile` 改动同步对应断言，仍然证明该配方真的运行了二进制。 |
 | 5 | `tests/cli.rs` | 冒烟测试改为断言 `--help` 成功且输出含二进制名。 |
 | 6 | `README.md` / `README.zh.md` | 项目标题、徽章、clone URL、范围与文档索引。 |
 | 7 | `CHANGELOG.md` | 历史重置，项目从 `## [Unreleased]` 起步。 |

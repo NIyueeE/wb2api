@@ -219,7 +219,9 @@ if [ -f Containerfile ]; then
   expect "release creates a draft first" .github/workflows/release.yml '--draft'
   expect "release publishes after artifacts" .github/workflows/release.yml '--draft=false'
   expect "release pushes a GHCR image" .github/workflows/release.yml 'ghcr.io'
-  expect "image recipe smoke-tests the binary" justfile 'wb2api'
+  # The recipe runs the binary with `--version` and pins the answer to the
+  # manifest version, which is a stronger assertion than the name alone.
+  expect "image recipe smoke-tests the binary" justfile '--version'
   expect "release builds with the lockfile" .github/workflows/release.yml 'locked: true'
   expect "release uses the shared image recipe" .github/workflows/release.yml './.github/actions/rust-gates'
   expect "release labels the image source" .github/workflows/release.yml 'SOURCE_URL'

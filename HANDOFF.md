@@ -128,6 +128,18 @@ something the next session needs to know.
   by a success, answered with `429` + `Retry-After` rather than a sleep, which
   would block a runtime worker. The PBKDF2 derivation runs on `spawn_blocking`
   for the same reason.
+- **There are no lint waivers in this repository, and that is deliberate.**
+  Grepping `#[allow]`, `#[expect]`, `#![allow]` and `cfg_attr` over `src/` and
+  `tests/` finds nothing, and `[lints]` in `Cargo.toml` is byte-identical to the
+  template's. Every clippy finding in this project's history was fixed in code
+  rather than suppressed; the awkward-looking `assert_eq!(x.len(), 0, "…")` and
+  `map_or` rewrites are that discipline showing. An audit of the exemption
+  mechanisms that *do* exist found two, both fixed: `deny.toml` allowed unused
+  license allowances (two were already dead), and the image smoke test asserted
+  the binary's name, which any binary printing its own name would pass. The
+  docs-only gate path is the one shortcut left, and it is sound: it skips only
+  fmt / machete / clippy, keeps the secret scan and the docs gate, and refuses
+  to claim the shortcut on an empty change set.
 
 ## Open threads
 
