@@ -31,9 +31,9 @@ Claude 兼容端点。
 - **自动领取福利** —— 每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
   盲盒与连登管家，由后台调度器按可配置时段窗口驱动；另有一次性
   `POST /admin/welfare` 供手动跑一轮。
-- **API 端点** —— `GET /v1/models`、`POST /v1/chat/completions` 与
-  `POST /v1/messages`（含 `count_tokens`），流式与非流式皆可，底层是带故障
-  转移的账号池。
+- **API 端点** —— `GET /v1/models`、`POST /v1/chat/completions`、
+  `POST /v1/messages`（含 `count_tokens`）与 `POST /v1/responses`，流式与非流
+  式皆可，底层是带故障转移和优先级的账号池。
 - **运维路由** —— `/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
   号，都不用重启进程；门口是第一次启动生成并只打印一次的那个口令。
 

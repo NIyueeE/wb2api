@@ -10,6 +10,7 @@
 pub mod admin;
 pub mod claude;
 pub mod openai;
+pub mod responses;
 pub mod session;
 pub mod stream;
 pub mod translate;
@@ -228,6 +229,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/login", post(admin::login_start))
         .route("/admin/login/{state}", get(admin::login_status))
         .route("/admin/login/{state}", delete(admin::login_cancel))
+        .route("/v1/responses", post(responses::responses))
+        .route("/responses", post(responses::responses))
+        .route("/v1/responses/compact", post(responses::responses_compact))
+        .route("/responses/compact", post(responses::responses_compact))
         .route("/admin/session", post(admin::session_start))
         .route("/admin/session", get(admin::session_status))
         .route("/admin/session", delete(admin::session_revoke))

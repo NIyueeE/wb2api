@@ -891,3 +891,225 @@ async fn a_fresh_install_is_not_open_on_the_admin_routes() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+// ---------------------------------------------------------------------------
+// The Responses API: translation, both directions, streaming included.
+// ---------------------------------------------------------------------------
+
+/// The upstream fixture, in the Responses dialect.
+const RESPONSES_SSE: &str = concat!(
+    "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+    "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+    "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// A channel that replays the Responses fixture.
+#[derive(Debug)]
+struct ResponsesStub;
+
+impl ChatChannel for ResponsesStub {
+    fn chat<'a>(&'a self, _request: &'a ChatRequest) -> wb2api::upstream::ChannelFuture<'a> {
+        Box::pin(async {
+            let stream = futures_util::stream::iter(
+                RESPONSES_SSE
+                    .split_inclusive('\n')
+                    .map(|line| Ok(bytes::Bytes::copy_from_slice(line.as_bytes()))),
+            );
+            Ok(ChatStream::new(
+                wb2api::upstream::SseLineStream::new(stream),
+                "stub",
+                wb2api::realm::Realm::Cn,
+                "logical-model",
+            ))
+        })
+    }
+}
+
+/// Builds the router over the Responses stub.
+fn responses_app() -> axum::Router {
+    let settings = Arc::new(Settings {
+        api_keys: vec!["test-key".to_owned()],
+        ..Settings::default()
+    });
+    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-responses"))
+        .unwrap_or_default();
+    router(AppState::new(settings, store, Arc::new(ResponsesStub)))
+}
+
+#[tokio::test]
+async fn a_responses_request_folds_into_a_response_object() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "instructions": "be terse",
+        "input": [{"type": "message", "role": "user", "content": "hi"}],
+    });
+    let (status, body) =
+        post_json(responses_app(), "/v1/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["object"], "response");
+    assert_eq!(parsed["model"], "logical-model");
+    assert_eq!(parsed["status"], "completed");
+    assert_eq!(parsed["output_text"], "Hello");
+    let output = parsed["output"].as_array().map_or(&[][..], Vec::as_slice);
+    assert_eq!(output.len(), 2, "{output:?}");
+    assert_eq!(output[0]["type"], "reasoning");
+    assert_eq!(output[0]["summary"][0]["text"], "think");
+    assert_eq!(output[1]["type"], "message");
+    assert_eq!(output[1]["content"][0]["text"], "Hello");
+    assert_eq!(parsed["usage"]["input_tokens"], 9);
+    assert!(
+        parsed["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("resp_")
+    );
+}
+
+#[tokio::test]
+async fn a_responses_stream_emits_the_item_lifecycle() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "input": "hi",
+        "stream": true,
+    });
+    let (status, body) =
+        post_json(responses_app(), "/v1/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    for wanted in [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.reasoning_summary_text.delta",
+        "response.output_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.output_item.done",
+        "response.completed",
+    ] {
+        assert!(
+            body.contains(&format!("event: {wanted}")),
+            "missing {wanted}"
+        );
+    }
+    // Every frame carries a monotonic sequence number.
+    let sequences: Vec<i64> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|frame| frame["sequence_number"].as_i64())
+        .collect();
+    assert!(sequences.len() >= 8, "{sequences:?}");
+    assert!(
+        sequences.windows(2).all(|pair| pair[1] > pair[0]),
+        "sequence numbers must increase: {sequences:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stateful_responses_request_is_refused_with_a_reason() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "input": "continue",
+        "previous_response_id": "resp_abc",
+    });
+    let (status, body) =
+        post_json(responses_app(), "/v1/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("previous_response_id"), "{body}");
+    assert!(body.contains("invalid_request_error"), "{body}");
+}
+
+#[tokio::test]
+async fn a_compact_route_accepts_a_previous_response_id() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "input": "compaction_trigger",
+        "previous_response_id": "resp_abc",
+        "stream": true,
+    });
+    let (status, body) = post_json(
+        responses_app(),
+        "/v1/responses/compact",
+        payload,
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("response.completed"), "{body}");
+}
+
+#[tokio::test]
+async fn a_responses_request_needs_a_key() {
+    let payload = serde_json::json!({"model": "logical-model", "input": "hi"});
+    let (status, _) = post_json(responses_app(), "/v1/responses", payload, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_responses_routes_answer_on_the_bare_path_too() {
+    let payload = serde_json::json!({"model": "logical-model", "input": "hi"});
+    let (status, body) = post_json(responses_app(), "/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"object\":\"response\""), "{body}");
+}
+
+#[tokio::test]
+async fn an_account_priority_can_be_set_and_read_back() {
+    let app = admin_app("priority");
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"priority": 42})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"priority\":42"), "{body}");
+
+    // The value is clamped rather than refused: a preference, not a switch.
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"priority": 9999})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"priority\":100"), "{body}");
+
+    let (status, body) = send(
+        app,
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"priority": -9999})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"priority\":-100"), "{body}");
+}
+
+#[tokio::test]
+async fn a_priority_survives_an_import() {
+    let app = admin_app("priority-import");
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/accounts",
+        Some(serde_json::json!({
+            "uid": "hot-prio",
+            "realm": "cn",
+            "product": "workbuddy",
+            "accessToken": "t",
+            "priority": 7,
+        })),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains("\"priority\":7"), "{body}");
+}

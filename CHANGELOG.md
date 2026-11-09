@@ -86,6 +86,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   learned, shared by the scheduler and the admin route.
 - `docs/architecture.md`: the module layout, the request flow, the extension
   points, the full configuration table and the failure policy.
+- `POST /v1/responses` (plus `/responses` and the two `compact` spellings): the
+  `OpenAI` Responses API, translated down to Chat Completions because the
+  upstream speaks nothing else. The request translation covers every input item
+  type (`message`, `function_call`, `function_call_output`, `reasoning`,
+  `custom_tool_call`, `additional_tools`), `instructions`, `text.format`,
+  `reasoning.effort`, the sampling parameters and `tool_choice`. Namespace tools
+  are expanded into flat functions on the way out — the upstream only understands
+  those — and renamed back on the way in, with the response echoing the tool list
+  the client actually sent rather than a hardcoded empty one. The streaming form
+  emits the item lifecycle with a monotonic `sequence_number`: one reasoning item,
+  one message item and one per tool call, each announced before its first delta
+  and closed after its last. A turn carrying `previous_response_id` is refused
+  with the reason, because the gateway stores no response state and answering it
+  would silently drop the context the client believes is being replayed; the
+  `compact` route is the one exception, since a compaction turn asks for a
+  handoff summary rather than a continuation.
+- `PATCH /admin/accounts/{uid}` accepts `priority`, clamped to ±100 and stored on
+  the credential. Selection is now priority-band round-robin: the highest band
+  with a free slot serves, and a lower band is reached only when every account
+  above it is at its in-flight limit. A plain sort would still hand a third of
+  the traffic to the lowest account while the preferred ones sat idle, which is
+  the whole point of the field.
 - `docs/usage.md`: the operator's path through the gateway — the initial
   password and the sessions it mints, the admin routes, the two key sets that
   guard the two halves of the surface, how `/v1/models` picks between the

@@ -26,6 +26,7 @@
 | `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | `src/api/admin.rs` | the `/admin/*` routes: login, accounts, refresh, welfare |
+| `src/api/responses.rs` | the `OpenAI` Responses routes and their translation |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and derivation |

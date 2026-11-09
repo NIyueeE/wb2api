@@ -67,6 +67,10 @@ pub struct Account {
     /// Whether the welfare cycle may touch this account.
     #[serde(default = "default_true")]
     pub tasks_enabled: bool,
+    /// Dispatch preference: a higher number is preferred, and an account is
+    /// only reached when every higher-priority one is busy.
+    #[serde(default)]
+    pub priority: i32,
     /// Unix seconds at which the account was added.
     #[serde(default)]
     pub added_at: f64,
@@ -113,6 +117,7 @@ impl Account {
             source: String::new(),
             enabled: true,
             tasks_enabled: true,
+            priority: 0,
             added_at: 0.0,
             last_checkin: String::new(),
             last_activity_report: String::new(),

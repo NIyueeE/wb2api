@@ -300,6 +300,8 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 | `POST /v1/chat/completions` | `OpenAI` |
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/messages/count_tokens` | Anthropic Messages |
+| `POST /v1/responses` | `OpenAI` Responses |
+| `POST /v1/responses/compact` | `OpenAI` Responses（压缩） |
 
 每条路由也挂了不带 `/v1` 的版本，所以客户端配哪个基址都能用。密钥放在
 `Authorization: Bearer <key>`；Anthropic 路由也收 `x-api-key` 加
@@ -370,6 +372,64 @@ curl -s http://127.0.0.1:8788/v1/messages \
 `content_block_start` / `content_block_delta` / `content_block_stop`；
 `count_tokens` 给的是估算而不是真分词器：`{"input_tokens":9}`。
 
+### Responses API
+
+`POST /v1/responses` 是翻译而非透传：上游只会 Chat Completions。请求里的
+`input` 变成 messages，`instructions` 变成系统提示，`text.format` 变成
+`response_format`，`reasoning.effort` 落到上游读的那个字段上：
+
+```bash
+curl -s http://127.0.0.1:8788/v1/responses \
+  -H 'Authorization: Bearer key-one' -H 'Content-Type: application/json' \
+  -d '{"model":"mock-model-a","instructions":"be terse",
+       "input":[{"type":"message","role":"user","content":"你好"}]}'
+```
+
+```json
+{
+  "id": "resp_…",
+  "object": "response",
+  "status": "completed",
+  "model": "mock-model-a",
+  "output_text": "Hello from the mock",
+  "output": [
+    {"type": "reasoning", "status": "completed",
+     "summary": [{"type": "summary_text", "text": "先想一下……"}]},
+    {"type": "message", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "text": "Hello from the mock"}]}
+  ],
+  "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15,
+            "output_tokens_details": {"reasoning_tokens": 0}}
+}
+```
+
+流式按客户端拼装 item 需要的生命周期发——一个 reasoning item、一个 message
+item、每个工具调用一个——每个都在第一个 delta 之前宣告、最后一个之后收尾，每帧
+带单调递增的 `sequence_number`：
+
+```
+event: response.created            → response.in_progress
+event: response.output_item.added  （reasoning，output_index 0）
+event: response.reasoning_summary_part.added / …text.delta
+event: response.output_item.added  （message，output_index 1）
+event: response.content_part.added / response.output_text.delta
+event: response.reasoning_summary_text.done / …part.done
+event: response.output_item.done   （reasoning）
+event: response.output_text.done / response.content_part.done
+event: response.output_item.done   （message）
+event: response.completed
+```
+
+在它之上搭东西之前，有两个行为值得知道：
+
+- **网关不存任何响应状态。** 带 `previous_response_id` 的轮次会收到 `400` 并说
+  明原因，而不是带着"上下文其实丢了"的结果照常回答——唯一例外是
+  `/v1/responses/compact`，它要的是一份交接摘要而不是续写，所以没什么需要重放。
+- **namespace 工具会被拍平。** 客户端声明
+  `{"type":"namespace","name":"db","tools":[…]}` 时，这些调用以 `db__query` 的
+  名字发给上游，因为上游只认扁平函数；回程再改回 `query`，并且响应里回显的是客
+  户端实际发的那份工具清单。
+
 服务不了的请求，用它来自那条路由的语言回答，客户端自己的错误解析器因此照样工
 作。没有可用账号时：
 
@@ -381,10 +441,29 @@ curl -s http://127.0.0.1:8788/v1/messages \
 
 ## 队列怎么选账号
 
-派发是逐请求的，而且刻意简单：先筛出能服务这个区域的账号，然后按轮询顺序取下一
-个，跳过正在冷却或已在飞的。一个账号最多同时挂两个请求
+派发是逐请求的，而且刻意简单：先筛出能服务这个区域的账号，按优先级分组，在最
+高那组还有空位的一组里轮询，跳过正在冷却或已在飞的。一个账号最多同时挂两个请求
 （`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有候选都忙时，请求最多等
 `WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
+
+优先级就是决定"优先用哪个账号"的开关：
+
+```bash
+curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"priority":50}'
+```
+
+数字大的赢，而且只有在它上面的每个账号都占到在飞上限时，才会轮到低一级的组——
+所以把某个账号提到 50，整个轮询就归它，直到它忙不过来，剩下的才接溢出的量。这是
+刻意的：单纯排个序的话，最低优先级的账号照样会分到三分之一的流量，而被偏爱的那些
+在闲着。取值被夹在 ±100 以内，默认 0，和别的字段一样落进凭证文件：
+
+```
+demo-uid-0001 priority 100 ready
+demo-uid-0002 priority 50  ready
+demo-uid-0003 priority 0   ready
+```
 
 失败的请求会转向下一个账号，所以一个被限流的凭证不会拖垮整轮——最多试
 `MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌、在同一账号上重试，然后才轮走。
@@ -394,7 +473,7 @@ curl -s http://127.0.0.1:8788/v1/messages \
 请求带一个会话键：`x-session-id` / `x-conversation-id` 头、负载里的
 `session_id` / `conversation_id`，或者——客户端什么都没给时——从对话开头的消息
 推导一个。这个键变成上游的 conversation id，所以多轮对话只要留在同一个账号上，
-提示缓存就一直是热的。账号本身仍然是逐请求轮询选的。
+提示缓存就一直是热的。账号本身仍然是逐请求选的，在它所在的优先级组内轮询。
 
 ## 跑一轮福利
 

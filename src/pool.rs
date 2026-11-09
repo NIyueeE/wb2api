@@ -1,10 +1,11 @@
 //! The account pool: selection, cooldowns and in-flight slots.
 //!
 //! Dispatch picks one account per request. The rules are deliberately simple:
-//! filter to the accounts that can serve this realm, then take the next one in
-//! weighted round-robin order, skipping anything that is cooling down or already
-//! in flight. A request that fails moves to the next account, so one throttled
-//! credential never fails a whole turn.
+//! filter to the accounts that can serve this realm, group them by
+//! [`Account::priority`], and round-robin inside the highest group that still
+//! has a free slot, skipping anything cooling down or already in flight. A
+//! request that fails moves to the next account, so one throttled credential
+//! never fails a whole turn.
 
 use std::sync::Mutex;
 
@@ -140,6 +141,12 @@ impl AccountPool {
     /// giving up, because a busy pool is a transient state rather than a
     /// configuration error.
     ///
+    /// Selection is priority-first: the usable accounts are grouped by
+    /// [`Account::priority`], the highest group round-robins among itself, and a
+    /// lower group is only reached when every account above it is busy. That is
+    /// what makes a priority meaningful — a plain sort would still hand a third
+    /// of the traffic to the lowest account while the high ones sat idle.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NoAccount`] when no account can serve the realm.
@@ -153,21 +160,16 @@ impl AccountPool {
             let candidate = {
                 let store = self.store()?;
                 let mut state = self.lock_state()?;
-                let candidates: Vec<&Account> = store.usable(realm);
+                let mut candidates: Vec<&Account> = store.usable(realm);
                 if candidates.is_empty() {
                     return Err(Self::no_account(realm, &store));
                 }
-                let start = state.cursor % candidates.len();
-                let mut picked = None;
-                for step in 0..candidates.len() {
-                    let index = (start + step) % candidates.len();
-                    let account = candidates[index];
-                    let used = state.in_flight.get(&account.uid).copied().unwrap_or(0);
-                    if used < MAX_IN_FLIGHT_PER_ACCOUNT {
-                        picked = Some(account.uid.clone());
-                        break;
-                    }
-                }
+                // Highest priority first, then by uid so the order is stable
+                // across calls: a rotating order would make the round-robin
+                // cursor skip accounts at random.
+                candidates
+                    .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.uid.cmp(&b.uid)));
+                let picked = Self::pick(&candidates, &state);
                 if let Some(uid) = picked {
                     state.cursor = state.cursor.wrapping_add(1);
                     *state.in_flight.entry(uid.clone()).or_insert(0) += 1;
@@ -191,6 +193,33 @@ impl AccountPool {
                 pool: std::sync::Arc::clone(self),
             });
         }
+    }
+
+    /// Picks the next account, honouring priority bands.
+    ///
+    /// The cursor walks the highest band that still has a free account, so a
+    /// lower band is used only when every account above it is at its in-flight
+    /// limit. Within a band the rotation is round-robin.
+    fn pick(candidates: &[&Account], state: &PoolState) -> Option<String> {
+        let mut index = 0;
+        while index < candidates.len() {
+            let priority = candidates[index].priority;
+            let mut end = index;
+            while end < candidates.len() && candidates[end].priority == priority {
+                end += 1;
+            }
+            let band = &candidates[index..end];
+            let start = state.cursor % band.len();
+            for step in 0..band.len() {
+                let account = band[(start + step) % band.len()];
+                let used = state.in_flight.get(&account.uid).copied().unwrap_or(0);
+                if used < MAX_IN_FLIGHT_PER_ACCOUNT {
+                    return Some(account.uid.clone());
+                }
+            }
+            index = end;
+        }
+        None
     }
 
     /// Builds the "nothing to serve" error with the store's own explanation.
@@ -363,5 +392,105 @@ mod tests {
         pool.remove(held.uid()).unwrap_or_else(|e| panic!("{e}"));
         drop(held);
         assert!(pool.list().unwrap_or_default().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn pool_with(accounts: &[Account]) -> Arc<AccountPool> {
+        let dir =
+            std::env::temp_dir().join(format!("wb2api-prio-{}-{}", std::process::id(), next_id()));
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        for account in accounts {
+            let _ = store.upsert(account.clone());
+        }
+        Arc::new(AccountPool::new(store))
+    }
+
+    /// A process-unique counter for test directories.
+    fn next_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn account(uid: &str, priority: i32) -> Account {
+        Account::from_json(&serde_json::json!({
+            "uid": uid,
+            "realm": "cn",
+            "priority": priority,
+            "accessToken": format!("tok-{uid}"),
+        }))
+    }
+
+    #[test]
+    fn the_highest_priority_band_is_used_first() {
+        let pool = pool_with(&[
+            account("low", 0),
+            account("high-a", 10),
+            account("high-b", 10),
+        ]);
+        let wait = std::time::Duration::from_millis(50);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let lease = pool
+                .lease(Realm::Cn, wait)
+                .unwrap_or_else(|e| panic!("{e}"));
+            seen.push(lease.uid().to_owned());
+            drop(lease);
+        }
+        // The two high-priority accounts alternate; the low one is never reached.
+        assert!(seen.iter().all(|uid| uid.starts_with("high")), "{seen:?}");
+        assert_ne!(seen[0], seen[1], "the band still round-robins");
+    }
+
+    #[test]
+    fn a_lower_band_is_used_only_when_the_higher_one_is_busy() {
+        let pool = pool_with(&[account("high", 10), account("low", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        let mut held = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_PER_ACCOUNT {
+            held.push(
+                pool.lease(Realm::Cn, wait)
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        let spill = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spill.uid(), "low", "the spare capacity is the low account");
+        drop(held);
+        drop(spill);
+        let again = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(again.uid(), "high", "capacity returns to the high account");
+    }
+
+    #[test]
+    fn a_negative_priority_sorts_below_the_default() {
+        let pool = pool_with(&[account("default", 0), account("spare", -5)]);
+        let wait = std::time::Duration::from_millis(50);
+        let first = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first.uid(), "default");
+        drop(first);
+    }
+
+    #[test]
+    fn equal_priorities_keep_round_robining() {
+        let pool = pool_with(&[account("a", 0), account("b", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        let first = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let second = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(first.uid(), second.uid());
     }
 }

@@ -128,6 +128,24 @@ something the next session needs to know.
   by a success, answered with `429` + `Retry-After` rather than a sleep, which
   would block a runtime worker. The PBKDF2 derivation runs on `spawn_blocking`
   for the same reason.
+- **Selection is priority-band round-robin, not a plain sort.** `Account::priority`
+  (clamped to ±100, default 0) groups the usable accounts; the highest band with a
+  free slot serves and a lower band is reached only when every account above it is
+  at its in-flight limit. Sorting the whole list instead would still hand a third
+  of the traffic to the lowest account while the preferred ones sat idle, which
+  would make the field decorative. Verified live: raising one account to 50 took
+  the whole rotation, and 100 took it back again.
+- **The Responses API is a translation, and a stateless one.** `responses_to_chat`
+  covers every input item type and flattens namespace tools (`db__query`) because
+  the upstream only understands flat functions; `chat_to_responses` renames them
+  back and echoes the client's own tool list instead of a hardcoded empty one —
+  the reference used to hardcode `tools: []`, which told a client the opposite of
+  what it had requested. `previous_response_id` is refused with the reason rather
+  than served with the context missing; `/responses/compact` is the exception,
+  because a compaction turn asks for a handoff summary and has nothing to replay.
+  Not ported, deliberately: the reference's own web-tool proxying and its
+  DeepSeek-specific DSML text tool-call fallback, neither of which the chat path
+  does either — porting them only here would make the two families disagree.
 - **There are no lint waivers in this repository, and that is deliberate.**
   Grepping `#[allow]`, `#[expect]`, `#![allow]` and `cfg_attr` over `src/` and
   `tests/` finds nothing, and `[lints]` in `Cargo.toml` is byte-identical to the

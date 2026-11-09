@@ -36,9 +36,9 @@ What the crate does:
   cat travel, buddy boxes and the streak butler, driven by a background
   scheduler with operator-configurable hour windows, plus a one-shot
   `POST /admin/welfare` for running a cycle by hand.
-- **API endpoints** — `GET /v1/models`, `POST /v1/chat/completions` and
-  `POST /v1/messages` (plus `count_tokens`), streaming and non-streaming,
-  backed by an account pool with failover.
+- **API endpoints** — `GET /v1/models`, `POST /v1/chat/completions`,
+  `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
+  and non-streaming, backed by an account pool with failover and priority.
 - **Operator routes** — `/admin/*` manages the pool live: import, list,
   enable/disable, retire and refresh accounts without restarting the process,
   behind a password that the first start mints and prints once.

@@ -26,6 +26,7 @@
 | `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | `src/api/admin.rs` | `/admin/*` 路由：登录、账号、刷新、福利 |
+| `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |

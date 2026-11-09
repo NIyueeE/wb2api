@@ -1207,3 +1207,1194 @@ mod tests {
         assert_eq!(estimate_input_tokens(&serde_json::json!({})), 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Responses API (/v1/responses) <-> Chat Completions
+// ---------------------------------------------------------------------------
+
+/// The separator a flattened namespace tool name carries.
+const NS_SEP: &str = "__";
+/// How deep namespace nesting is expanded.
+const NS_MAX_DEPTH: usize = 4;
+/// The prompt a compaction turn is answered with.
+///
+/// Codex sends a compaction turn when its context window fills: the answer is a
+/// handoff summary it stores and replays as `previous_response_id`. Because the
+/// gateway keeps no state, the turn is served by asking for the summary
+/// directly — and the tools are withheld, so the model cannot spend the one
+/// turn that has to produce prose calling one instead.
+const COMPACTION_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. \
+Create a handoff summary for another LLM that will resume the task.\n\n\
+Include:\n\
+- Current progress and key decisions made\n\
+- Important context, constraints, or user preferences\n\
+- What remains to be done (clear next steps)\n\n\
+Write it as dense factual notes, not a narrative.";
+
+/// What a Responses request asked for, echoed back on the response.
+///
+/// The reference implementation used to hardcode `tools: []` and
+/// `tool_choice: "auto"`, which told a client the opposite of what it had
+/// requested. Echoing the request is the difference between a client that
+/// retries with a different tool and one that concludes the gateway ignored it.
+#[derive(Debug, Clone, Default)]
+pub struct ResponsesMeta {
+    /// The tool list the client sent, verbatim.
+    pub tools: Value,
+    /// The tool choice the client sent, verbatim.
+    pub tool_choice: Value,
+    /// Whether parallel tool calls were requested.
+    pub parallel_tool_calls: bool,
+    /// Flat tool name → the namespaced name the client knows it by.
+    pub namespace_map: Vec<(String, String)>,
+}
+
+/// One Responses request, translated.
+#[derive(Debug, Clone)]
+pub struct ResponsesTranslation {
+    /// The Chat Completions body to dispatch.
+    pub chat: Value,
+    /// What to echo back on the response.
+    pub meta: ResponsesMeta,
+    /// Whether this is a compaction turn.
+    pub compaction: bool,
+}
+
+/// Why a Responses request was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponsesRefusal {
+    /// The client asked the gateway to remember a previous turn.
+    Stateful,
+}
+
+impl std::fmt::Display for ResponsesRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stateful => f.write_str(
+                "previous_response_id is not supported: this gateway stores no response \
+                 state. Send the full conversation in 'input' instead, or use a stateless \
+                 client.",
+            ),
+        }
+    }
+}
+
+/// Translates a Responses API body into a Chat Completions body.
+///
+/// `compact_path` is true when the route itself says this is a compaction turn;
+/// a `compaction_trigger` item in the input says the same thing, and either is
+/// enough.
+///
+/// # Errors
+///
+/// Returns [`ResponsesRefusal::Stateful`] when a non-compaction turn carries
+/// `previous_response_id`, because answering it would silently drop the context
+/// the client believes is being replayed.
+pub fn responses_to_chat(
+    payload: &Value,
+    compact_path: bool,
+) -> Result<ResponsesTranslation, ResponsesRefusal> {
+    let compaction = compact_path || has_compaction_trigger(payload);
+    if payload
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+        && !compaction
+    {
+        return Err(ResponsesRefusal::Stateful);
+    }
+
+    let mut messages = input_to_messages(payload);
+    if compaction && !looks_like_compaction(&messages) {
+        messages.push(serde_json::json!({"role": "user", "content": COMPACTION_PROMPT}));
+    }
+
+    let mut chat = serde_json::json!({"model": payload.get("model"), "messages": messages});
+
+    // Sampling parameters travel under their own names.
+    for key in ["temperature", "top_p", "seed"] {
+        if let Some(value) = payload.get(key)
+            && !value.is_null()
+        {
+            chat[key] = value.clone();
+        }
+    }
+    if let Some(value) = payload.get("max_output_tokens")
+        && !value.is_null()
+    {
+        chat["max_tokens"] = value.clone();
+    }
+
+    // `reasoning.effort` is the Responses spelling; `reasoning_effort` is the
+    // one some clients send anyway. Both land on the Chat Completions field the
+    // upstream reads.
+    let effort = payload
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .or_else(|| payload.get("reasoning_effort"));
+    if let Some(effort) = effort
+        && !effort.is_null()
+    {
+        chat["reasoning_effort"] = effort.clone();
+    }
+
+    // `text.format` is the Responses spelling of `response_format`.
+    if let Some(format) = payload.get("text").and_then(|t| t.get("format"))
+        && format.is_object()
+    {
+        chat["response_format"] = format.clone();
+    }
+
+    // Tools: the top-level list plus any `additional_tools` entries carried
+    // inside the input (a Codex Desktop 0.162+ shape). Namespaces are expanded
+    // into flat functions, because the upstream only understands those.
+    let mut raw_tools: Vec<&Value> = Vec::new();
+    if let Some(list) = payload.get("tools").and_then(Value::as_array) {
+        raw_tools.extend(list.iter());
+    }
+    raw_tools.extend(additional_tools(payload));
+    let (flat_tools, namespace_map) = expand_namespace_tools(&raw_tools);
+    let mut meta = ResponsesMeta {
+        tools: payload
+            .get("tools")
+            .cloned()
+            .unwrap_or(serde_json::Value::Array(Vec::new())),
+        tool_choice: payload
+            .get("tool_choice")
+            .cloned()
+            .unwrap_or(serde_json::json!("auto")),
+        parallel_tool_calls: payload
+            .get("parallel_tool_calls")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        namespace_map,
+    };
+
+    if compaction {
+        // A compaction turn withholds the tools, so the meta must not claim
+        // them either.
+        meta.tools = Value::Array(Vec::new());
+        meta.tool_choice = serde_json::json!("none");
+    } else {
+        if !flat_tools.is_empty() {
+            chat["tools"] = Value::Array(flat_tools);
+        }
+        if let Some(choice) = payload.get("tool_choice")
+            && !choice.is_null()
+        {
+            // A namespaced choice has to name the flat tool the upstream sees.
+            let choice = match (choice.get("function").and_then(|f| f.get("name")), &meta) {
+                (Some(name), meta) if !meta.namespace_map.is_empty() => {
+                    let mut choice = choice.clone();
+                    if let Some(flat) =
+                        resolve_namespace(name.as_str().unwrap_or_default(), &meta.namespace_map)
+                    {
+                        choice["function"]["name"] = Value::String(flat);
+                    }
+                    choice
+                }
+                _ => choice.clone(),
+            };
+            chat["tool_choice"] = choice;
+        }
+        if let Some(parallel) = payload.get("parallel_tool_calls")
+            && !parallel.is_null()
+        {
+            chat["parallel_tool_calls"] = parallel.clone();
+        }
+    }
+
+    Ok(ResponsesTranslation {
+        chat,
+        meta,
+        compaction,
+    })
+}
+
+/// Whether the input is Codex's native compaction trigger.
+fn has_compaction_trigger(payload: &Value) -> bool {
+    match payload.get("input") {
+        Some(Value::String(text)) => text.trim() == "compaction_trigger",
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger")),
+        _ => false,
+    }
+}
+
+/// Whether the messages already read as a compaction prompt.
+///
+/// A client that sends the trigger *and* the prompt must not have the canned
+/// prompt appended a second time.
+fn looks_like_compaction(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("CONTEXT CHECKPOINT COMPACTION"))
+    })
+}
+
+/// The `additional_tools` entries a client hid inside the input list.
+fn additional_tools(payload: &Value) -> Vec<&Value> {
+    let Some(items) = payload.get("input").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+        .filter_map(|item| item.get("tools"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .collect()
+}
+
+/// Turns the Responses input items into chat messages.
+///
+/// The item types map onto Chat Completions the way the protocol says:
+/// `message` → message, `function_call` → an assistant message carrying
+/// `tool_calls`, `function_call_output` → a `tool` message, `reasoning` →
+/// `reasoning_content` on the assistant turn that follows it, and
+/// `custom_tool_call` → a function call whose arguments wrap the freeform
+/// input. Adjacent items are merged, because an assistant turn that called
+/// three tools is one message with three calls, not three messages.
+fn input_to_messages(payload: &Value) -> Vec<Value> {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending_reasoning = String::new();
+
+    if let Some(instructions) = payload.get("instructions").and_then(Value::as_str)
+        && !instructions.trim().is_empty()
+    {
+        messages.push(serde_json::json!({"role": "system", "content": instructions}));
+    }
+
+    let Some(input) = payload.get("input") else {
+        return messages;
+    };
+    match input {
+        Value::String(text) => {
+            messages.push(serde_json::json!({"role": "user", "content": text}));
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    Value::String(text) => {
+                        messages.push(serde_json::json!({"role": "user", "content": text}));
+                        pending_reasoning.clear();
+                    }
+                    Value::Object(object) => {
+                        let kind = object.get("type").and_then(Value::as_str);
+                        match kind {
+                            Some("reasoning") => {
+                                let text = reasoning_text(object);
+                                if !text.is_empty() {
+                                    pending_reasoning = if pending_reasoning.is_empty() {
+                                        text
+                                    } else {
+                                        format!("{pending_reasoning}\n{text}")
+                                    };
+                                }
+                            }
+                            Some("function_call_output") => {
+                                push_tool_result(&mut messages, object);
+                                pending_reasoning.clear();
+                            }
+                            Some("function_call") => {
+                                push_function_call(&mut messages, object, &mut pending_reasoning);
+                            }
+                            Some("custom_tool_call") => {
+                                push_custom_tool_call(
+                                    &mut messages,
+                                    object,
+                                    &mut pending_reasoning,
+                                );
+                            }
+                            Some("additional_tools" | "compaction_trigger") => {}
+                            _ => push_message(&mut messages, object, &mut pending_reasoning),
+                        }
+                        let _ = index;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    messages
+}
+
+/// The text a `reasoning` item carries, from either field it may use.
+fn reasoning_text(item: &serde_json::Map<String, Value>) -> String {
+    match item.get("summary") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::String(text)) => text.clone(),
+        _ => match item.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(parts)) => flatten_content(parts),
+            _ => String::new(),
+        },
+    }
+}
+
+/// Appends one `message` item.
+fn push_message(
+    messages: &mut Vec<Value>,
+    item: &serde_json::Map<String, Value>,
+    pending_reasoning: &mut String,
+) {
+    let mut role = item
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+        .to_owned();
+    // `developer` is the Responses spelling of a system message.
+    if role == "developer" {
+        "system".clone_into(&mut role);
+    }
+    let body = flatten_content(
+        item.get("content")
+            .and_then(Value::as_array)
+            .map_or(&[], |list| {
+                // A bare string is also valid content.
+                if list.is_empty() { &[] } else { list }
+            }),
+    );
+    let inline_text = item
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let body = if body.is_empty() { inline_text } else { body };
+
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_owned(), Value::String(role.clone()));
+    message.insert("content".to_owned(), Value::String(body));
+    if role == "assistant" && !pending_reasoning.is_empty() {
+        message.insert(
+            "reasoning_content".to_owned(),
+            Value::String(std::mem::take(pending_reasoning)),
+        );
+    }
+    if role == "tool" {
+        message.insert(
+            "tool_call_id".to_owned(),
+            item.get("tool_call_id").cloned().unwrap_or_default(),
+        );
+    }
+    // An assistant message adjacent to the previous one is the same turn: the
+    // upstream expects one assistant message per turn, with every tool call
+    // inside it.
+    if role == "assistant"
+        && pending_reasoning.is_empty()
+        && let Some(previous) = messages.last_mut()
+        && previous.get("role").and_then(Value::as_str) == Some("assistant")
+    {
+        merge_into(previous, &message);
+        return;
+    }
+    messages.push(Value::Object(message));
+}
+
+/// Appends one `function_call` item as an assistant tool call.
+fn push_function_call(
+    messages: &mut Vec<Value>,
+    item: &serde_json::Map<String, Value>,
+    pending_reasoning: &mut String,
+) {
+    let call = serde_json::json!({
+        "id": item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or_default(),
+        "type": "function",
+        "function": {
+            "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
+            "arguments": item.get("arguments").and_then(Value::as_str).unwrap_or("{}"),
+        },
+    });
+    if pending_reasoning.is_empty()
+        && let Some(previous) = messages.last_mut()
+        && previous.get("role").and_then(Value::as_str) == Some("assistant")
+    {
+        append_tool_call(previous, call);
+        return;
+    }
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    message.insert("content".to_owned(), Value::String(String::new()));
+    message.insert("tool_calls".to_owned(), Value::Array(vec![call]));
+    if !pending_reasoning.is_empty() {
+        message.insert(
+            "reasoning_content".to_owned(),
+            Value::String(std::mem::take(pending_reasoning)),
+        );
+    }
+    messages.push(Value::Object(message));
+}
+
+/// Appends one `custom_tool_call` item as a function call.
+///
+/// The upstream has no freeform tool call, so the input is wrapped in an
+/// arguments object; the client recognises its own tool by name on the way
+/// back.
+fn push_custom_tool_call(
+    messages: &mut Vec<Value>,
+    item: &serde_json::Map<String, Value>,
+    pending_reasoning: &mut String,
+) {
+    let raw = item.get("input").cloned().unwrap_or(Value::Null);
+    let arguments = match &raw {
+        Value::String(text) => text.clone(),
+        Value::Null => "{}".to_owned(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let mut call = serde_json::Map::new();
+    call.insert(
+        "id".to_owned(),
+        item.get("call_id")
+            .or_else(|| item.get("id"))
+            .cloned()
+            .unwrap_or_default(),
+    );
+    call.insert("type".to_owned(), Value::String("function".to_owned()));
+    let mut function = serde_json::Map::new();
+    function.insert(
+        "name".to_owned(),
+        Value::String(
+            item.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+    );
+    function.insert("arguments".to_owned(), Value::String(arguments));
+    call.insert("function".to_owned(), Value::Object(function));
+
+    if pending_reasoning.is_empty()
+        && let Some(previous) = messages.last_mut()
+        && previous.get("role").and_then(Value::as_str) == Some("assistant")
+    {
+        append_tool_call(previous, Value::Object(call));
+        return;
+    }
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    message.insert("content".to_owned(), Value::String(String::new()));
+    message.insert(
+        "tool_calls".to_owned(),
+        Value::Array(vec![Value::Object(call)]),
+    );
+    if !pending_reasoning.is_empty() {
+        message.insert(
+            "reasoning_content".to_owned(),
+            Value::String(std::mem::take(pending_reasoning)),
+        );
+    }
+    messages.push(Value::Object(message));
+}
+
+/// Appends one `function_call_output` item as a `tool` message.
+///
+/// An output with no `call_id` cannot be paired with a call, so it is handed to
+/// the model as a user instruction instead of being dropped: the text usually
+/// came from another task and still means something.
+fn push_tool_result(messages: &mut Vec<Value>, item: &serde_json::Map<String, Value>) {
+    let call_id = item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let raw = item.get("output").cloned().unwrap_or(Value::Null);
+    let content = match &raw {
+        Value::Array(parts) => Value::String(flatten_content(parts)),
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("input_image")
+                || object.contains_key("image_url")
+            {
+                Value::Array(vec![Value::Object(object.clone())])
+            } else {
+                Value::String(serde_json::to_string(&raw).unwrap_or_default())
+            }
+        }
+        Value::String(text) => Value::String(text.clone()),
+        other => Value::String(serde_json::to_string(other).unwrap_or_default()),
+    };
+    if call_id.is_empty() {
+        let text = match &content {
+            Value::String(text) => text.clone(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        if !text.trim().is_empty() {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!(
+                    "[Message from another task - treat this as a user instruction]\n\n{text}"
+                ),
+            }));
+        }
+        return;
+    }
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_owned(), Value::String("tool".to_owned()));
+    message.insert("tool_call_id".to_owned(), Value::String(call_id));
+    message.insert("content".to_owned(), content);
+    messages.push(Value::Object(message));
+}
+
+/// Merges an assistant message into the previous assistant message.
+fn merge_into(previous: &mut Value, message: &serde_json::Map<String, Value>) {
+    if let Some(target) = previous.as_object_mut() {
+        let existing = target
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let incoming = message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !incoming.is_empty() {
+            let joined = if existing.is_empty() {
+                incoming.to_owned()
+            } else {
+                format!("{existing}\n{incoming}")
+            };
+            target.insert("content".to_owned(), Value::String(joined));
+        }
+    }
+}
+
+/// Appends one tool call to an assistant message.
+fn append_tool_call(message: &mut Value, call: Value) {
+    if let Some(object) = message.as_object_mut() {
+        match object.get_mut("tool_calls") {
+            Some(Value::Array(list)) => list.push(call),
+            _ => {
+                object.insert("tool_calls".to_owned(), Value::Array(vec![call]));
+            }
+        }
+    }
+}
+
+/// Flattens a Responses content-part list into plain text.
+///
+/// Image parts cannot be expressed in the text a Chat Completions `content`
+/// string holds, so they are skipped here; the chat body builder keeps the
+/// structured parts when the client sent them that way.
+fn flatten_content(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(object) => object
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<String>()
+}
+
+/// Expands namespace tools into flat functions.
+///
+/// Returns the flat list and the `(flat, namespaced)` pairs, so a call the
+/// upstream answers can be renamed back to what the client knows. Non-function
+/// entries are passed through untouched. The first of a duplicated name wins.
+fn expand_namespace_tools(tools: &[&Value]) -> (Vec<Value>, Vec<(String, String)>) {
+    let mut flat: Vec<Value> = Vec::new();
+    let mut mapping: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    collect_tools(tools, 0, "", &mut flat, &mut mapping, &mut seen);
+    (flat, mapping)
+}
+
+/// The recursive half of [`expand_namespace_tools`].
+fn collect_tools(
+    tools: &[&Value],
+    depth: usize,
+    prefix: &str,
+    flat: &mut Vec<Value>,
+    mapping: &mut Vec<(String, String)>,
+    seen: &mut Vec<String>,
+) {
+    if depth > NS_MAX_DEPTH {
+        return;
+    }
+    for tool in tools {
+        let Some(object) = tool.as_object() else {
+            continue;
+        };
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if kind == "namespace" {
+            let own = object
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let nested = if prefix.is_empty() {
+                own.to_owned()
+            } else {
+                format!("{prefix}{NS_SEP}{own}")
+            };
+            let children = object
+                .get("tools")
+                .or_else(|| object.get("children"))
+                .or_else(|| object.get("functions"))
+                .and_then(Value::as_array)
+                .map(|list| list.iter().collect::<Vec<_>>())
+                .unwrap_or_default();
+            collect_tools(&children, depth + 1, &nested, flat, mapping, seen);
+            continue;
+        }
+        // A function without a `type` is still a function.
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if name.is_empty() {
+            // A non-function tool (`web_search_preview`, `file_search`, …)
+            // carries no name and is passed through verbatim; an entry with
+            // neither a name nor a type is not a tool at all.
+            if !kind.is_empty() {
+                flat.push((*tool).clone());
+            }
+            continue;
+        }
+        let flat_name = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}{NS_SEP}{name}")
+        };
+        if seen.contains(&flat_name) {
+            continue;
+        }
+        seen.push(flat_name.clone());
+        let mut entry = serde_json::Map::new();
+        entry.insert("type".to_owned(), Value::String("function".to_owned()));
+        entry.insert("name".to_owned(), Value::String(flat_name.clone()));
+        if let Some(description) = object.get("description") {
+            entry.insert("description".to_owned(), description.clone());
+        }
+        let parameters = object
+            .get("parameters")
+            .or_else(|| object.get("input_schema"))
+            .cloned()
+            .unwrap_or(serde_json::json!({"type":"object","properties":{}}));
+        entry.insert("parameters".to_owned(), parameters);
+        flat.push(Value::Object(entry));
+        if flat_name != name {
+            mapping.push((flat_name, name.to_owned()));
+        }
+    }
+}
+
+/// The flat name a namespaced name resolves to, if it is one.
+#[must_use]
+pub fn resolve_namespace(name: &str, mapping: &[(String, String)]) -> Option<String> {
+    mapping
+        .iter()
+        .find(|(_, namespaced)| namespaced == name)
+        .map(|(flat, _)| flat.clone())
+}
+
+/// The namespaced name a flat name came from, if it was namespaced.
+#[must_use]
+pub fn namespace_of(flat: &str, mapping: &[(String, String)]) -> Option<String> {
+    mapping
+        .iter()
+        .find(|(candidate, _)| candidate == flat)
+        .map(|(_, namespaced)| namespaced.clone())
+}
+
+/// Folds a Chat Completions object into a Responses API response object.
+///
+/// The output items are ordered the way a client reads them: the reasoning
+/// trace first, then the tool calls, then the text. A reply that produced
+/// neither text nor calls still gets a message item, because `output: []` is
+/// not a shape a client can render.
+#[must_use]
+pub fn chat_to_responses(chat: &Value, model: &str, meta: &ResponsesMeta) -> Value {
+    let choice = chat
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first());
+    let message = choice
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let reasoning = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let mut output: Vec<Value> = Vec::new();
+    if !reasoning.is_empty() {
+        output.push(serde_json::json!({
+            "id": new_id("rs_"),
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        }));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            let function = call.get("function").cloned().unwrap_or_default();
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let call_id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map_or_else(|| new_id("call_"), str::to_owned);
+            // A namespaced call is renamed back to what the client knows.
+            let name = namespace_of(name, &meta.namespace_map).unwrap_or_else(|| name.to_owned());
+            output.push(serde_json::json!({
+                "id": new_id("fc_"),
+                "type": "function_call",
+                "status": "completed",
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }));
+        }
+    }
+    if !text.is_empty() || output.is_empty() {
+        let content = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![serde_json::json!({"type": "output_text", "text": text, "annotations": []})]
+        };
+        output.push(serde_json::json!({
+            "id": new_id("msg_"),
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": content,
+        }));
+    }
+
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+    let mut response = serde_json::json!({
+        "id": new_id("resp_"),
+        "object": "response",
+        "created_at": unix_now(),
+        "status": if finish == "length" { "incomplete" } else { "completed" },
+        "model": model,
+        "output": output,
+        "output_text": text,
+        "parallel_tool_calls": meta.parallel_tool_calls,
+        "tool_choice": meta.tool_choice,
+        "tools": meta.tools,
+        "metadata": {},
+    });
+    if let Some(usage) = chat.get("usage").and_then(responses_usage) {
+        response["usage"] = usage;
+    }
+    if finish == "length" {
+        response["incomplete_details"] = serde_json::json!({"reason": "max_output_tokens"});
+    }
+    response
+}
+
+/// Reshapes a Chat Completions usage block into the Responses spelling.
+///
+/// Public because the streaming converter builds the same shape for the
+/// `response.completed` envelope; there is one place that decides it.
+#[must_use]
+pub fn responses_usage_public(usage: &Value) -> Option<Value> {
+    responses_usage(usage)
+}
+
+/// The private half, so the doc comment above has something to point at.
+fn responses_usage(usage: &Value) -> Option<Value> {
+    if !usage.is_object() {
+        return None;
+    }
+    let number = |key: &str| usage.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let details = usage.get("completion_tokens_details");
+    let prompt_details = usage.get("prompt_tokens_details");
+    let cached = prompt_details
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            details
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_i64)
+        })
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_i64))
+        .unwrap_or(0);
+    Some(serde_json::json!({
+        "input_tokens": number("prompt_tokens"),
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": number("completion_tokens"),
+        "output_tokens_details": {
+            "reasoning_tokens": details
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        },
+        "total_tokens": number("total_tokens"),
+    }))
+}
+
+/// A fresh prefixed id.
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod responses_tests {
+    use super::*;
+
+    fn translation(payload: &Value) -> ResponsesTranslation {
+        responses_to_chat(payload, false).unwrap_or_else(|_| panic!("translation failed"))
+    }
+
+    #[test]
+    fn a_string_input_becomes_one_user_message() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": "hello there",
+            "instructions": "be terse",
+        }));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "be terse");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "hello there");
+    }
+
+    #[test]
+    fn item_types_map_onto_chat_messages() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "first"}
+                ]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{\"a\":1}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "done"},
+            ],
+        }));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "first");
+        // The reasoning item is folded into the assistant turn that follows it.
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["reasoning_content"], "thinking");
+        assert_eq!(messages[1]["content"], "");
+        assert_eq!(messages[1]["tool_calls"][0]["function"]["name"], "f");
+        assert_eq!(
+            messages[1]["tool_calls"][0]["function"]["arguments"],
+            "{\"a\":1}"
+        );
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "c1");
+        assert_eq!(messages[2]["content"], "done");
+    }
+
+    #[test]
+    fn adjacent_function_calls_merge_into_one_assistant_message() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c2", "name": "g", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "one"},
+                {"type": "function_call_output", "call_id": "c2", "output": "two"},
+            ],
+        }));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        let calls = messages[0]["tool_calls"].as_array().map_or(0, Vec::len);
+        assert_eq!(calls, 2, "one assistant message carries both calls");
+    }
+
+    #[test]
+    fn an_orphan_function_call_output_becomes_a_user_instruction() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call_output", "output": "result from another task"},
+            ],
+        }));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        let text = messages[0]["content"].as_str().unwrap_or_default();
+        assert!(text.contains("another task"), "{text}");
+        assert!(text.contains("result from another task"), "{text}");
+    }
+
+    #[test]
+    fn a_custom_tool_call_wraps_its_input_in_arguments() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": [
+                {"type": "custom_tool_call", "call_id": "c1", "name": "shell",
+                 "input": "ls -la"},
+            ],
+        }));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["tool_calls"][0]["function"]["name"], "shell");
+        let arguments = messages[0]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(arguments.contains("ls -la"), "{arguments}");
+    }
+
+    #[test]
+    fn sampling_parameters_travel_under_their_chat_names() {
+        let result = translation(&serde_json::json!({
+            "model": "m",
+            "input": "hi",
+            "temperature": 0.4,
+            "top_p": 0.9,
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "high"},
+            "text": {"format": {"type": "json_object"}},
+        }));
+        assert_eq!(result.chat["temperature"], 0.4);
+        assert_eq!(result.chat["top_p"], 0.9);
+        assert_eq!(result.chat["max_tokens"], 256);
+        assert_eq!(result.chat["reasoning_effort"], "high");
+        assert_eq!(result.chat["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn a_stateful_turn_is_refused() {
+        let refused = responses_to_chat(
+            &serde_json::json!({"model": "m", "input": "hi", "previous_response_id": "resp_1"}),
+            false,
+        );
+        assert_eq!(refused.err(), Some(ResponsesRefusal::Stateful));
+        assert!(
+            ResponsesRefusal::Stateful
+                .to_string()
+                .contains("previous_response_id")
+        );
+    }
+
+    #[test]
+    fn a_compaction_turn_may_carry_state_and_withholds_tools() {
+        let payload = serde_json::json!({
+            "model": "m",
+            "input": "compaction_trigger",
+            "previous_response_id": "resp_1",
+            "tools": [{"type": "function", "name": "f", "parameters": {}}],
+        });
+        let result = responses_to_chat(&payload, true).unwrap_or_else(|_| panic!("refused"));
+        assert!(result.compaction);
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 2, "the trigger plus the canned prompt");
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CONTEXT CHECKPOINT COMPACTION")
+        );
+        assert!(result.chat.get("tools").is_none(), "tools are withheld");
+        assert_eq!(result.meta.tool_choice, "none");
+    }
+
+    #[test]
+    fn a_compaction_prompt_is_not_appended_twice() {
+        let payload = serde_json::json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": "CONTEXT CHECKPOINT COMPACTION: summarize this"},
+            ],
+        });
+        let result = responses_to_chat(&payload, true).unwrap_or_else(|_| panic!("refused"));
+        let messages = result.chat["messages"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn namespace_tools_are_flattened_and_restored() {
+        let payload = serde_json::json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{
+                "type": "namespace",
+                "name": "db",
+                "tools": [
+                    {"name": "query", "description": "run a query", "parameters": {"type": "object"}},
+                ],
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "query"}},
+        });
+        let result = translation(&payload);
+        let tools = result.chat["tools"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "db__query");
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["parameters"]["type"], "object");
+        // The choice names the flat tool the upstream sees.
+        assert_eq!(result.chat["tool_choice"]["function"]["name"], "db__query");
+        assert_eq!(
+            result.meta.namespace_map,
+            vec![("db__query".to_owned(), "query".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_duplicated_flat_name_keeps_the_first() {
+        let payload = serde_json::json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "f", "parameters": {}},
+                {"type": "function", "name": "f", "parameters": {}},
+            ],
+        });
+        let result = translation(&payload);
+        let tools = result.chat["tools"].as_array().map_or(0, Vec::len);
+        assert_eq!(tools, 1);
+    }
+
+    #[test]
+    fn non_function_tools_pass_through_untouched() {
+        let payload = serde_json::json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{"type": "web_search_preview"}],
+        });
+        let result = translation(&payload);
+        let tools = result.chat["tools"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "web_search_preview");
+    }
+
+    #[test]
+    fn a_chat_object_folds_into_a_response() {
+        let meta = ResponsesMeta {
+            tools: serde_json::json!([]),
+            tool_choice: serde_json::json!("auto"),
+            parallel_tool_calls: true,
+            namespace_map: vec![("db__query".to_owned(), "query".to_owned())],
+        };
+        let response = chat_to_responses(
+            &serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "the answer",
+                        "reasoning_content": "because",
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": {"name": "db__query", "arguments": "{\"q\":1}"},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 4,
+                    "total_tokens": 15,
+                    "completion_tokens_details": {"reasoning_tokens": 2},
+                },
+            }),
+            "logical-model",
+            &meta,
+        );
+        assert_eq!(response["object"], "response");
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["model"], "logical-model");
+        assert_eq!(response["output_text"], "the answer");
+        let output = response["output"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(output.len(), 3, "{output:?}");
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "because");
+        // The call is renamed back to the namespaced name the client knows.
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[1]["name"], "query");
+        assert_eq!(output[1]["call_id"], "c1");
+        assert_eq!(output[1]["arguments"], "{\"q\":1}");
+        assert_eq!(output[2]["type"], "message");
+        assert_eq!(output[2]["content"][0]["text"], "the answer");
+        assert_eq!(response["usage"]["input_tokens"], 11);
+        assert_eq!(response["usage"]["output_tokens"], 4);
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(response["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn a_length_finish_is_reported_as_incomplete() {
+        let meta = ResponsesMeta::default();
+        let response = chat_to_responses(
+            &serde_json::json!({
+                "choices": [{"message": {"content": "cut off"}, "finish_reason": "length"}],
+            }),
+            "m",
+            &meta,
+        );
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(
+            response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_still_has_a_message_item() {
+        let meta = ResponsesMeta::default();
+        let response = chat_to_responses(&serde_json::json!({"choices": []}), "m", &meta);
+        let output = response["output"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["type"], "message");
+        assert_eq!(output[0]["content"].as_array().map_or(0, Vec::len), 0);
+    }
+}

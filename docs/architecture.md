@@ -42,7 +42,7 @@ into what the client asked for.
 | `identity` | the desktop / VSCode / CLI outbound header families |
 | `account` | the credential model, JWT claim reading, header sets |
 | `store` | one JSON file per account under `accounts/` |
-| `pool` | selection, cooldowns and in-flight slots |
+| `pool` | priority-band selection, cooldowns and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
 | `password` | the operator password: digest, verification, change |
@@ -51,6 +51,7 @@ into what the client asked for.
 | `upstream` | the chat channel: body building, failover, SSE folding |
 | `api` | the router, the shared state, the client-facing error mapping |
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
+| `api::responses` | the `OpenAI` Responses routes and their translation |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
 

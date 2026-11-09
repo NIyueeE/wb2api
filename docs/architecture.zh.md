@@ -39,7 +39,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `identity` | 桌面端 / VSCode / CLI 三套出站头族 |
 | `account` | 凭证模型、JWT 声明读取、出站头集 |
 | `store` | `accounts/` 下每个账号一个 JSON 文件 |
-| `pool` | 选择、冷却与在飞名额 |
+| `pool` | 按优先级分组选择、冷却与在飞名额 |
 | `http` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `auth` | 设备流登录与令牌轮换 |
 | `password` | 运维口令：摘要、校验、修改 |
@@ -48,6 +48,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `upstream` | 对话通道：请求体构造、故障转移、SSE 折叠 |
 | `api` | 路由、共享状态、面向客户端的错误映射 |
 | `api::admin` | 运维路由：登录、账号、刷新、福利 |
+| `api::responses` | `OpenAI` Responses 路由及其翻译 |
 | `welfare` | 每日福利周期及其各例行 |
 | `scheduler` | 驱动 `welfare` 的后台循环 |
 

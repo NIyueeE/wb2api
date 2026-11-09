@@ -330,6 +330,8 @@ counts rather than values:
 | `POST /v1/chat/completions` | `OpenAI` |
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/messages/count_tokens` | Anthropic Messages |
+| `POST /v1/responses` | `OpenAI` Responses |
+| `POST /v1/responses/compact` | `OpenAI` Responses (compaction) |
 
 Each route is also mounted without the `/v1` prefix, so a client configured with
 either base URL works. The key goes in `Authorization: Bearer <key>`; the
@@ -404,6 +406,69 @@ expects, with one `content_block_start` / `content_block_delta` /
 `content_block_stop` triple per block, and `count_tokens` answers with an
 estimate rather than a real tokenizer: `{"input_tokens":9}`.
 
+### The Responses API
+
+`POST /v1/responses` is a translation, not a pass-through: the upstream speaks
+Chat Completions only. The request's `input` becomes messages, `instructions`
+becomes the system prompt, `text.format` becomes `response_format`, and
+`reasoning.effort` lands on the field the upstream reads:
+
+```bash
+curl -s http://127.0.0.1:8788/v1/responses \
+  -H 'Authorization: Bearer key-one' -H 'Content-Type: application/json' \
+  -d '{"model":"mock-model-a","instructions":"be terse",
+       "input":[{"type":"message","role":"user","content":"你好"}]}'
+```
+
+```json
+{
+  "id": "resp_…",
+  "object": "response",
+  "status": "completed",
+  "model": "mock-model-a",
+  "output_text": "Hello from the mock",
+  "output": [
+    {"type": "reasoning", "status": "completed",
+     "summary": [{"type": "summary_text", "text": "先想一下……"}]},
+    {"type": "message", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "text": "Hello from the mock"}]}
+  ],
+  "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15,
+            "output_tokens_details": {"reasoning_tokens": 0}}
+}
+```
+
+Streaming emits the item lifecycle a client stitches its items from — one
+reasoning item, one message item, one per tool call — each announced before its
+first delta and closed after its last, with a monotonic `sequence_number` on
+every frame:
+
+```
+event: response.created            → response.in_progress
+event: response.output_item.added  (reasoning, output_index 0)
+event: response.reasoning_summary_part.added / …text.delta
+event: response.output_item.added  (message, output_index 1)
+event: response.content_part.added / response.output_text.delta
+event: response.reasoning_summary_text.done / …part.done
+event: response.output_item.done   (reasoning)
+event: response.output_text.done / response.content_part.done
+event: response.output_item.done   (message)
+event: response.completed
+```
+
+Two behaviours are worth knowing before building on it:
+
+- **The gateway stores no response state.** A turn carrying
+  `previous_response_id` is answered `400` with that reason rather than being
+  served with the context quietly missing — the one exception is
+  `/v1/responses/compact`, which asks for a handoff summary instead of a
+  continuation and therefore has nothing to replay.
+- **Namespace tools are flattened.** A client that declares
+  `{"type":"namespace","name":"db","tools":[…]}` has those calls sent upstream as
+  `db__query`, because the upstream only understands flat functions; the call is
+  renamed back to `query` on the way out, and the response echoes the tool list
+  the client actually sent.
+
 A request that cannot be served is answered in the vocabulary of the route it
 came in from, so a client's own error parser keeps working. With no usable
 account:
@@ -417,11 +482,33 @@ account:
 ## How the queue picks an account
 
 Dispatch is per request and deliberately simple: filter to the accounts that can
-serve the region, then take the next one in round-robin order, skipping anything
-cooling down or already in flight. One account may hold two requests at a time
+serve the region, group them by priority, and round-robin inside the highest
+group that still has a free slot, skipping anything cooling down or already in
+flight. One account may hold two requests at a time
 (`MAX_IN_FLIGHT_PER_ACCOUNT`); when every candidate is busy the request waits up
 to `WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a busy pool is a
 transient state rather than a configuration error.
+
+Priority is the knob that decides which of those accounts is preferred:
+
+```bash
+curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"priority":50}'
+```
+
+A higher number wins, and a lower group is only reached when every account above
+it is at its in-flight limit — so raising one account to 50 takes the whole
+rotation until it is busy, at which point the rest take the overflow. That is
+deliberate: a plain sort would still hand a third of the traffic to the lowest
+account while the preferred ones sat idle. The value is clamped to ±100 and
+defaults to 0, and it lands in the credential file like everything else:
+
+```
+demo-uid-0001 priority 100 ready
+demo-uid-0002 priority 50  ready
+demo-uid-0003 priority 0   ready
+```
 
 A request that fails moves to the next account, so one throttled credential
 never fails a whole turn — up to `MAX_ATTEMPTS` (4) tries. A `401` refreshes the
@@ -434,8 +521,8 @@ Requests carry a session key: the `x-session-id` / `x-conversation-id` headers,
 the payload's `session_id` / `conversation_id`, or — when the client sends
 nothing — one derived from the conversation's opening messages. That key becomes
 the upstream conversation id, so a multi-turn conversation that stays on one
-account keeps its prompt cache warm. The account itself is still chosen
-round-robin per request.
+account keeps its prompt cache warm. The account itself is still chosen per
+request, round-robin inside its priority band.
 
 ## Run the welfare cycle
 

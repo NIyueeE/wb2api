@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::api::translate::namespace_of;
 use crate::upstream::sse::UpstreamChunk;
 
 /// One client-facing SSE frame.
@@ -510,6 +511,468 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// One tool call being accumulated across chunks.
+#[derive(Debug, Clone)]
+struct ToolCallItem {
+    /// The upstream's index for this call.
+    index: usize,
+    /// The item id the client sees.
+    item_id: String,
+    /// The call id, minted when the upstream sends none.
+    call_id: String,
+    /// The tool name.
+    name: String,
+    /// The accumulated arguments.
+    arguments: String,
+    /// The output index this item occupies.
+    output_index: usize,
+}
+
+/// The state machine behind a Responses API streaming response.
+///
+/// The upstream speaks Chat Completions, so this converter invents the item
+/// structure the Responses protocol expects: one reasoning item, one message
+/// item and one item per tool call, each announced before its first delta and
+/// closed after its last. The event names and the `sequence_number` on every
+/// frame are what a client uses to stitch the items together, so they are
+/// emitted in the order the protocol specifies rather than as the deltas
+/// happen to arrive.
+#[derive(Debug)]
+pub struct ResponsesStreamConverter {
+    /// The id every frame of this reply carries.
+    response_id: String,
+    /// The model id the client asked for.
+    model: String,
+    /// What to echo back on the response objects.
+    meta: crate::api::translate::ResponsesMeta,
+    /// The reasoning item id.
+    reasoning_id: String,
+    /// The message item id.
+    message_id: String,
+    /// The running sequence number.
+    sequence: u64,
+    /// The concatenated reasoning trace.
+    reasoning: String,
+    /// The concatenated text.
+    text: String,
+    /// Whether the reasoning item has been announced.
+    reasoning_open: bool,
+    /// Whether the message item has been announced.
+    message_open: bool,
+    /// The tool calls, in the order the upstream indexed them.
+    tool_calls: Vec<ToolCallItem>,
+    /// The last usage block seen.
+    usage: Option<Value>,
+    /// The finish reason held back until everything is flushed.
+    finish: Option<String>,
+}
+
+impl ResponsesStreamConverter {
+    /// Builds a converter for one reply.
+    #[must_use]
+    pub fn new(model: &str, meta: crate::api::translate::ResponsesMeta) -> Self {
+        Self {
+            response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+            model: model.to_owned(),
+            meta,
+            reasoning_id: format!("rs_{}", uuid::Uuid::new_v4().simple()),
+            message_id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
+            sequence: 0,
+            reasoning: String::new(),
+            text: String::new(),
+            reasoning_open: false,
+            message_open: false,
+            tool_calls: Vec::new(),
+            usage: None,
+            finish: None,
+        }
+    }
+
+    /// The opening frames: `response.created` and `response.in_progress`.
+    ///
+    /// A client that has seen neither cannot render anything, so they go out
+    /// before the first delta rather than with it.
+    pub fn start(&mut self) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        if self.sequence > 0 {
+            return frames;
+        }
+        let created = self.response("in_progress");
+        frames.push(self.event(
+            "response.created",
+            serde_json::json!({"response": created.clone()}),
+        ));
+        frames.push(self.event(
+            "response.in_progress",
+            serde_json::json!({"response": created}),
+        ));
+        frames
+    }
+
+    /// Feeds one upstream chunk, returning the frames to write.
+    pub fn feed(&mut self, chunk: &UpstreamChunk) -> Vec<Frame> {
+        let mut frames = self.start();
+        if let Some(usage) = chunk.usage() {
+            self.usage = Some(usage.clone());
+        }
+        let Some(delta) = chunk.delta() else {
+            return frames;
+        };
+        let delta = clean_delta(delta);
+        frames.extend(self.feed_reasoning(&delta));
+        frames.extend(self.feed_content(&delta));
+        frames.extend(self.feed_tool_calls(&delta));
+        if let Some(reason) = chunk.finish_reason() {
+            self.finish = Some(reason.to_owned());
+        }
+        frames
+    }
+
+    /// The reasoning trace: announce the item, then stream its deltas.
+    fn feed_reasoning(&mut self, delta: &Value) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) else {
+            return frames;
+        };
+        if reasoning.is_empty() {
+            return frames;
+        }
+        self.reasoning.push_str(reasoning);
+        if !self.reasoning_open {
+            self.reasoning_open = true;
+            frames.push(self.event(
+                "response.output_item.added",
+                serde_json::json!({
+                    "output_index": 0,
+                    "item": self.reasoning_item("in_progress"),
+                }),
+            ));
+            frames.push(self.event(
+                "response.reasoning_summary_part.added",
+                serde_json::json!({
+                    "item_id": self.reasoning_id,
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""},
+                }),
+            ));
+        }
+        frames.push(self.event(
+            "response.reasoning_summary_text.delta",
+            serde_json::json!({
+                "item_id": self.reasoning_id,
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": reasoning,
+            }),
+        ));
+        frames
+    }
+
+    /// The answer text: announce the message item, then stream its deltas.
+    fn feed_content(&mut self, delta: &Value) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let Some(content) = delta.get("content").and_then(Value::as_str) else {
+            return frames;
+        };
+        if content.is_empty() {
+            return frames;
+        }
+        self.text.push_str(content);
+        let output_index = self.message_output_index();
+        if !self.message_open {
+            self.message_open = true;
+            frames.push(self.event(
+                "response.output_item.added",
+                serde_json::json!({
+                    "output_index": output_index,
+                    "item": self.message_item("in_progress"),
+                }),
+            ));
+            frames.push(self.event(
+                "response.content_part.added",
+                serde_json::json!({
+                    "item_id": self.message_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                }),
+            ));
+        }
+        frames.push(self.event(
+            "response.output_text.delta",
+            serde_json::json!({
+                "item_id": self.message_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "delta": content,
+            }),
+        ));
+        frames
+    }
+
+    /// The tool calls: one item each, announced before its first delta.
+    fn feed_tool_calls(&mut self, delta: &Value) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
+            return frames;
+        };
+        for call in calls {
+            let index = usize::try_from(call.get("index").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(0);
+            if !self.tool_calls.iter().any(|item| item.index == index) {
+                let output_index = self.next_output_index();
+                let item = ToolCallItem {
+                    index,
+                    item_id: format!("fc_{}", uuid::Uuid::new_v4().simple()),
+                    call_id: call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map_or_else(
+                            || format!("call_{}", uuid::Uuid::new_v4().simple()),
+                            str::to_owned,
+                        ),
+                    name: String::new(),
+                    arguments: String::new(),
+                    output_index,
+                };
+                frames.push(self.event(
+                    "response.output_item.added",
+                    serde_json::json!({
+                        "output_index": output_index,
+                        "item": {
+                            "id": item.item_id,
+                            "type": "function_call",
+                            "status": "in_progress",
+                            "call_id": item.call_id,
+                            "name": "",
+                            "arguments": "",
+                        },
+                    }),
+                ));
+                self.tool_calls.push(item);
+            }
+            // The entry exists now; index into the vector rather than holding a
+            // borrow across the `event` calls below.
+            let position = self
+                .tool_calls
+                .iter()
+                .position(|item| item.index == index)
+                .unwrap_or(0);
+            if let Some(name) = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                && !name.is_empty()
+                && self.tool_calls[position].name.is_empty()
+            {
+                self.tool_calls[position].name =
+                    namespace_of(name, &self.meta.namespace_map).unwrap_or_else(|| name.to_owned());
+            }
+            if let Some(id) = call.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+                && self.tool_calls[position].call_id.starts_with("call_")
+            {
+                id.clone_into(&mut self.tool_calls[position].call_id);
+            }
+            if let Some(arguments) = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                && !arguments.is_empty()
+            {
+                self.tool_calls[position].arguments.push_str(arguments);
+                let entry = self.tool_calls[position].clone();
+                frames.push(self.event(
+                    "response.function_call_arguments.delta",
+                    serde_json::json!({
+                        "item_id": entry.item_id,
+                        "output_index": entry.output_index,
+                        "call_id": entry.call_id,
+                        "delta": arguments,
+                    }),
+                ));
+            }
+        }
+        frames
+    }
+
+    /// Emits the closing frames once the upstream stream ends.
+    pub fn finish(&mut self) -> Vec<Frame> {
+        let mut frames = self.start();
+        if self.reasoning_open {
+            frames.push(self.event(
+                "response.reasoning_summary_text.done",
+                serde_json::json!({
+                    "item_id": self.reasoning_id,
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "text": self.reasoning,
+                }),
+            ));
+            frames.push(self.event(
+                "response.reasoning_summary_part.done",
+                serde_json::json!({
+                    "item_id": self.reasoning_id,
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": self.reasoning},
+                }),
+            ));
+            frames.push(self.event(
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": self.reasoning_item("completed")}),
+            ));
+        }
+
+        for entry in self.tool_calls.clone() {
+            frames.push(self.event(
+                "response.function_call_arguments.done",
+                serde_json::json!({
+                    "item_id": entry.item_id,
+                    "output_index": entry.output_index,
+                    "call_id": entry.call_id,
+                    "arguments": entry.arguments,
+                }),
+            ));
+            frames.push(self.event(
+                "response.output_item.done",
+                serde_json::json!({
+                    "output_index": entry.output_index,
+                    "item": {
+                        "id": entry.item_id,
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": entry.call_id,
+                        "name": entry.name,
+                        "arguments": entry.arguments,
+                    },
+                }),
+            ));
+        }
+
+        if self.message_open || (self.text.is_empty() && self.tool_calls.is_empty()) {
+            let output_index = self.message_output_index();
+            frames.push(self.event(
+                "response.output_text.done",
+                serde_json::json!({
+                    "item_id": self.message_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "text": self.text,
+                }),
+            ));
+            frames.push(self.event(
+                "response.content_part.done",
+                serde_json::json!({
+                    "item_id": self.message_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": self.text, "annotations": []},
+                }),
+            ));
+            frames.push(self.event(
+                "response.output_item.done",
+                serde_json::json!({"output_index": output_index, "item": self.message_item("completed")}),
+            ));
+        }
+
+        let reason = self.finish.take().unwrap_or_else(|| "stop".to_owned());
+        let mut response = self.response("completed");
+        if reason == "length" {
+            response["status"] = Value::String("incomplete".to_owned());
+            response["incomplete_details"] = serde_json::json!({"reason": "max_output_tokens"});
+        }
+        frames.push(self.event(
+            "response.completed",
+            serde_json::json!({"response": response}),
+        ));
+        frames
+    }
+
+    /// The output index the message item occupies.
+    ///
+    /// Reasoning comes first when there is any, so the message follows it.
+    fn message_output_index(&self) -> usize {
+        usize::from(self.reasoning_open)
+    }
+
+    /// The next free output index, after the items already announced.
+    fn next_output_index(&self) -> usize {
+        let mut used = usize::from(self.reasoning_open);
+        if self.message_open {
+            used += 1;
+        }
+        used + self.tool_calls.len()
+    }
+
+    /// The reasoning item in its current state.
+    fn reasoning_item(&self, status: &str) -> Value {
+        serde_json::json!({
+            "id": self.reasoning_id,
+            "type": "reasoning",
+            "status": status,
+            "summary": [{"type": "summary_text", "text": self.reasoning}],
+        })
+    }
+
+    /// The message item in its current state.
+    fn message_item(&self, status: &str) -> Value {
+        let content = if self.text.is_empty() {
+            Vec::new()
+        } else {
+            vec![serde_json::json!({"type": "output_text", "text": self.text, "annotations": []})]
+        };
+        serde_json::json!({
+            "id": self.message_id,
+            "type": "message",
+            "status": status,
+            "role": "assistant",
+            "content": content,
+        })
+    }
+
+    /// The response object every envelope carries.
+    ///
+    /// `usage` is omitted rather than sent as `null` until the upstream has
+    /// reported one: a client that reads the field should not have to tell an
+    /// absent block from an empty one.
+    fn response(&self, status: &str) -> Value {
+        let mut object = serde_json::json!({
+            "id": self.response_id,
+            "object": "response",
+            "created_at": now_secs(),
+            "status": status,
+            "model": self.model,
+            "output": [],
+            "output_text": self.text,
+            "parallel_tool_calls": self.meta.parallel_tool_calls,
+            "tool_choice": self.meta.tool_choice,
+            "tools": self.meta.tools,
+            "metadata": {},
+        });
+        if let Some(usage) = self
+            .usage
+            .clone()
+            .and_then(|u| crate::api::translate::responses_usage_public(&u))
+        {
+            object["usage"] = usage;
+        }
+        object
+    }
+
+    /// One named event frame with a sequence number.
+    fn event(&mut self, name: &str, mut payload: Value) -> Frame {
+        self.sequence += 1;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("type".to_owned(), Value::String(name.to_owned()));
+            object.insert("sequence_number".to_owned(), Value::from(self.sequence));
+        }
+        Frame::event(name, &payload)
+    }
 }
 
 #[cfg(test)]

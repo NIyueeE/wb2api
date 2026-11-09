@@ -42,7 +42,17 @@ pub struct AccountPatch {
     /// Whether the welfare cycle may touch this account.
     #[serde(rename = "tasksEnabled")]
     pub tasks_enabled: Option<bool>,
+    /// Dispatch preference; a higher number is preferred.
+    pub priority: Option<i32>,
 }
+
+/// The bounds a priority is clamped to.
+///
+/// Wide enough to express "never use this unless nothing else is free" and
+/// "always prefer this one", narrow enough that the field stays a preference
+/// rather than a second enable flag.
+const PRIORITY_MIN: i32 = -100;
+const PRIORITY_MAX: i32 = 100;
 
 /// The body of `POST /admin/welfare`.
 #[derive(Debug, Default, Deserialize)]
@@ -166,6 +176,9 @@ pub async fn patch_account(
         }
         if let Some(tasks) = patch.tasks_enabled {
             account.tasks_enabled = tasks;
+        }
+        if let Some(priority) = patch.priority {
+            account.priority = priority.clamp(PRIORITY_MIN, PRIORITY_MAX);
         }
     });
     match outcome {
@@ -599,6 +612,7 @@ fn summary(account: &Account) -> serde_json::Value {
         "product": account.product,
         "enabled": account.enabled,
         "tasksEnabled": account.tasks_enabled,
+        "priority": account.priority,
         "ready": account.is_ready(),
         "state": if account.is_ready() {
             "ready".to_owned()
