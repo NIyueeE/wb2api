@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   windows, staggering accounts so a burst from one host never looks automated.
 - `docs/architecture.md`: the module layout, the request flow, the three
   extension points, the full configuration table and the failure policy.
+- `docs/usage.md`: the operator's path through the gateway — the three ways an
+  account enters the rotation and the flags that keep one out of it, the fact
+  that the pool is loaded once at startup, how `/v1/models` picks between the
+  upstream's per-agent model lists and when the bundled snapshot answers, a
+  worked example per route family, the queue's round-robin / failover / cooldown
+  rules, the welfare windows and the one-shot `wb2api welfare` run, and a
+  troubleshooting table keyed on the errors the gateway actually emits.
 
 ### Changed
 

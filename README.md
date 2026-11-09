@@ -81,11 +81,16 @@ cargo run -- accounts             # list what is stored and whether it is ready
 cargo run -- welfare              # run one welfare cycle by hand
 ```
 
+[Usage](docs/usage.md) walks the whole operator path: adding an account to the
+rotation, listing the models the gateway can serve, calling the OpenAI and
+Claude routes, and what the account queue does when a credential fails.
+
 ## Documentation
 
 | Document | Content |
 |----------|---------|
 | [docs/architecture.md](docs/architecture.md) | module layout, request flow, extension points, configuration |
+| [docs/usage.md](docs/usage.md) | the operator path: accounts, models, endpoints, troubleshooting |
 | [docs/using-this-template.md](docs/using-this-template.md) | where this project came from, and how to derive further |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |
 | [docs/lint-policy.md](docs/lint-policy.md) | every lint and its level, waiver rules |

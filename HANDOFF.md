@@ -79,6 +79,14 @@ something the next session needs to know.
 - **Every welfare routine swallows its own errors**, so one dead endpoint cannot
   abort a cycle. A desktop-only task is skipped honestly with its deep link
   rather than forged.
+- **The pool is loaded once, at startup.** `AccountStore::open` runs when `serve`
+  boots and nothing re-reads the directory afterwards, so a credential written
+  while the gateway is running is not in the rotation until the next start. This
+  was verified by hand: a third file dropped into `accounts/` left the rotation on
+  the original two until the process restarted. The alternative — a watcher, or a
+  re-read per request — would need a consistency story for the in-flight map and
+  the round-robin cursor, which is not worth it for a pool an operator adds to a
+  handful of times. `docs/usage.md` states it plainly so nobody hunts for a bug.
 
 ## Open threads
 
@@ -124,6 +132,15 @@ Every gate in the chain was run on the final commit:
 | `just image` (podman) | static musl binary + scratch image, smoke test ok |
 | `just check` (pre-commit + pre-push) | passed |
 | `just tag-check` | correctly reports **not releasable**: no dated `## [0.1.0]` section. Do not tag without an explicit human request (AGENTS.md §5). |
+
+A second pass re-ran the operator path against a local stub upstream
+(`/v2/plugin/auth/*`, `/v3/config`, `/v2/chat/completions`) to write
+`docs/usage.md` from real output rather than from the code: the device-code login,
+a credential dropped in by hand, `refresh` rotating both tokens, the round-robin
+alternating between two accounts, a third file being ignored until restart,
+`enabled: false` removing an account from dispatch, and the bundled catalogue
+answering once no account was usable. `docs/usage.md` and its mirror are the
+record of it.
 
 The three features were each driven end to end against a local stub upstream:
 

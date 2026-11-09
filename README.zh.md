@@ -75,11 +75,15 @@ cargo run -- accounts             # 列出已存账号及其是否可用
 cargo run -- welfare              # 手动跑一轮福利
 ```
 
+[使用](docs/usage.zh.md) 走完整条运维路径：把账号加进轮询、列出网关能服务的模
+型、调用 OpenAI 与 Claude 路由，以及凭证失败时账号队列会怎么做。
+
 ## 文档
 
 | 文档 | 内容 |
 |------|------|
 | [docs/architecture.zh.md](docs/architecture.zh.md) | 模块布局、请求流转、扩展点、配置 |
+| [docs/usage.zh.md](docs/usage.zh.md) | 运维路径：账号、模型、端点、排查 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |
 | [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 及其级别、豁免规则 |
