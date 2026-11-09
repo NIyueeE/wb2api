@@ -258,7 +258,7 @@ mod tests {
         Account::from_json(&serde_json::json!({
             "uid": uid,
             "realm": realm,
-            "access_token": format!("tok-{uid}"),
+            "accessToken": format!("tok-{uid}"),
         }))
     }
 

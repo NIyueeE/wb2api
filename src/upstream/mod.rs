@@ -9,5 +9,6 @@ pub mod open;
 pub mod sse;
 
 pub use body::build_upstream_body;
+pub use open::ChannelFuture;
 pub use open::{ChatChannel, ChatRequest, ChatStream, FailingChannel, WorkBuddyChannel};
 pub use sse::{ChunkFolder, SseLineStream, UpstreamChunk};

@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 
 use crate::account::Account;
 use crate::error::{Error, Result};
-use crate::identity::{self, IdentityRequest};
+use crate::identity::{self, IdentityRequest, Product};
 use crate::pool::AccountPool;
 use crate::realm::Realm;
 use crate::upstream::body::build_upstream_body;
@@ -54,6 +54,20 @@ pub struct ChatStream {
 }
 
 impl ChatStream {
+    /// Builds a stream from its parts.
+    ///
+    /// An alternative channel implementation needs this to hand a response back
+    /// without reaching into the gateway's own plumbing.
+    #[must_use]
+    pub fn new(lines: SseLineStream, account_uid: &str, realm: Realm, logical_model: &str) -> Self {
+        Self {
+            lines,
+            account_uid: account_uid.to_owned(),
+            realm,
+            logical_model: logical_model.to_owned(),
+        }
+    }
+
     /// Folds the stream into one non-streaming chat completion object.
     ///
     /// # Errors
@@ -134,12 +148,19 @@ impl WorkBuddyChannel {
     ) -> Result<reqwest::Response> {
         let upstream_body = build_upstream_body(&request.payload);
         let url = format!("{}{CHAT_PATH}", account.chat_base_url());
+        // The official CLI rides the Responses API's fields on the chat body and
+        // pins its prompt-cache retention; neither is part of the upstream
+        // protocol, so they are folded here rather than in the shared builder.
+        let upstream_body = match account.product_enum() {
+            Product::Cli => cli_body(upstream_body),
+            _ => upstream_body,
+        };
 
         // One turn's request id is minted outside the retry loop and reused by
         // every attempt, exactly as the official `CLI` reuses it across retries.
         let turn_request_id = identity::new_message_id();
         let conversation_id = identity::conversation_id_for(&account.uid, &request.session_key);
-        let headers = identity::build_identity_headers(&IdentityRequest {
+        let mut headers = identity::build_identity_headers(&IdentityRequest {
             uid: &account.uid,
             token: &account.access_token,
             realm,
@@ -154,12 +175,18 @@ impl WorkBuddyChannel {
         });
 
         let mut http = self.client.post(&url);
-        for (name, value) in headers {
+        for (name, value) in &headers {
             http = http.header(name, value);
         }
         // The desktop client sends compact JSON with no whitespace between
         // tokens; matching it keeps the byte count off the fingerprint list.
-        let encoded = serde_json::to_vec(&upstream_body).unwrap_or_default();
+        let mut encoded = serde_json::to_vec(&upstream_body).unwrap_or_default();
+        // The CLI and the VSCode extension gzip their chat bodies, so the
+        // content-encoding header has to match the bytes actually sent.
+        if matches!(account.product_enum(), Product::Cli | Product::Vscode) {
+            encoded = gzip(&encoded);
+            headers.push(("Content-Encoding".to_owned(), "gzip".to_owned()));
+        }
         http.timeout(HEADER_TIMEOUT)
             .body(encoded)
             .send()
@@ -275,6 +302,39 @@ fn open_stream(
         realm,
         logical_model: logical_model.to_owned(),
     }
+}
+
+/// Adjusts the body for the official CLI identity.
+///
+/// The CLI drops the Responses API's fields and pins `cache_retention` to
+/// `long`, which is what its request handler injects when the client left the
+/// field out.
+fn cli_body(mut body: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = body.as_object_mut() {
+        for key in ["metadata", "conversation_id", "previous_response_id"] {
+            object.remove(key);
+        }
+        object.insert(
+            "cache_retention".to_owned(),
+            serde_json::Value::String("long".to_owned()),
+        );
+    }
+    body
+}
+
+/// Gzips a request body.
+///
+/// The gzip header's mtime is pinned to zero so the same body always compresses
+/// to the same bytes, which keeps the outbound request reproducible.
+fn gzip(body: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    if encoder.write_all(body).is_err() {
+        return body.to_vec();
+    }
+    encoder.finish().unwrap_or_else(|_| body.to_vec())
 }
 
 /// Maps a transport failure onto the gateway's error vocabulary.

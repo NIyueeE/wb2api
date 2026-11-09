@@ -1,0 +1,142 @@
+//! The Anthropic Messages routes: `POST /v1/messages` and
+//! `POST /v1/messages/count_tokens`.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::sse::Event;
+use axum::response::{IntoResponse, Response, Sse};
+use futures_util::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::session;
+use crate::api::{ApiError, AppState, authorized};
+use crate::error::Error;
+use crate::upstream::{ChatRequest, ChatStream};
+
+/// The channel buffer of a converted stream.
+const FRAME_BUFFER: usize = 32;
+
+/// `POST /v1/messages`.
+pub async fn messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if !authorized(&headers, &state.settings) {
+        return ApiError::anthropic(Error::TokenExpired("missing or invalid API key".to_owned()))
+            .into_response();
+    }
+    let chat = match super::translate::messages_to_chat(&payload) {
+        Ok(chat) => chat,
+        Err(reason) => return ApiError::anthropic(Error::BadRequest(reason)).into_response(),
+    };
+    let model = chat
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let want_stream = chat
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let request = chat_request(&headers, &chat);
+
+    let stream = match state.channel.chat(&request).await {
+        Ok(stream) => stream,
+        Err(err) => return ApiError::anthropic(err).into_response(),
+    };
+
+    if want_stream {
+        return Sse::new(anthropic_frames(stream, model)).into_response();
+    }
+    match stream.aggregate().await {
+        Ok(folded) => {
+            let message = super::translate::chat_to_messages(&folded);
+            Json(message).into_response()
+        }
+        Err(err) => ApiError::anthropic(err).into_response(),
+    }
+}
+
+/// `POST /v1/messages/count_tokens`.
+///
+/// The upstream has no Anthropic tokenizer, so the number is a character estimate
+/// and is not presented as an official model-token count.
+pub async fn count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if !authorized(&headers, &state.settings) {
+        return ApiError::anthropic(Error::TokenExpired("missing or invalid API key".to_owned()))
+            .into_response();
+    }
+    let chat = match super::translate::messages_to_chat(&payload) {
+        Ok(chat) => chat,
+        Err(reason) => return ApiError::anthropic(Error::BadRequest(reason)).into_response(),
+    };
+    let tokens = super::translate::estimate_input_tokens(&chat);
+    Json(serde_json::json!({"input_tokens": tokens})).into_response()
+}
+
+/// Builds the channel request, deriving a session key when the client sent none.
+fn chat_request(headers: &HeaderMap, chat: &serde_json::Value) -> ChatRequest {
+    let session_key = session::extract_session_key(headers, chat);
+    let session_key = if session_key.is_empty() {
+        session::derive_from_messages(
+            chat.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .map_or(&[], Vec::as_slice),
+        )
+    } else {
+        session_key
+    };
+    ChatRequest {
+        payload: chat.clone(),
+        session_key,
+        realm: None,
+    }
+}
+
+/// Converts an upstream stream into client-facing Anthropic SSE frames.
+fn anthropic_frames(
+    stream: ChatStream,
+    model: String,
+) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(FRAME_BUFFER);
+    tokio::spawn(async move {
+        let mut converter = super::stream::AnthropicStreamConverter::new(&model);
+        let mut lines = stream.lines;
+        while let Some(line) = lines.next().await {
+            let Ok(line) = line else { break };
+            let Some(chunk) = crate::upstream::sse::UpstreamChunk::parse(&line) else {
+                continue;
+            };
+            for frame in converter.feed(&chunk) {
+                if tx.send(Ok(sse_event(frame))).await.is_err() {
+                    return;
+                }
+            }
+        }
+        for frame in converter.finish() {
+            if tx.send(Ok(sse_event(frame))).await.is_err() {
+                return;
+            }
+        }
+    });
+    ReceiverStream::new(rx)
+}
+
+/// Wraps one converter frame in an axum event.
+///
+/// The converter emits a payload and an optional event name; the transport owns
+/// the wire format, so nothing is pre-wrapped.
+fn sse_event(frame: super::stream::Frame) -> Event {
+    let mut event = Event::default();
+    if let Some(name) = frame.event {
+        event = event.event(name);
+    }
+    event.data(frame.data)
+}

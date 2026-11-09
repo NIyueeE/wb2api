@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (login)
 
+- `api`: the HTTP router with `GET /v1/models`, `POST /v1/chat/completions` and
+  `POST /v1/messages` plus `count_tokens`, streaming and non-streaming. The
+  Anthropic translation table covers system prompts, tool use and tool results,
+  images, documents, `tool_choice`, thinking budgets and the usage arithmetic
+  that subtracts the cached prefix. `catalog` fetches `/v3/config`, caches it
+  per region for five minutes, and falls back to a bundled snapshot so a cold
+  start never advertises an empty model list. `wb2api serve` runs the router
+  with graceful shutdown.
+
 - `upstream`: the chat channel behind a `ChatChannel` trait, so a second vendor
   is a new implementation rather than a change to every route. The `WorkBuddy`
   side builds the outbound body (role normalisation, fingerprint neutralisation,

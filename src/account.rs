@@ -21,7 +21,12 @@ pub enum HeaderPurpose {
 }
 
 /// One stored account.
+///
+/// The on-disk shape is camelCase, matching the credential files the official
+/// desktop client and the reference implementation write: an operator can drop a
+/// credential exported from either straight into `accounts/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Account {
     /// The account's stable id, taken from the token's `sub` claim.
     #[serde(default)]
@@ -343,9 +348,9 @@ impl Account {
             "realm": self.realm,
             "product": self.product,
             "enabled": self.enabled,
-            "tasks_enabled": self.tasks_enabled,
-            "expires_at": self.expires_at,
-            "last_checkin": self.last_checkin,
+            "tasksEnabled": self.tasks_enabled,
+            "expiresAt": self.expires_at,
+            "lastCheckin": self.last_checkin,
             "last_activity_report": self.last_activity_report,
             "last_error": self.last_error,
             "ready": self.is_ready(),
@@ -482,8 +487,8 @@ mod tests {
             "uid": "u1",
             "nickname": "tester",
             "realm": "cn",
-            "access_token": "tok",
-            "refresh_token": "ref",
+            "accessToken": "tok",
+            "refreshToken": "ref",
         }))
     }
 
@@ -510,7 +515,7 @@ mod tests {
     fn the_chat_base_follows_the_identity() {
         assert_eq!(account().chat_base_url(), "https://copilot.tencent.com");
         let vscode = Account::from_json(&serde_json::json!({
-            "uid": "u2", "realm": "cn", "product": "vscode", "access_token": "t",
+            "uid": "u2", "realm": "cn", "product": "vscode", "accessToken": "t",
         }));
         assert_eq!(vscode.chat_base_url(), "https://www.workbuddy.cn");
     }
@@ -533,7 +538,7 @@ mod tests {
     #[test]
     fn cli_headers_drop_the_browser_shape() {
         let cli = Account::from_json(&serde_json::json!({
-            "uid": "u3", "realm": "cn", "product": "cli", "access_token": "t",
+            "uid": "u3", "realm": "cn", "product": "cli", "accessToken": "t",
         }));
         let headers = cli.headers(HeaderPurpose::Chat);
         assert!(!headers.iter().any(|(k, _)| k == "Origin"));
@@ -608,7 +613,7 @@ mod tests {
         let cn = account();
         assert!(cn.can_checkin());
         let intl = Account::from_json(&serde_json::json!({
-            "uid": "u4", "realm": "intl", "access_token": "t",
+            "uid": "u4", "realm": "intl", "accessToken": "t",
         }));
         assert!(!intl.can_checkin());
     }
@@ -632,7 +637,7 @@ mod tests {
     #[test]
     fn the_uid_falls_back_to_the_token_claims() {
         let token = make_jwt(&serde_json::json!({"sub": "from-token"}));
-        let loaded = Account::from_json(&serde_json::json!({"access_token": token}));
+        let loaded = Account::from_json(&serde_json::json!({"accessToken": token}));
         assert_eq!(loaded.uid, "from-token");
     }
 

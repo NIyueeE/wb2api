@@ -186,8 +186,8 @@ mod tests {
         Account::from_json(&serde_json::json!({
             "uid": uid,
             "realm": "cn",
-            "access_token": format!("tok-{uid}"),
-            "refresh_token": format!("ref-{uid}"),
+            "accessToken": format!("tok-{uid}"),
+            "refreshToken": format!("ref-{uid}"),
         }))
     }
 
@@ -303,7 +303,7 @@ mod tests {
         std::fs::write(dir.join("broken.json"), "{not json").unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(
             dir.join("good.json"),
-            r#"{"uid":"g1","realm":"cn","access_token":"t"}"#,
+            r#"{"uid":"g1","realm":"cn","accessToken":"t"}"#,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
@@ -321,7 +321,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         store
             .upsert(Account::from_json(&serde_json::json!({
-                "uid": "intl1", "realm": "intl", "access_token": "t",
+                "uid": "intl1", "realm": "intl", "accessToken": "t",
             })))
             .unwrap_or_else(|e| panic!("{e}"));
         let mut parked = account("cn2");

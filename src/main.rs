@@ -34,6 +34,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the gateway: the HTTP API plus the background welfare loop.
+    Serve {
+        /// The interface to bind.
+        #[arg(long, env = "WB_HOST")]
+        host: Option<String>,
+        /// The port to bind.
+        #[arg(long, env = "WB_PORT")]
+        port: Option<u16>,
+    },
     /// Sign an account in through the device-code flow.
     Login {
         /// The region to sign in to.
@@ -71,6 +80,7 @@ fn main() {
             print_configuration(&settings);
             Ok(())
         }
+        Some(Command::Serve { host, port }) => runtime.block_on(serve(&settings, host, port)),
         Some(Command::Login { realm, platform }) => {
             runtime.block_on(login(&settings, &realm, &platform))
         }
@@ -129,6 +139,70 @@ fn print_configuration(settings: &Settings) {
             settings.accounts_dir.display()
         ),
     }
+}
+
+/// Runs the gateway until the process is asked to stop.
+async fn serve(
+    settings: &Settings,
+    host: Option<String>,
+    port: Option<u16>,
+) -> wb2api::error::Result<()> {
+    let mut settings = settings.clone();
+    if let Some(host) = host {
+        settings.host = host;
+    }
+    if let Some(port) = port {
+        settings.port = port;
+    }
+    wb2api::realm::set_cn_chat_base(&std::env::var("WB_CN_CHAT_UPSTREAM").unwrap_or_default());
+
+    let store = AccountStore::open(&settings.accounts_dir)?;
+    let accounts = store.len();
+    // One pool shared by the API layer and the channel: two pools over the same
+    // directory would each keep their own selection state and their own view of
+    // an account added at runtime.
+    let pool = std::sync::Arc::new(wb2api::pool::AccountPool::new(store));
+    let channel = std::sync::Arc::new(wb2api::upstream::WorkBuddyChannel::new(
+        std::sync::Arc::clone(&pool),
+        settings.account_slot_wait,
+    ));
+    let state = wb2api::api::AppState::with_pool(
+        std::sync::Arc::new(settings.clone()),
+        std::sync::Arc::clone(&pool),
+        channel,
+    );
+
+    let router = wb2api::api::router(state);
+    let listener = tokio::net::TcpListener::bind(settings.bind_address())
+        .await
+        .map_err(|err| {
+            wb2api::error::Error::Io(std::io::Error::other(format!(
+                "cannot bind {}: {err}",
+                settings.bind_address()
+            )))
+        })?;
+    tracing::info!("wb2api listening on {}", settings.bind_address());
+    println!(
+        "wb2api: serving {} account(s) from {} on {}",
+        accounts,
+        settings.accounts_dir.display(),
+        settings.bind_address()
+    );
+    if settings.api_keys.is_empty() {
+        println!(
+            "wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it"
+        );
+    }
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutdown signal received");
+        })
+        .await
+        .map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
+    println!("wb2api: stopped");
+    Ok(())
 }
 
 /// Runs the device-code login and stores the account.

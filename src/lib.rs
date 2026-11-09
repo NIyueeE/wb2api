@@ -19,6 +19,7 @@
 //! | [`auth`] | device-code OAuth login and token refresh |
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
+//! | [`catalog`] | the model catalogue behind `GET /v1/models` |
 //! | [`api`] | the HTTP router: `OpenAI` and Claude Messages endpoints |
 //! | [`welfare`] | the daily welfare cycle (check-in, tasks, travel) |
 //! | [`scheduler`] | the background loop that drives [`welfare`] |
@@ -34,7 +35,9 @@
 //!   a row, and [`welfare::events`] maps its kind onto an event payload.
 
 pub mod account;
+pub mod api;
 pub mod auth;
+pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod http;

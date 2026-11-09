@@ -1,0 +1,192 @@
+//! The HTTP API: the router, the shared state and the client-facing error
+//! mapping.
+//!
+//! Every handler returns either a success response or an [`ApiError`], which is
+//! the single place a gateway error becomes an `OpenAI`-shaped or
+//! Anthropic-shaped body. The `OpenAI` routes live in [`openai`], the Messages
+//! routes in [`claude`], and both share the converters in [`stream`] and the
+//! translation table in [`translate`].
+
+pub mod claude;
+pub mod openai;
+pub mod session;
+pub mod stream;
+pub mod translate;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+
+use crate::config::Settings;
+use crate::error::Error;
+use crate::pool::AccountPool;
+use crate::store::AccountStore;
+use crate::upstream::ChatChannel;
+
+/// Everything a handler needs.
+#[derive(Clone)]
+pub struct AppState {
+    /// The runtime settings.
+    pub settings: Arc<Settings>,
+    /// The account pool.
+    pub pool: Arc<AccountPool>,
+    /// The upstream channel the chat routes dispatch over.
+    pub channel: Arc<dyn ChatChannel>,
+}
+
+impl AppState {
+    /// Builds the state over an already-loaded store.
+    #[must_use]
+    pub fn new(
+        settings: Arc<Settings>,
+        store: AccountStore,
+        channel: Arc<dyn ChatChannel>,
+    ) -> Self {
+        let pool = Arc::new(AccountPool::new(store));
+        Self {
+            settings,
+            pool,
+            channel,
+        }
+    }
+
+    /// Builds the state over an already-built pool.
+    ///
+    /// Used when the channel and the API must share one pool: two pools over the
+    /// same directory would each keep their own selection state and their own
+    /// view of a runtime-added account.
+    #[must_use]
+    pub fn with_pool(
+        settings: Arc<Settings>,
+        pool: Arc<AccountPool>,
+        channel: Arc<dyn ChatChannel>,
+    ) -> Self {
+        Self {
+            settings,
+            pool,
+            channel,
+        }
+    }
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("accounts_dir", &self.settings.accounts_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which error vocabulary a route speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// The `OpenAI` error object shape.
+    OpenAI,
+    /// The Anthropic error object shape.
+    Anthropic,
+}
+
+/// A gateway error bound for one route family.
+///
+/// The body is built from the family at response time rather than stored, so
+/// there is exactly one place that decides what a client sees.
+pub struct ApiError {
+    /// The gateway error.
+    err: Error,
+    /// The family this route speaks.
+    family: Family,
+}
+
+impl ApiError {
+    /// Builds an error for the `OpenAI` route family.
+    #[must_use]
+    pub fn openai(err: Error) -> Self {
+        Self {
+            err,
+            family: Family::OpenAI,
+        }
+    }
+
+    /// Builds an error for the Anthropic route family.
+    #[must_use]
+    pub fn anthropic(err: Error) -> Self {
+        Self {
+            err,
+            family: Family::Anthropic,
+        }
+    }
+
+    /// Builds an `OpenAI`-shaped 400.
+    #[must_use]
+    pub fn openai_bad_request(message: impl Into<String>) -> Self {
+        Self::openai(Error::BadRequest(message.into()))
+    }
+
+    /// Builds an Anthropic-shaped 400.
+    #[must_use]
+    pub fn anthropic_bad_request(message: impl Into<String>) -> Self {
+        Self::anthropic(Error::BadRequest(message.into()))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.err.status_code())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = match self.family {
+            Family::OpenAI => self.err.to_openai_body(),
+            Family::Anthropic => self.err.to_anthropic_body(),
+        };
+        let mut response = (status, axum::Json(body)).into_response();
+        if let Some(seconds) = self.err.retry_after()
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+        response
+    }
+}
+
+/// Builds the router.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(openai::models))
+        .route("/models", get(openai::models))
+        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/chat/completions", post(openai::chat_completions))
+        .route("/v1/messages", post(claude::messages))
+        .route("/messages", post(claude::messages))
+        .route("/v1/messages/count_tokens", post(claude::count_tokens))
+        .route("/messages/count_tokens", post(claude::count_tokens))
+        .with_state(state)
+}
+
+/// A liveness probe that needs no credentials.
+async fn health() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "ok"}))
+}
+
+/// Whether the request carries an accepted key.
+///
+/// With no keys configured the gateway is open, which is what an operator gets
+/// until they set `WB_API_KEYS`.
+#[must_use]
+pub fn authorized(headers: &axum::http::HeaderMap, settings: &Settings) -> bool {
+    if settings.api_keys.is_empty() {
+        return true;
+    }
+    let Some(value) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
+    settings.api_keys.iter().any(|key| key == supplied)
+}

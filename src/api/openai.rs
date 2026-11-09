@@ -1,0 +1,142 @@
+//! The `OpenAI`-compatible routes: `GET /v1/models` and
+//! `POST /v1/chat/completions`.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::sse::Event;
+use axum::response::{IntoResponse, Response, Sse};
+use futures_util::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::session;
+use crate::api::{ApiError, AppState, authorized};
+use crate::catalog::ModelCatalog;
+use crate::error::Error;
+use crate::realm::Realm;
+use crate::upstream::{ChatRequest, ChatStream};
+
+/// The channel buffer of a converted stream.
+const FRAME_BUFFER: usize = 32;
+
+/// `GET /v1/models`.
+pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.settings) {
+        return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
+            .into_response();
+    }
+    let realm = Realm::default();
+    let catalog = match ModelCatalog::load(&state.settings).await {
+        Ok(catalog) => catalog,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
+    let data = match catalog.entries_json(&state.settings, realm).await {
+        Ok(data) => data,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
+    Json(serde_json::json!({"object": "list", "data": data})).into_response()
+}
+
+/// `POST /v1/chat/completions`.
+pub async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    if !authorized(&headers, &state.settings) {
+        return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
+            .into_response();
+    }
+    let Some(object) = payload.as_object() else {
+        return ApiError::openai_bad_request("request body must be a JSON object").into_response();
+    };
+    let model = object
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if model.is_empty() {
+        return ApiError::openai_bad_request("model is required").into_response();
+    }
+    let want_stream = object
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let request = chat_request(&headers, &payload);
+
+    let stream = match state.channel.chat(&request).await {
+        Ok(stream) => stream,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
+
+    if want_stream {
+        return Sse::new(chat_frames(stream, model)).into_response();
+    }
+    match stream.aggregate().await {
+        Ok(folded) => Json(folded).into_response(),
+        Err(err) => ApiError::openai(err).into_response(),
+    }
+}
+
+/// Builds the channel request, deriving a session key when the client sent none.
+fn chat_request(headers: &HeaderMap, payload: &serde_json::Value) -> ChatRequest {
+    let session_key = session::extract_session_key(headers, payload);
+    let session_key = if session_key.is_empty() {
+        session::derive_from_messages(
+            payload
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .map_or(&[], Vec::as_slice),
+        )
+    } else {
+        session_key
+    };
+    ChatRequest {
+        payload: payload.clone(),
+        session_key,
+        realm: None,
+    }
+}
+
+/// Converts an upstream stream into client-facing `OpenAI` SSE frames.
+fn chat_frames(
+    stream: ChatStream,
+    model: String,
+) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(FRAME_BUFFER);
+    tokio::spawn(async move {
+        let mut converter = super::stream::ChatStreamConverter::new(&model);
+        let mut lines = stream.lines;
+        while let Some(line) = lines.next().await {
+            let Ok(line) = line else { break };
+            let Some(chunk) = crate::upstream::sse::UpstreamChunk::parse(&line) else {
+                continue;
+            };
+            for frame in converter.feed(&chunk) {
+                if tx.send(Ok(sse_event(frame))).await.is_err() {
+                    return;
+                }
+            }
+        }
+        for frame in converter.finish() {
+            if tx.send(Ok(sse_event(frame))).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+    ReceiverStream::new(rx)
+}
+
+/// Wraps one converter frame in an axum event.
+///
+/// The converter emits a payload and an optional event name; the transport owns
+/// the wire format, so nothing is pre-wrapped.
+fn sse_event(frame: super::stream::Frame) -> Event {
+    let mut event = Event::default();
+    if let Some(name) = frame.event {
+        event = event.event(name);
+    }
+    event.data(frame.data)
+}
