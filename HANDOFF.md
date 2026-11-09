@@ -107,6 +107,39 @@ just deps           # machete + audit + deny
 just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 ```
 
-Last full run: `just fmt` clean, `cargo clippy --all-targets --all-features
--- -D warnings` clean, `cargo test` green (190 unit + 16 router + 4 CLI tests),
-`githooks/check-docs` green.
+## Verification record (2026-11-09)
+
+Every gate in the chain was run on the final commit:
+
+| Gate | Result |
+|------|--------|
+| `just fmt` | clean |
+| `cargo clippy --all-targets --all-features -- -D warnings` | clean |
+| `cargo test` | 5 suites green (190 unit + 16 router + 4 CLI) |
+| `githooks/check-docs` | ok |
+| `tests/check-docs.sh` (self-test) | passed |
+| `cargo machete` | no unused dependencies |
+| `cargo audit` / `cargo deny check` | advisories / bans / licenses / sources all ok |
+| `just build-release` | release binary built, stripped |
+| `just image` (podman) | static musl binary + scratch image, smoke test ok |
+| `just check` (pre-commit + pre-push) | passed |
+| `just tag-check` | correctly reports **not releasable**: no dated `## [0.1.0]` section. Do not tag without an explicit human request (AGENTS.md §5). |
+
+The three features were each driven end to end against a local stub upstream:
+
+- **Login** — `wb2api login --realm cn` printed the authorization URL, polled the
+  token endpoint, read the nickname, and wrote a camelCase credential file that
+  `wb2api accounts` then listed as `ready`.
+- **API** — `/v1/models` returned the ids parsed from the stub's `/v3/config`
+  with its reasoning flags; a non-streaming chat folded the upstream SSE into one
+  `chat.completion` with usage; the streaming form emitted one id per reply and a
+  trailing choices-less usage frame before `[DONE]`; `/v1/messages` produced the
+  thinking + text content blocks with the cached prefix subtracted from
+  `input_tokens`, and its streaming form followed the fixed
+  `message_start … message_stop` sequence; `count_tokens` estimated the input; a
+  missing or wrong bearer key returned 401 in both error vocabularies.
+- **Welfare** — one cycle reported the activity streak, lit and claimed
+  `first_buddy` (+300) and `chat_5` (+100), skipped `Buddy_App` with its deep
+  link, claimed the travel reward (+50) and opened the buddy box ×2. The
+  check-in is the only routine that could not be exercised locally, because the
+  China billing host is not overridable (see the decision above).
