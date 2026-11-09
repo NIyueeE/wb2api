@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (login)
 
+- `upstream`: the chat channel behind a `ChatChannel` trait, so a second vendor
+  is a new implementation rather than a change to every route. The `WorkBuddy`
+  side builds the outbound body (role normalisation, fingerprint neutralisation,
+  empty-part guard, forced `stream` with usage), leases an account from the pool,
+  retries across accounts, and refreshes once on a 401 before rotating away.
+  `SseLineStream` splits the upstream byte stream into frames and `ChunkFolder`
+  folds them into one non-streaming completion, including the CJK-aware token
+  estimate the upstream omits.
+
 - `auth`: the device-code login flow (`wb2api login`) and access-token refresh
   (`wb2api refresh`), plus the `accounts` listing that shows each credential's
   live state. The flow is headless by design — the URL is printed and polled,

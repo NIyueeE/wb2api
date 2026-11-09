@@ -1458,8 +1458,10 @@ name = "wb2api"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",

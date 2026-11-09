@@ -42,6 +42,7 @@ pub mod identity;
 pub mod pool;
 pub mod realm;
 pub mod store;
+pub mod upstream;
 
 pub use account::Account;
 pub use config::Settings;

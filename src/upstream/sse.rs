@@ -1,0 +1,474 @@
+//! Reading an upstream Server-Sent Events stream.
+//!
+//! The upstream always answers `stream=true`, so both the streaming and the
+//! non-streaming client paths read the same wire format. This module owns the
+//! byte-to-line split and the JSON decode; everything above it works on parsed
+//! chunks.
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+impl std::fmt::Debug for SseLineStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SseLineStream")
+            .field("buffered_bytes", &self.buffer.len())
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A line-oriented reader over a byte stream.
+///
+/// `reqwest` hands back `Bytes` chunks of arbitrary size; SSE frames are
+/// newline-delimited, so a chunk boundary can fall anywhere inside a frame.
+/// This reader buffers the remainder and yields whole lines, which is the only
+/// shape the parsers above need.
+pub struct SseLineStream {
+    /// The underlying byte stream.
+    inner: Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
+    /// Bytes read but not yet terminated by a newline.
+    buffer: Vec<u8>,
+    /// Whether the underlying stream has ended.
+    done: bool,
+}
+
+impl SseLineStream {
+    /// Wraps a byte stream.
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+    {
+        Self {
+            inner: Box::pin(stream),
+            buffer: Vec::new(),
+            done: false,
+        }
+    }
+}
+
+impl futures_util::Stream for SseLineStream {
+    type Item = Result<String, crate::error::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            // A complete line is already buffered: hand it out without touching
+            // the network again.
+            if let Some(position) = this.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = this.buffer.drain(..=position).collect();
+                return Poll::Ready(Some(Ok(decode_line(&line))));
+            }
+            if this.done {
+                if this.buffer.is_empty() {
+                    return Poll::Ready(None);
+                }
+                // The peer closed without a trailing newline; the last frame is
+                // still a frame.
+                let rest = std::mem::take(&mut this.buffer);
+                return Poll::Ready(Some(Ok(decode_line(&rest))));
+            }
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => this.done = true,
+                Poll::Ready(Some(Err(err))) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(crate::error::Error::Http(err))));
+                }
+                Poll::Ready(Some(Ok(chunk))) => this.buffer.extend_from_slice(&chunk),
+            }
+        }
+    }
+}
+
+/// Decodes one wire line, dropping the newline and any carriage return.
+fn decode_line(line: &[u8]) -> String {
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+/// Strips the `data:` prefix of an SSE line.
+///
+/// Returns an empty string for comments, heartbeats and blank lines, so a
+/// caller can skip them with one check.
+#[must_use]
+pub fn strip_data_prefix(line: &str) -> String {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return String::new();
+    }
+    let mut payload = line;
+    while let Some(rest) = payload.strip_prefix("data:") {
+        payload = rest.trim();
+    }
+    if payload.is_empty() || payload.starts_with(':') {
+        return String::new();
+    }
+    payload.to_owned()
+}
+
+/// One parsed upstream chunk.
+///
+/// The upstream sends an OpenAI-shaped stream, so the shape is kept as a
+/// [`serde_json::Value`] and the readers pull the fields they need. That keeps
+/// unknown fields on the wire instead of silently dropping them.
+#[derive(Debug, Clone)]
+pub struct UpstreamChunk {
+    /// The raw JSON object.
+    pub value: serde_json::Value,
+}
+
+impl UpstreamChunk {
+    /// Parses one line, returning `None` for anything that is not an object.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        let data = strip_data_prefix(line);
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+        value.is_object().then_some(Self { value })
+    }
+
+    /// The chunk's id, when it carries one.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        self.value.get("id").and_then(serde_json::Value::as_str)
+    }
+
+    /// The usage block, when the chunk carries one.
+    #[must_use]
+    pub fn usage(&self) -> Option<&serde_json::Value> {
+        self.value.get("usage").filter(|u| u.is_object())
+    }
+
+    /// The first choice's delta, when the chunk carries choices.
+    #[must_use]
+    pub fn delta(&self) -> Option<&serde_json::Value> {
+        self.value
+            .get("choices")?
+            .as_array()?
+            .first()?
+            .get("delta")
+            .filter(|d| d.is_object())
+    }
+
+    /// The first choice's finish reason, when it is set and non-empty.
+    #[must_use]
+    pub fn finish_reason(&self) -> Option<&str> {
+        let reason = self
+            .value
+            .get("choices")?
+            .as_array()?
+            .first()?
+            .get("finish_reason")?;
+        if reason.is_string() && reason.as_str() != Some("") {
+            reason.as_str()
+        } else {
+            None
+        }
+    }
+}
+
+/// Accumulates the deltas of an upstream stream into one completion object.
+///
+/// The upstream always streams, so the non-streaming client path is a fold over
+/// this same wire format. Keeping the fold as a plain struct — rather than inline
+/// in an async function — means the parsing rules can be tested without a
+/// network or a runtime.
+#[derive(Debug, Default)]
+pub struct ChunkFolder {
+    /// The id of the response, taken from the first chunk that carries one.
+    id: String,
+    /// The concatenated assistant text.
+    content: String,
+    /// The concatenated reasoning trace.
+    reasoning: String,
+    /// The finish reason, defaulting to `stop`.
+    finish: String,
+    /// The usage block, kept from the frame with the largest total.
+    usage: Option<serde_json::Value>,
+    /// The tool calls, accumulated per upstream index.
+    tool_calls: Vec<serde_json::Value>,
+}
+
+impl ChunkFolder {
+    /// Feeds one upstream chunk into the fold.
+    pub fn feed(&mut self, chunk: &UpstreamChunk) {
+        if let Some(chunk_id) = chunk.id()
+            && !chunk_id.is_empty()
+        {
+            chunk_id.clone_into(&mut self.id);
+        }
+        if let Some(block) = chunk.usage() {
+            // The trailing frame carries the largest total, so an in-band block
+            // never overwrites a better one.
+            let incoming = block
+                .get("total_tokens")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let current = self
+                .usage
+                .as_ref()
+                .and_then(|u| u.get("total_tokens").and_then(serde_json::Value::as_i64))
+                .unwrap_or(0);
+            if incoming >= current {
+                self.usage = Some(block.clone());
+            }
+        }
+        let Some(delta) = chunk.delta() else {
+            if let Some(reason) = chunk.finish_reason() {
+                reason.clone_into(&mut self.finish);
+            }
+            return;
+        };
+        if let Some(piece) = delta.get("content").and_then(serde_json::Value::as_str) {
+            self.content.push_str(piece);
+        }
+        if let Some(piece) = delta
+            .get("reasoning_content")
+            .and_then(serde_json::Value::as_str)
+        {
+            self.reasoning.push_str(piece);
+        }
+        for call in delta
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let index = call
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(self.tool_calls.len(), |value| {
+                    usize::try_from(value).unwrap_or(usize::MAX)
+                });
+            while self.tool_calls.len() <= index {
+                self.tool_calls.push(empty_tool_call(self.tool_calls.len()));
+            }
+            if let Some(call_id) = call.get("id").and_then(serde_json::Value::as_str)
+                && !call_id.is_empty()
+            {
+                self.tool_calls[index]["id"] = serde_json::Value::String(call_id.to_owned());
+            }
+            if let Some(function) = call.get("function") {
+                if let Some(name) = function.get("name").and_then(serde_json::Value::as_str) {
+                    append_to(&mut self.tool_calls[index]["function"]["name"], name);
+                }
+                if let Some(arguments) = function
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    append_to(
+                        &mut self.tool_calls[index]["function"]["arguments"],
+                        arguments,
+                    );
+                }
+            }
+        }
+        if let Some(reason) = chunk.finish_reason() {
+            reason.clone_into(&mut self.finish);
+        }
+    }
+
+    /// Builds the folded completion object.
+    ///
+    /// `model` is the id the client asked for: the upstream may echo an outbound
+    /// alias, and that must not replace the logical model in the answer.
+    #[must_use]
+    pub fn finish(self, model: &str) -> serde_json::Value {
+        let mut content = self.content;
+        let mut tool_calls = self.tool_calls;
+        let mut finish = self.finish;
+
+        // A placeholder with no function name is upstream padding, not a call:
+        // forwarding it would leave a strict client waiting for arguments that
+        // never arrive.
+        tool_calls.retain(|call| {
+            call.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+        });
+        if !tool_calls.is_empty() && finish == "stop" {
+            "tool_calls".clone_into(&mut finish);
+        }
+        if tool_calls.is_empty() && finish == "tool_calls" {
+            "stop".clone_into(&mut finish);
+        }
+
+        let usage = self
+            .usage
+            .unwrap_or_else(|| estimate_usage(&content, &self.reasoning));
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": content,
+        });
+        if !self.reasoning.is_empty() {
+            message["reasoning_content"] = serde_json::Value::String(self.reasoning);
+        }
+        if !tool_calls.is_empty() {
+            message["tool_calls"] = serde_json::Value::Array(tool_calls);
+        }
+        let _ = &mut content;
+        serde_json::json!({
+            "id": if self.id.is_empty() { "chatcmpl-wb".to_owned() } else { self.id },
+            "object": "chat.completion",
+            "created": now_secs(),
+            "model": model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": usage,
+        })
+    }
+}
+
+/// A placeholder tool call the fold fills in.
+fn empty_tool_call(index: usize) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("call_{index}"),
+        "type": "function",
+        "function": {"name": "", "arguments": ""},
+    })
+}
+
+/// Appends one delta fragment onto a string field.
+fn append_to(slot: &mut serde_json::Value, fragment: &str) {
+    let existing = slot.as_str().unwrap_or("");
+    let merged = format!("{existing}{fragment}");
+    *slot = serde_json::Value::String(merged);
+}
+
+/// Current Unix time in seconds.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Estimates a usage block when the upstream sent none.
+fn estimate_usage(content: &str, reasoning: &str) -> serde_json::Value {
+    let completion = estimate_tokens(content) + estimate_tokens(reasoning);
+    let prompt = (completion / 2).max(1);
+    serde_json::json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "completion_tokens_details": {"reasoning_tokens": estimate_tokens(reasoning)},
+        "prompt_tokens_details": {"cached_tokens": 0},
+    })
+}
+
+/// Estimates the token count of one text.
+fn estimate_tokens(text: &str) -> i64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let total = i64::try_from(text.chars().count()).unwrap_or(i64::MAX);
+    let cjk = i64::try_from(text.chars().filter(|c| !c.is_ascii()).count()).unwrap_or(i64::MAX);
+    let other = total.saturating_sub(cjk);
+    // Integer arithmetic rather than a float division: `other * 10 / 36` is
+    // `other / 3.6` without a precision or truncation lint.
+    let other_tokens = other.saturating_mul(10) / 36;
+    cjk + other_tokens.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_prefixes_are_stripped_once() {
+        assert_eq!(strip_data_prefix("data: {\"a\":1}"), "{\"a\":1}");
+        assert_eq!(strip_data_prefix("data:data: x"), "x");
+        assert_eq!(strip_data_prefix("  data:   spaced  "), "spaced");
+    }
+
+    #[test]
+    fn comments_and_blanks_are_empty() {
+        assert_eq!(strip_data_prefix(""), "");
+        assert_eq!(strip_data_prefix(": keepalive"), "");
+        assert_eq!(strip_data_prefix("   "), "");
+        assert_eq!(strip_data_prefix("event: message"), "event: message");
+    }
+
+    #[test]
+    fn done_is_not_a_chunk() {
+        assert!(UpstreamChunk::parse("data: [DONE]").is_none());
+        assert!(UpstreamChunk::parse(": ping").is_none());
+        assert!(UpstreamChunk::parse("data: not json").is_none());
+    }
+
+    #[test]
+    fn a_chunk_exposes_its_fields() {
+        let line = "data: {\"id\":\"c1\",\"usage\":{\"total_tokens\":9},\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}";
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        assert_eq!(chunk.id(), Some("c1"));
+        assert_eq!(
+            chunk
+                .usage()
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(serde_json::Value::as_i64),
+            Some(9)
+        );
+        assert_eq!(
+            chunk
+                .delta()
+                .and_then(|d| d.get("content"))
+                .and_then(serde_json::Value::as_str),
+            Some("hi")
+        );
+        assert_eq!(chunk.finish_reason(), None);
+    }
+
+    #[test]
+    fn an_empty_finish_reason_reads_as_absent() {
+        let line = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}";
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        assert_eq!(chunk.finish_reason(), None);
+    }
+
+    #[test]
+    fn lines_split_across_chunk_boundaries() {
+        let chunks = vec![
+            Ok(bytes::Bytes::from_static(b"data: {\"a\"")),
+            Ok(bytes::Bytes::from_static(b":1}\n\ndata: [D")),
+            Ok(bytes::Bytes::from_static(b"ONE]\n")),
+        ];
+        let stream = futures_util::stream::iter(chunks);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|err| panic!("runtime: {err}"));
+        let lines: Vec<String> = runtime.block_on(async {
+            futures_util::StreamExt::collect::<Vec<_>>(SseLineStream::new(stream))
+                .await
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect()
+        });
+        assert_eq!(
+            lines,
+            vec![
+                "data: {\"a\":1}".to_owned(),
+                String::new(),
+                "data: [DONE]".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trailing_line_without_a_newline_is_still_yielded() {
+        let chunks = vec![Ok(bytes::Bytes::from_static(b"data: tail"))];
+        let stream = futures_util::stream::iter(chunks);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|err| panic!("runtime: {err}"));
+        let lines: Vec<String> = runtime.block_on(async {
+            futures_util::StreamExt::collect::<Vec<_>>(SseLineStream::new(stream))
+                .await
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect()
+        });
+        assert_eq!(lines, vec!["data: tail".to_owned()]);
+    }
+}
