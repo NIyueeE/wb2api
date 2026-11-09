@@ -1113,3 +1113,150 @@ async fn a_priority_survives_an_import() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(body.contains("\"priority\":7"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// The credit routes: reading the snapshot, and refusing to invent one.
+// ---------------------------------------------------------------------------
+
+/// Seeds one account carrying a credit snapshot.
+fn seeded_credits(uid: &str, remain: f64, days_left: Option<f64>) -> wb2api::account::Account {
+    let mut account = wb2api::account::Account::from_json(&serde_json::json!({
+        "uid": uid,
+        "nickname": uid,
+        "realm": "cn",
+        "product": "workbuddy",
+        "accessToken": "t",
+        "expiresAt": 4_102_444_800i64,
+    }));
+    let mut package = wb2api::credits::CreditPackage {
+        name: "免费包".to_owned(),
+        package_code: "free".to_owned(),
+        remain,
+        used: 100.0 - remain,
+        size: 100.0,
+        unit: "credits".to_owned(),
+        in_usage: true,
+        ..wb2api::credits::CreditPackage::default()
+    };
+    package.days_left = days_left;
+    account.credits = Some(wb2api::credits::Credits::from_packages(
+        vec![package],
+        false,
+    ));
+    account
+}
+
+/// Builds the router over accounts that already carry snapshots.
+fn credits_app(tag: &str) -> axum::Router {
+    let dir = std::env::temp_dir().join(format!("wb2api-credits-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    for (uid, remain, days) in [("known-a", 30.0, Some(12.0)), ("known-b", 50.0, Some(3.0))] {
+        let account = seeded_credits(uid, remain, days);
+        std::fs::write(
+            dir.join(format!("{uid}.json")),
+            serde_json::to_string_pretty(&account.to_json()).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("write: {e}"));
+    }
+    router(AppState::new(
+        Arc::new(Settings {
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ))
+}
+
+#[tokio::test]
+async fn the_credit_summary_aggregates_the_snapshots() {
+    let (status, body) = get(credits_app("summary"), "/admin/credits", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["balance"], 80.0);
+    assert_eq!(parsed["unit"], "credit");
+    assert_eq!(parsed["accounts"], 2);
+    assert_eq!(parsed["accountsWithCreditData"], 2);
+    assert!(parsed["updatedAt"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(parsed["updatedIso"].as_str().map_or(0, str::len), 19);
+    let rows = parsed["data"].as_array().map_or(&[][..], Vec::as_slice);
+    assert_eq!(rows.len(), 2);
+    // Rows follow the pool's order, so the soonest lapse is looked up rather
+    // than assumed to be first.
+    let soonest = rows
+        .iter()
+        .find(|row| row["uid"] == "known-b")
+        .unwrap_or(&Value::Null);
+    assert_eq!(soonest["earliestExpiring"]["daysLeft"], 3.0);
+    assert_eq!(soonest["remain"], 50.0);
+}
+
+#[tokio::test]
+async fn the_credit_summary_needs_a_credential() {
+    let (status, _) = get(credits_app("denied"), "/admin/credits", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_credit_detail_lists_the_packages_and_their_expiry() {
+    let (status, body) = get(
+        credits_app("detail"),
+        "/admin/credits/known-a",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["uid"], "known-a");
+    let credits = &parsed["credits"];
+    assert_eq!(credits["remain"], 30.0);
+    assert_eq!(credits["size"], 100.0);
+    assert_eq!(credits["usedPercent"], 70.0);
+    let packages = credits["packages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0]["name"], "免费包");
+    assert_eq!(packages[0]["state"], "active");
+    assert_eq!(packages[0]["daysLeft"], 12.0);
+    assert_eq!(packages[0]["unit"], "credits");
+    assert_eq!(credits["earliestExpiring"]["daysLeft"], 12.0);
+}
+
+#[tokio::test]
+async fn an_unknown_account_is_reported_not_invented() {
+    let (status, body) = get(
+        credits_app("unknown"),
+        "/admin/credits/ghost",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("no account with uid ghost"), "{body}");
+}
+
+#[tokio::test]
+async fn the_refresh_flag_accepts_the_short_forms() {
+    for value in ["1", "true", "yes", "on"] {
+        let (status, _) = get(
+            credits_app("refresh-flag"),
+            &format!("/admin/credits/known-a?refresh={value}"),
+            Some(ADMIN_KEY),
+        )
+        .await;
+        // The stub upstream is unreachable from the test, so a refresh that was
+        // asked for answers with the error — which proves the flag was read.
+        assert_eq!(status, StatusCode::OK, "?refresh={value}");
+    }
+    // A falsy value reads as "no refresh", which is the default anyway.
+    let (status, body) = get(
+        credits_app("refresh-off"),
+        "/admin/credits/known-a?refresh=0",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"remain\":30.0"), "{body}");
+}

@@ -42,6 +42,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `pool` | 按优先级分组选择、冷却与在飞名额 |
 | `http` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `auth` | 设备流登录与令牌轮换 |
+| `credits` | 积分余额、资源包及其到期 |
 | `password` | 运维口令：摘要、校验、修改 |
 | `session` | 口令登录签发的会话，以及登录预算 |
 | `catalog` | `GET /v1/models` 背后的模型目录 |
@@ -49,6 +50,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api` | 路由、共享状态、面向客户端的错误映射 |
 | `api::admin` | 运维路由：登录、账号、刷新、福利 |
 | `api::responses` | `OpenAI` Responses 路由及其翻译 |
+| `api::credits` | 积分路由：池余额与单个账号的资源包 |
 | `welfare` | 每日福利周期及其各例行 |
 | `scheduler` | 驱动 `welfare` 的后台循环 |
 
@@ -91,6 +93,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `WB_WELFARE_GAP_SECS` | `1.0` | 两次福利调用之间的间隔 |
 | `WB_MODELS_CACHE_TTL_SECS` | `300` | 拉到的目录缓存多久 |
 | `WB_ADMIN_SESSION_TTL_SECS` | `43200` | 口令会话活多久 |
+| `WB_CN_BILLING_UPSTREAM` | `https://www.codebuddy.cn` | 国内计费主机 |
 | `WB_CHECKIN_HOURS` | `0,8` | 允许签到的本地小时 |
 | `WB_TRAVEL_HOURS` | `1,9` | 允许旅行例行的本地小时 |
 | `WB_KEEPALIVE_HOURS` | `2` | 允许刷新令牌的本地小时 |

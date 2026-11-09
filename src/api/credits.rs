@@ -1,0 +1,197 @@
+//! The credit routes: what the pool has, what one account's balance is made of,
+//! and when each part of it lapses.
+//!
+//! Reading and refreshing are separate on purpose. `GET` answers from the
+//! snapshot already on the credential and sends nothing upstream, because a
+//! balance widget may poll it often and each refresh would spend a billing
+//! request per account; an account whose snapshot has never been taken stays
+//! unknown rather than being reported as a zero balance. `POST` is the refresh:
+//! it walks the pool with a pause between accounts and answers when the sweep is
+//! done, or immediately with `busy: true` if one is already running.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+
+use super::AppState;
+use crate::account::Account;
+use crate::credits;
+use crate::credits::CreditPackage;
+use crate::error::Result;
+use crate::pool::AccountPool;
+use crate::realm::Realm;
+
+/// The query of `GET /admin/credits/{uid}`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct CreditQuery {
+    /// Whether to refresh the snapshot before answering.
+    ///
+    /// A string rather than a bool so `?refresh=1` works: `curl` users type the
+    /// short form, and refusing it would be a surprise rather than a guard.
+    #[serde(default)]
+    pub refresh: Option<String>,
+}
+
+impl CreditQuery {
+    /// Whether the caller asked for a refresh.
+    #[must_use]
+    pub fn wants_refresh(&self) -> bool {
+        self.refresh.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+}
+
+/// Whether a sweep is running, so a second one does not queue behind it.
+static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `GET /admin/credits`: the pool's balance, from the snapshots it already has.
+pub async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !super::admin::authorized(&headers, &state) {
+        return super::admin::deny();
+    }
+    let accounts = match list(&state.pool) {
+        Ok(accounts) => accounts,
+        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+    };
+    Json(credits::summary(&accounts)).into_response()
+}
+
+/// `POST /admin/credits`: refresh every account's snapshot.
+///
+/// The pause between accounts is the upstream's anti-bot floor, the same one the
+/// welfare loop uses. A sweep already in flight is reported rather than queued:
+/// the caller still gets the current snapshots, which are usable numbers.
+pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !super::admin::authorized(&headers, &state) {
+        return super::admin::deny();
+    }
+    if SWEEPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let accounts = list(&state.pool).unwrap_or_default();
+        let mut body = credits::summary(&accounts);
+        body["busy"] = serde_json::Value::Bool(true);
+        return Json(body).into_response();
+    }
+    let accounts = list(&state.pool).unwrap_or_default();
+    let mut refreshed = 0;
+    let mut failed = 0;
+    for (index, mut account) in accounts.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(state.settings.welfare_gap).await;
+        }
+        if account.realm_enum() != Realm::Cn || !account.is_ready() {
+            continue;
+        }
+        match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
+            Ok(snapshot) => {
+                if let Err(err) = state.pool.update(&account.uid, |stored| {
+                    stored.credits = Some(snapshot.clone());
+                }) {
+                    tracing::warn!("cannot persist the credits of {}: {err}", account.uid);
+                }
+                refreshed += 1;
+            }
+            Err(err) => {
+                tracing::debug!("the credit refresh failed for {}: {err}", account.uid);
+                let _ = state.pool.update(&account.uid, |stored| {
+                    stored.last_error = err.to_string();
+                });
+                failed += 1;
+            }
+        }
+    }
+    SWEEPING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let accounts = list(&state.pool).unwrap_or_default();
+    let mut body = credits::summary(&accounts);
+    body["busy"] = serde_json::Value::Bool(false);
+    body["refreshed"] = serde_json::Value::from(refreshed);
+    body["failed"] = serde_json::Value::from(failed);
+    Json(body).into_response()
+}
+
+/// `GET /admin/credits/{uid}`: one account's packages and their expiry.
+///
+/// `?refresh=1` fetches first; without it the answer is the stored snapshot, and
+/// an account that has never been refreshed says so instead of inventing zeros.
+pub async fn detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+    Query(query): Query<CreditQuery>,
+) -> Response {
+    if !super::admin::authorized(&headers, &state) {
+        return super::admin::deny();
+    }
+    let Some(mut account) = find(&state.pool, &uid) else {
+        return Json(serde_json::json!({"error": format!("no account with uid {uid}")}))
+            .into_response();
+    };
+    let never_refreshed = account
+        .credits
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.packages.is_empty());
+    if query.wants_refresh() || never_refreshed {
+        match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
+            Ok(snapshot) => {
+                // The local copy is updated as well as the pool: the answer
+                // below reads the account it just refreshed, not the stored one.
+                account.credits = Some(snapshot.clone());
+                if let Err(err) = state.pool.update(&uid, |stored| {
+                    stored.credits = Some(snapshot);
+                }) {
+                    tracing::warn!("cannot persist the credits of {uid}: {err}");
+                }
+            }
+            Err(err) => {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "uid": uid,
+                    "error": err.to_string(),
+                    "credits": account.credits,
+                }))
+                .into_response();
+            }
+        }
+    }
+    let snapshot = account.credits.clone().unwrap_or_default();
+    let packages: Vec<serde_json::Value> = snapshot
+        .packages
+        .iter()
+        .map(CreditPackage::to_json)
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "uid": account.uid,
+        "nickname": account.nickname,
+        "realm": account.realm,
+        "product": account.product,
+        "credits": {
+            "remain": snapshot.remain,
+            "used": snapshot.used,
+            "size": snapshot.size,
+            "usedPercent": snapshot.used_percent,
+            "remainPercent": snapshot.remain_percent,
+            "isPaidUser": snapshot.is_paid_user,
+            "enterprise": snapshot.enterprise,
+            "earliestExpiring": snapshot.earliest_expiring,
+            "packages": packages,
+            "updatedAt": snapshot.updated_at,
+            "updatedIso": snapshot.updated_iso,
+        },
+    }))
+    .into_response()
+}
+
+/// Every account in the pool.
+fn list(pool: &AccountPool) -> Result<Vec<Account>> {
+    pool.list()
+}
+
+/// One account by uid.
+fn find(pool: &AccountPool, uid: &str) -> Option<Account> {
+    pool.store().ok()?.get(uid).cloned()
+}

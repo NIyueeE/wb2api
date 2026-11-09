@@ -421,7 +421,11 @@ async fn run_one(
 /// operator set one. When no key is configured the *only* way in is a session,
 /// which is what stops a fresh install from starting wide open — the bootstrap
 /// password is the door until someone sets `WB_ADMIN_KEYS`.
-fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
+///
+/// Public because every `/admin/*` route goes through it, whichever module it
+/// lives in.
+#[must_use]
+pub fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
     if let Some(token) = super::bearer(headers)
         && state.sessions.valid(token)
     {
@@ -438,7 +442,8 @@ fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
 }
 
 /// The 401 the admin routes answer with.
-fn deny() -> Response {
+#[must_use]
+pub fn deny() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({

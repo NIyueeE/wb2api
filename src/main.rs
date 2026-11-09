@@ -52,6 +52,12 @@ fn main() {
     // talks to the upstream has to see the same host, or a login would land on
     // one host and a chat request on another.
     wb2api::realm::set_cn_chat_base(&std::env::var("WB_CN_CHAT_UPSTREAM").unwrap_or_default());
+    // The billing host moves with the conversation host: a credit snapshot and
+    // a chat request have to describe the same upstream, or an operator reads a
+    // balance from one machine and spends against another.
+    wb2api::realm::set_cn_billing_base(
+        &std::env::var("WB_CN_BILLING_UPSTREAM").unwrap_or_default(),
+    );
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,

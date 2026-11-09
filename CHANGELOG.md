@@ -102,6 +102,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would silently drop the context the client believes is being replayed; the
   `compact` route is the one exception, since a compaction turn asks for a
   handoff summary rather than a continuation.
+- `GET /admin/credits`, `POST /admin/credits` and `GET /admin/credits/{uid}`:
+  the credit balance and what it is made of. The summary reads the snapshot
+  already on the credential and sends nothing upstream — a balance widget may
+  poll it often, and each refresh would spend a billing request per account —
+  so an account that has never been refreshed stays unknown rather than being
+  reported as a zero balance. The detail route lists every package with its
+  face value, remainder, spend, grant reason and expiry, and names the one that
+  lapses soonest. Expiry is the deduction deadline rather than the billing
+  cycle's end: the upstream reports both, and for a free package they can be
+  eight years apart, so reading the cycle end would report every free account as
+  expiring at the end of the month. A horizon beyond 730 days reads as "no
+  expiry worth planning around" instead of a countdown nobody will see finish.
+  Enterprise accounts are asked on the enterprise usage endpoint instead of the
+  personal one, because the personal endpoint answers `0/0` for them and that
+  reads as an empty balance rather than the wrong endpoint.
+- `WB_CN_BILLING_UPSTREAM` pins the China billing host, mirroring the
+  conversation override, so a credit snapshot and a chat request describe the
+  same upstream.
 - `PATCH /admin/accounts/{uid}` accepts `priority`, clamped to ±100 and stored on
   the credential. Selection is now priority-band round-robin: the highest band
   with a free slot serves, and a lower band is reached only when every account

@@ -45,6 +45,7 @@ into what the client asked for.
 | `pool` | priority-band selection, cooldowns and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
+| `credits` | the credit balance, its packages and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
 | `catalog` | the model catalogue behind `GET /v1/models` |
@@ -52,6 +53,7 @@ into what the client asked for.
 | `api` | the router, the shared state, the client-facing error mapping |
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
 | `api::responses` | the `OpenAI` Responses routes and their translation |
+| `api::credits` | the credit routes: the pool balance and one account's packages |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
 
@@ -97,6 +99,7 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
 | `WB_MODELS_CACHE_TTL_SECS` | `300` | how long a fetched catalogue stays fresh |
 | `WB_ADMIN_SESSION_TTL_SECS` | `43200` | how long a password session lives |
+| `WB_CN_BILLING_UPSTREAM` | `https://www.codebuddy.cn` | the China billing host |
 | `WB_CHECKIN_HOURS` | `0,8` | local hours the check-in may run |
 | `WB_TRAVEL_HOURS` | `1,9` | local hours the travel routine may run |
 | `WB_KEEPALIVE_HOURS` | `2` | local hours the token refresh may run |

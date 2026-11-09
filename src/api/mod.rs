@@ -9,6 +9,7 @@
 
 pub mod admin;
 pub mod claude;
+pub mod credits;
 pub mod openai;
 pub mod responses;
 pub mod session;
@@ -238,6 +239,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/session", delete(admin::session_revoke))
         .route("/admin/password", post(admin::password_change))
         .route("/admin/welfare", post(admin::welfare))
+        .route("/admin/credits", get(credits::summary))
+        .route("/admin/credits", post(credits::refresh))
+        .route("/admin/credits/{uid}", get(credits::detail))
         .with_state(state)
 }
 

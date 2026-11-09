@@ -475,6 +475,96 @@ demo-uid-0003 priority 0   ready
 推导一个。这个键变成上游的 conversation id，所以多轮对话只要留在同一个账号上，
 提示缓存就一直是热的。账号本身仍然是逐请求选的，在它所在的优先级组内轮询。
 
+## 读积分余额
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
+```
+
+```json
+{
+  "balance": 320.5,
+  "unit": "credit",
+  "accounts": 1,
+  "accountsWithCreditData": 1,
+  "updatedAt": 1794244477,
+  "updatedIso": "2026-11-09 17:14:37",
+  "data": [{
+    "uid": "demo-uid-0001", "nickname": "演示账号", "realm": "cn",
+    "remain": 320.5, "used": 879.5, "size": 1200.0,
+    "isPaidUser": false, "enterprise": false, "packages": 2,
+    "earliestExpiring": null
+  }]
+}
+```
+
+这条路由只读凭证上已有的快照，一个上游请求都不发：余额组件可能频繁轮询它，而每
+次刷新都要在每个账号上花掉一次计费请求。从没抓过快照的账号保持"未知"——
+`balance: null` 且 `accountsWithCreditData: 0`——而不是被报成余额为 0。
+
+抓取或更新快照：
+
+```bash
+curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
+```
+
+```json
+{"busy": false, "refreshed": 1, "failed": 0, "balance": 320.5}
+```
+
+扫描按福利循环同样的间隔走完整个池子。已经有一次在跑时回报 `busy: true` 并立刻
+给出现有快照，而不是在它后面再排一次。
+
+### 余额由什么组成，以及什么时候过期
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' \
+  'localhost:8788/admin/credits/demo-uid-0001'
+```
+
+```json
+{
+  "ok": true,
+  "uid": "demo-uid-0001",
+  "credits": {
+    "remain": 320.5, "used": 879.5, "size": 1200.0,
+    "usedPercent": 73.29, "remainPercent": 26.71,
+    "isPaidUser": false, "enterprise": false,
+    "earliestExpiring": null,
+    "packages": [
+      {"name": "免费包", "packageCode": "free-001", "remain": 320.5,
+       "used": 679.5, "size": 1000.0, "unit": "credits",
+       "grantReason": "官方活动发放", "state": "active",
+       "daysLeft": null, "isExpired": false,
+       "expireTime": "2034-11-30 00:00:00"},
+      {"name": "体验包", "packageCode": "trial-001", "remain": 0.0,
+       "used": 200.0, "size": 200.0, "unit": "credits",
+       "state": "expired", "daysLeft": -8.7, "isExpired": true,
+       "expireTime": "2026-11-01 00:00:00"}
+    ],
+    "updatedAt": 1794244477, "updatedIso": "2026-11-09 17:14:37"
+  }
+}
+```
+
+`state` 是 `active`（上游正从它扣减）、`available`（有余额但没在扣）、`used_up`
+或 `expired` 之一。包的排列是按阅读顺序：在用的在前，然后按到期最近的，最后是已
+经过期的。
+
+给任何人看这份数据之前，有三件关于到期的事值得知道：
+
+- **`expireTime` 是抵扣截止时间，不是计费周期的结束。** 上游两个都报，而免费包
+  两者能差八年——周期结束只是计量重置的点。把周期结束当成过期，会让每个免费账号
+  每到月底都被报成"即将到期"。
+- **`daysLeft: null` 意味着"没有值得规划的到期日"**，要么上游没给期限，要么给了
+  但超过 730 天。很远的期限仍然会把日期写在 `expireTime` 里。
+- **企业账号没有个人资源包。** 它的额度来自企业用量端点，被合成成带
+  `enterprise: true` 的一个包；对企业账号问个人端点会得到 `0/0`，读起来像"积分
+  用完了"而不是"问错地方了"。
+
+明细路由上的 `?refresh=1` 会先抓一次；不带它就是已存的快照。刷新失败时会保留上一
+份快照并说明——`ok: false` 加原因和上一次的数字——而不是把可用的余额换成零。
+
 ## 跑一轮福利
 
 后台循环跑在 `serve` 里面，按小时窗口工作，所以裸跑 `serve` 就会自己把当天的奖

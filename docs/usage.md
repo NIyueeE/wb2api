@@ -524,6 +524,105 @@ the upstream conversation id, so a multi-turn conversation that stays on one
 account keeps its prompt cache warm. The account itself is still chosen per
 request, round-robin inside its priority band.
 
+## Read the credit balance
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
+```
+
+```json
+{
+  "balance": 320.5,
+  "unit": "credit",
+  "accounts": 1,
+  "accountsWithCreditData": 1,
+  "updatedAt": 1794244477,
+  "updatedIso": "2026-11-09 17:14:37",
+  "data": [{
+    "uid": "demo-uid-0001", "nickname": "演示账号", "realm": "cn",
+    "remain": 320.5, "used": 879.5, "size": 1200.0,
+    "isPaidUser": false, "enterprise": false, "packages": 2,
+    "earliestExpiring": null
+  }]
+}
+```
+
+This route reads the snapshot already on the credential and sends nothing
+upstream: a balance widget may poll it often, and each refresh would spend a
+billing request per account. An account whose snapshot has never been taken
+stays unknown — `balance: null` with `accountsWithCreditData: 0` — rather than
+being reported as a zero balance.
+
+To take or renew the snapshots:
+
+```bash
+curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
+```
+
+```json
+{"busy": false, "refreshed": 1, "failed": 0, "balance": 320.5}
+```
+
+The sweep walks the pool with the same pause the welfare loop uses. One already
+in flight is reported as `busy: true` and answered immediately with the current
+snapshots, rather than queuing a second sweep behind it.
+
+### What the balance is made of, and when it lapses
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' \
+  'localhost:8788/admin/credits/demo-uid-0001'
+```
+
+```json
+{
+  "ok": true,
+  "uid": "demo-uid-0001",
+  "credits": {
+    "remain": 320.5, "used": 879.5, "size": 1200.0,
+    "usedPercent": 73.29, "remainPercent": 26.71,
+    "isPaidUser": false, "enterprise": false,
+    "earliestExpiring": null,
+    "packages": [
+      {"name": "免费包", "packageCode": "free-001", "remain": 320.5,
+       "used": 679.5, "size": 1000.0, "unit": "credits",
+       "grantReason": "官方活动发放", "state": "active",
+       "daysLeft": null, "isExpired": false,
+       "expireTime": "2034-11-30 00:00:00"},
+      {"name": "体验包", "packageCode": "trial-001", "remain": 0.0,
+       "used": 200.0, "size": 200.0, "unit": "credits",
+       "state": "expired", "daysLeft": -8.7, "isExpired": true,
+       "expireTime": "2026-11-01 00:00:00"}
+    ],
+    "updatedAt": 1794244477, "updatedIso": "2026-11-09 17:14:37"
+  }
+}
+```
+
+`state` is one of `active` (the upstream is drawing from it), `available`
+(credits left, not being drawn), `used_up` or `expired`. The packages are
+ordered for reading: in use first, then the ones that lapse soonest, then
+whatever has already lapsed.
+
+Three things about expiry are worth knowing before showing this to anyone:
+
+- **`expireTime` is the deduction deadline, not the billing period's end.** The
+  upstream reports both, and for a free package they can be eight years apart —
+  the cycle end is only when the meter resets. Reading the cycle end as the
+  expiry would report every free account as expiring at the end of the month.
+- **`daysLeft: null` means "no expiry worth planning around"**, either because
+  the upstream named no deadline or because the one it named is more than 730
+  days out. A far deadline still shows its date in `expireTime`.
+- **An enterprise account has no personal packages.** Its credit comes from the
+  enterprise usage endpoint and is synthesised into one package with
+  `enterprise: true`; asking the personal endpoint for one answers `0/0`, which
+  reads as "out of credits" rather than "wrong endpoint".
+
+`?refresh=1` on the detail route fetches first; without it the answer is the
+stored snapshot. A refresh that fails keeps the last snapshot and says so —
+`ok: false` with the reason and the previous numbers — rather than replacing a
+usable balance with zeros.
+
 ## Run the welfare cycle
 
 The background loop runs inside `serve` and works in hour windows, so a bare

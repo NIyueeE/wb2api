@@ -9,6 +9,7 @@
 //! | Module | Responsibility |
 //! |--------|----------------|
 //! | [`config`] | runtime settings, resolved from the environment |
+//! | [`credits`] | the credit balance, its packages and their expiry |
 //! | [`error`] | the error type and its client-facing mappings |
 //! | [`realm`] | the two upstream regions and their endpoints |
 //! | [`identity`] | outbound client identities (desktop / `VSCode` / `CLI`) |
@@ -44,6 +45,7 @@ pub mod api;
 pub mod auth;
 pub mod catalog;
 pub mod config;
+pub mod credits;
 pub mod error;
 pub mod http;
 pub mod identity;

@@ -63,11 +63,16 @@ impl Realm {
     }
 
     /// The base URL for billing traffic.
+    ///
+    /// The China host is pinnable for the same reason the conversation host is:
+    /// an operator running a stub, or a mirror, needs every command that talks
+    /// to the upstream to land on the same machine. It is pinned once at
+    /// startup, so a login cannot land on one host and a balance on another.
     #[must_use]
     pub fn billing_upstream(self) -> &'static str {
         match self {
             Self::Intl => "https://www.workbuddy.ai",
-            Self::Cn => "https://www.codebuddy.cn",
+            Self::Cn => cn_billing_base(),
         }
     }
 
@@ -125,9 +130,13 @@ impl std::fmt::Display for Realm {
 
 /// The built-in China conversation base.
 const CN_CHAT_BASE_DEFAULT: &str = "https://copilot.tencent.com";
+/// The built-in China billing base.
+const CN_BILLING_BASE_DEFAULT: &str = "https://www.codebuddy.cn";
 
 /// The China conversation base, pinned once at startup.
 static CN_CHAT_BASE: OnceLock<&'static str> = OnceLock::new();
+/// The China billing base, pinned once at startup.
+static CN_BILLING_BASE: OnceLock<&'static str> = OnceLock::new();
 
 /// Validates a China conversation base override.
 ///
@@ -143,6 +152,21 @@ fn normalize_cn_chat_base(raw: &str) -> Option<&'static str> {
     }
     // Leaked once per process: this runs at startup, never per request.
     Some(Box::leak(trimmed.to_owned().into_boxed_str()))
+}
+
+/// Pins the China billing base. The first call wins, for the same reason.
+pub fn set_cn_billing_base(base: &str) {
+    if let Some(normalized) = normalize_cn_chat_base(base) {
+        let _ = CN_BILLING_BASE.set(normalized);
+    }
+}
+
+/// The China billing base in effect.
+fn cn_billing_base() -> &'static str {
+    CN_BILLING_BASE
+        .get()
+        .copied()
+        .unwrap_or(CN_BILLING_BASE_DEFAULT)
 }
 
 /// Pins the China conversation base. The first call wins; later calls are

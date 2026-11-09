@@ -123,6 +123,12 @@ impl WelfareRunner {
         }
     }
 
+    /// The shared HTTP client, for callers that need the same connection pool.
+    #[must_use]
+    pub fn client(&self) -> &HttpClient {
+        &self.client
+    }
+
     /// Runs one full cycle.
     ///
     /// # Errors

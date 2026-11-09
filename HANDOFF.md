@@ -135,6 +135,15 @@ something the next session needs to know.
   of the traffic to the lowest account while the preferred ones sat idle, which
   would make the field decorative. Verified live: raising one account to 50 took
   the whole rotation, and 100 took it back again.
+- **The credit snapshot lives on the credential, and reading it sends nothing
+  upstream.** `GET /admin/credits` folds the snapshots already stored; `POST`
+  sweeps the pool with the welfare gap and reports `busy` rather than queueing a
+  second sweep. A failed refresh keeps the last snapshot and says so — the
+  alternative is replacing a usable balance with zeros, which is what a naive
+  implementation does. Two upstream facts drive the shape: expiry is
+  `DeductionEndTime`, not `CycleEndTime` (eight years apart on a free package),
+  and an enterprise account's credit is on a different endpoint entirely, where
+  the personal one answers `0/0`.
 - **The Responses API is a translation, and a stateless one.** `responses_to_chat`
   covers every input item type and flattens namespace tools (`db__query`) because
   the upstream only understands flat functions; `chat_to_responses` renames them

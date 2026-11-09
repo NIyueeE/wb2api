@@ -16,6 +16,7 @@
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
 | `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
+| `src/credits.rs` | 积分快照：解析、汇总、到期 |
 | `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
 | `src/upstream/mod.rs` | `ChatChannel` trait——厂商接缝 |
@@ -27,6 +28,7 @@
 | `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | `src/api/admin.rs` | `/admin/*` 路由：登录、账号、刷新、福利 |
 | `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
+| `src/api/credits.rs` | 积分路由 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |

@@ -89,6 +89,9 @@ pub struct Account {
     /// Whether the last refresh said the credential is dead.
     #[serde(default)]
     pub token_expired: bool,
+    /// The last credit snapshot, when one has been taken.
+    #[serde(default)]
+    pub credits: Option<crate::credits::Credits>,
     /// The file this account was loaded from; `None` until it is saved.
     #[serde(skip)]
     pub path: Option<PathBuf>,
@@ -124,6 +127,7 @@ impl Account {
             last_error: String::new(),
             cooldown_until: 0.0,
             token_expired: false,
+            credits: None,
             path: None,
         });
         account.realm = Realm::parse(&account.realm).to_string();
