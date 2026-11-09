@@ -202,7 +202,7 @@ impl Account {
             return "no access token".to_owned();
         }
         if self.token_expired {
-            return "login expired — run `wb2api login` again".to_owned();
+            return "login expired — sign in again with POST /admin/login".to_owned();
         }
         if self.is_expired() {
             return "access token expired".to_owned();

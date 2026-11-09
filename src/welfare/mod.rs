@@ -36,6 +36,65 @@ pub struct WelfareReport {
     pub ok: bool,
 }
 
+/// What one account's cycle produced, for a caller that has to report it.
+///
+/// The scheduler logs this; the admin route serialises it. Keeping it a plain
+/// struct rather than a JSON value is what lets both callers share the run.
+#[derive(Debug, Clone)]
+pub struct WelfareOutcome {
+    /// The account that ran.
+    pub uid: String,
+    /// Whether the cycle completed and every routine that had work succeeded.
+    pub ok: bool,
+    /// The credits that landed.
+    pub earned_credit: u32,
+    /// One line per routine, in the order they ran.
+    pub logs: Vec<String>,
+    /// Why the cycle could not run at all, when it could not.
+    pub error: Option<String>,
+}
+
+/// Runs one account's cycle and persists what it learned.
+///
+/// Both the background scheduler and `POST /admin/welfare` go through here, so
+/// there is exactly one place that decides which fields a finished cycle writes
+/// back to the credential file. A persistence failure is logged, not returned:
+/// the cycle itself succeeded, and the next one redoes the work.
+pub async fn run_account(
+    pool: &crate::pool::AccountPool,
+    runner: &WelfareRunner,
+    mut account: Account,
+    claim: bool,
+) -> WelfareOutcome {
+    let uid = account.uid.clone();
+    match runner.run(&mut account, claim).await {
+        Ok(report) => {
+            if let Err(err) = pool.update(&uid, |stored| {
+                stored.last_checkin.clone_from(&account.last_checkin);
+                stored
+                    .last_activity_report
+                    .clone_from(&account.last_activity_report);
+            }) {
+                tracing::warn!("cannot persist the welfare state of {uid}: {err}");
+            }
+            WelfareOutcome {
+                uid,
+                ok: report.ok,
+                earned_credit: report.earned_credit,
+                logs: report.logs,
+                error: None,
+            }
+        }
+        Err(err) => WelfareOutcome {
+            uid,
+            ok: false,
+            earned_credit: 0,
+            logs: Vec::new(),
+            error: Some(err.to_string()),
+        },
+    }
+}
+
 /// Runs the welfare cycle for one account.
 #[derive(Debug)]
 pub struct WelfareRunner {

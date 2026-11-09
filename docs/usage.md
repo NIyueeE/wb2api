@@ -2,126 +2,17 @@
 
 > English | [简体中文](usage.zh.md)
 
-This page is the operator's path through `wb2api`: put a credential in, start
-the gateway, ask it what it can serve, and call it. Every command on it was run
-end to end while the gateway was being verified — the login, the catalogue and
-the API calls against a local stub upstream — and the configuration reference
-lives in [Architecture](architecture.md).
+This page is the operator's path through `wb2api`: start the service, put a
+credential in, ask it what it can serve, and call it. Every command and request
+below was run end to end while the gateway was being verified — the login, the
+catalogue and the API calls against a local stub upstream. The configuration
+reference lives in [Architecture](architecture.md).
 
-## Build
+The service is meant to stay up, so everything an operator can do is an HTTP
+route rather than a command. There is exactly one subcommand, `serve`, and its
+only arguments are the bind options.
 
-```bash
-cargo build --release      # or: just build-release
-./target/release/wb2api --help
-```
-
-No configuration file is required: every setting has a `WB_`-prefixed
-environment variable and a default, so a bare `serve` works. Running the binary
-with no subcommand prints the configuration it resolved, which is the fastest
-way to see what a deployment will actually do:
-
-```
-$ wb2api --accounts-dir ./accounts
-wb2api 0.1.0 — resolved configuration
-  bind            127.0.0.1:8788
-  accounts dir    ./accounts
-  config file     ./accounts/config.json
-  api keys        0
-  max concurrent  8
-  welfare         on
-  welfare gap     1.00s
-  checkin hours   [0, 8]
-  accounts        2
-```
-
-## Add an account to the pool
-
-Three ways in, all of them ending as one `<uid>.json` file under the accounts
-directory:
-
-**1. Sign in through the device-code flow** (the normal way):
-
-```bash
-wb2api login --realm cn
-```
-
-The command asks the upstream for a `state`, prints the authorization URL, and
-polls every two seconds until the browser approves it. The window is ten
-minutes; an unapproved login simply expires and has to be started again. On
-success it reads the nickname, writes `<uid>.json`, and exits:
-
-```
-Open this URL to authorise: https://copilot.tencent.com/authorize?state=st-…
-wb2api: signed in as 演示账号 (demo-uid-0001) in the cn region
-```
-
-`--platform` is the string the upstream records; the stored identity is always
-the desktop one (`"product": "workbuddy"`). What decides the outbound identity
-is the credential's own `product` field, so a file edited to `cli` or `vscode`
-is dispatched as that client — headers, chat host and body compression included.
-
-**2. Drop a credential file in.** The on-disk shape is camelCase, the same one
-the official desktop client writes, so a credential exported from either can be
-copied straight in:
-
-```json
-{
-  "uid": "demo-uid-0002",
-  "nickname": "二号账号",
-  "realm": "cn",
-  "product": "workbuddy",
-  "domain": "copilot.tencent.com",
-  "accessToken": "…",
-  "refreshToken": "…",
-  "expiresAt": 4102444800,
-  "enabled": true,
-  "tasksEnabled": true,
-  "source": "import"
-}
-```
-
-`realm` is `cn` or `intl`; `product` is `workbuddy`, `vscode` or `cli`. A file
-that cannot be parsed is skipped with a warning rather than stopping the
-gateway, so one bad credential never takes the pool down.
-
-**3. Copy the directory** from another machine — it is plain JSON, and
-`accounts/` is git-ignored by design.
-
-Check what the pool now holds, and whether each account can actually serve:
-
-```bash
-wb2api accounts
-```
-
-```
-演示账号                         cn     workbuddy  ready
-二号账号                         cn     workbuddy  disabled
-```
-
-The last column is the account's own explanation: `ready`, `disabled`,
-`access token expired`, `login expired — run wb2api login again`, or
-`cooling down for Ns`. Two flags on the file control it without deleting
-anything: `enabled` keeps the account out of API dispatch, `tasksEnabled` keeps
-it out of the welfare cycle. To retire an account for good, delete its file.
-
-**The pool is loaded once, at startup.** A credential written while `serve` is
-already running is not picked up until the next start — the rotation keeps using
-the set it booted with. Add accounts first, then start; or restart after
-adding. This is deliberate: a restart is the only moment the pool can take a
-consistent snapshot of the directory.
-
-Rotate a token by hand when one account is close to expiry:
-
-```bash
-wb2api refresh demo-uid-0001     # one account, by uid
-wb2api refresh                   # every account that needs it
-```
-
-The upstream rotates the refresh token on every success, so the returned pair is
-written back to the file. A refresh that comes back `401` marks the credential
-dead, and only a fresh `login` recovers it.
-
-## Start the gateway
+## Start the service
 
 ```bash
 wb2api serve                       # 127.0.0.1:8788
@@ -129,20 +20,169 @@ wb2api serve --host 0.0.0.0 --port 9000
 ```
 
 ```
-wb2api: serving 2 account(s) from ./accounts on 127.0.0.1:8788
+wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
 wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
+wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close it
 ```
 
-With `WB_API_KEYS` unset the gateway accepts every request, which is what a
-first run wants and what a public bind must not have. Set it before exposing
-the port:
+`--host` and `--port` (or `WB_HOST` / `WB_PORT`) decide where it listens; the
+default is the loopback interface, which is what a single-machine deployment
+wants and what a public bind must override deliberately.
+
+Two key sets guard the two halves of the surface, and they are deliberately
+separate:
+
+| Variable | Guards |
+|----------|--------|
+| `WB_API_KEYS` | the LLM routes (`/v1/*`) |
+| `WB_ADMIN_KEYS` | the operator routes (`/admin/*`); empty falls back to `WB_API_KEYS` |
 
 ```bash
-WB_API_KEYS=key-one,key-two wb2api serve
+WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 ```
+
+With `WB_ADMIN_KEYS` unset the API key opens the admin routes too, so a
+single-secret deployment has one value to rotate. With neither set both halves
+are open — fine on a loopback bind, never on a public one. The two sets do not
+substitute for each other once both are set: a chat key cannot manage accounts,
+and an admin key cannot spend a chat.
 
 `Ctrl-C` shuts down cleanly: the HTTP server drains, the welfare loop is
 cancelled, and the process prints `wb2api: stopped`.
+
+## Sign an account in
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/login \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn","platform":"CLI"}'
+```
+
+```json
+{"state":"st-…","authUrl":"https://copilot.tencent.com/authorize?state=st-…",
+ "realm":"cn","platform":"CLI"}
+```
+
+Open that URL in a browser and approve it, then poll the state:
+
+```bash
+curl -s -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/login/st-…
+```
+
+```json
+{"status":"completed",
+ "account":{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
+            "product":"workbuddy","enabled":true,"tasksEnabled":true,
+            "ready":true,"state":"ready"}}
+```
+
+`status` is `pending` until the browser finishes, `expired` once the ten-minute
+window passes, and `failed` with a reason when the upstream refuses. Nothing is
+stored until `completed`, so a login that is started and abandoned leaves the
+pool untouched — and `DELETE /admin/login/{state}` abandons one on purpose.
+
+`platform` is the string the upstream records; the stored identity is always the
+desktop one (`"product": "workbuddy"`). What decides the outbound identity is the
+credential's own `product` field, so a credential edited to `cli` or `vscode` is
+dispatched as that client — headers, chat host and body compression included.
+
+## Add an account without a restart
+
+`POST /admin/accounts` takes the on-disk camelCase shape, so a credential
+exported from the desktop client can be posted as-is:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/accounts \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"uid":"demo-uid-0002","nickname":"二号账号","realm":"cn",
+       "product":"workbuddy","accessToken":"…","refreshToken":"…",
+       "expiresAt":4102444800,"source":"import"}'
+```
+
+```json
+{"uid":"demo-uid-0002","ready":true,"state":"ready","enabled":true}
+```
+
+The account is written to `accounts/<uid>.json` **and** added to the pool the
+dispatcher reads, so the next request can use it. Two consecutive chats after
+this import alternate between the two accounts:
+
+```
+POST /v2/chat/completions  X-User-Id: demo-uid-0001
+POST /v2/chat/completions  X-User-Id: demo-uid-0002
+```
+
+A credential with no `uid` and no readable access token is refused rather than
+stored as an empty account.
+
+## Read and change the pool
+
+```bash
+curl -s -H 'Authorization: Bearer admin-key' http://127.0.0.1:8788/admin/accounts
+```
+
+```json
+{"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
+          "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "ready":true,"state":"ready","expiresAt":4102444800}]}
+```
+
+The listing never carries a token: it has to be safe to log and to hand to a
+browser. `state` is the account's own explanation of why it cannot serve —
+`ready`, `disabled`, `access token expired`, `login expired — sign in again
+with POST /admin/login`, or `cooling down for Ns`.
+
+Change one in place, without touching the file:
+
+```bash
+# keep it out of API dispatch
+curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"enabled":false}'
+
+# keep it out of the welfare cycle instead
+curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"tasksEnabled":false}'
+```
+
+A disabled account drops out of the rotation on the next request, which is the
+observable difference:
+
+```
+POST /v2/chat/completions  X-User-Id: demo-uid-0002   ← before
+POST /v2/chat/completions  X-User-Id: demo-uid-0001   ← after
+POST /v2/chat/completions  X-User-Id: demo-uid-0001
+```
+
+Retire one for good:
+
+```bash
+curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204, file deleted
+```
+
+## Refresh a token
+
+```bash
+# one account
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/demo-uid-0001/refresh
+
+# every account that needs it
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/refresh
+```
+
+```json
+{"ok":true,"uid":"demo-uid-0001","expiresAt":4102444800,"ready":true}
+```
+
+The upstream rotates the refresh token on every success, so the returned pair is
+written back to the file. A refresh that comes back `401` answers
+`"ok":false` with `"tokenExpired":true` and marks the credential dead: only a
+fresh login recovers it.
 
 ## List the available models
 
@@ -183,11 +223,21 @@ from:
 every spelling the common clients read (`capabilities`, `abilities`,
 `supports_*`, `input_modalities`, …).
 
-When the upstream cannot be reached — a cold start with no network, or no
-account that can serve the region — the gateway answers from a bundled snapshot
-of the China desktop catalogue (27 ids) instead of an empty list, so a client
-never concludes "this instance has no models" and gives up. A live fetch always
-wins; the snapshot is a floor, not a ceiling.
+When the upstream cannot be reached — a cold start with no network, or no account
+that can serve the region — the gateway answers from a bundled snapshot of the
+China desktop catalogue (27 ids) instead of an empty list, so a client never
+concludes "this instance has no models" and gives up. A live fetch always wins;
+the snapshot is a floor, not a ceiling.
+
+`GET /admin/config` reports the settings this process resolved, with the keys as
+counts rather than values:
+
+```json
+{"bind":"127.0.0.1:8788","accountsDir":"./accounts","apiKeys":1,"adminKeys":1,
+ "maxConcurrentChat":8,"modelsCacheTtlSecs":300,
+ "welfare":{"enabled":true,"gapSecs":1.0,"checkinHours":[0,8],"travelHours":[1,9],
+            "keepaliveHours":[2],"catHours":[1]}}
+```
 
 ## Call the endpoints
 
@@ -295,7 +345,7 @@ A request that fails moves to the next account, so one throttled credential
 never fails a whole turn — up to `MAX_ATTEMPTS` (4) tries. A `401` refreshes the
 token once and retries the same account before rotating away. A failed account
 is parked for 60 seconds and the reason recorded on the file, which is what
-`wb2api accounts` then shows. A host with no network path is treated as this
+`/admin/accounts` then shows. A host with no network path is treated as this
 machine's problem, not the account's, so it does not park anything.
 
 Requests carry a session key: the `x-session-id` / `x-conversation-id` headers,
@@ -320,17 +370,33 @@ To drive one cycle by hand — before the window opens, or to check what an
 account would get:
 
 ```bash
-wb2api welfare                          # every task-enabled China account
-wb2api welfare --uid demo-uid-0001      # just this one
-wb2api welfare --no-claim               # report progress, claim nothing
+# every task-enabled China account, claiming
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:8788/admin/welfare
+
+# just this one
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{"uid":"demo-uid-0001"}' \
+  http://127.0.0.1:8788/admin/welfare
+
+# report progress, claim nothing
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{"claim":false}' \
+  http://127.0.0.1:8788/admin/welfare
+```
+
+```json
+{"data":[{"uid":"demo-uid-0001","ok":true,"earnedCredit":400,
+          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}]}
 ```
 
 One cycle reports the streak, lights and claims the growth tasks, walks the cat
 travel, opens the buddy boxes and asks the streak butler, then writes
 `lastCheckin` and `lastActivityReport` back to the credential file so the next
 cycle can tell "already done" from "not yet". Only China accounts with
-`tasksEnabled` are touched, and every routine swallows its own errors: one
-failed task never stops the rest of the cycle.
+`tasksEnabled` are touched, and every routine swallows its own errors: one failed
+task never stops the rest of the cycle.
 
 The daily check-in exists only in the China region, and it runs against the
 billing host rather than the conversation host, which is why it is the one
@@ -355,16 +421,35 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # or ANTHROPIC_API_KEY
 The model ids are the upstream's own, so read them from `/v1/models` rather than
 assuming a vendor's naming.
 
+## Running it in a container
+
+```bash
+podman run -d --rm -p 8788:8788 \
+  -e WB_HOST=0.0.0.0 \
+  -e WB_API_KEYS=key-one -e WB_ADMIN_KEYS=admin-key \
+  -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+```
+
+Two details matter. `WB_HOST=0.0.0.0` is required for a published port to reach
+the process, because the default binds the container's own loopback. And a
+rootless engine maps the container's uid onto a subuid by default, which leaves
+a bind-mounted `accounts/` unwritable — the symptom is a `500` with
+`io error: Permission denied (os error 13)` after a chat that otherwise
+succeeded. Add `--userns=keep-id` to run as the host user, or copy the directory
+in instead of mounting it.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `no accounts configured — run wb2api login --realm cn first` | the directory is empty | sign in, or drop a credential file in |
-| `no usable cn account (2 of 2 loaded): …: access token expired` | the access token lapsed | `wb2api refresh`; a `401` means sign in again |
-| `…: login expired — run wb2api login again` | the upstream killed the credential | `wb2api login --realm cn` |
+| `no accounts configured — sign in with POST /admin/login first` | the pool is empty | `POST /admin/login`, or import a credential |
+| `no usable cn account (2 of 2 loaded): …: access token expired` | the access token lapsed | `POST /admin/accounts/{uid}/refresh`; a `401` means sign in again |
+| `…: login expired — sign in again with POST /admin/login` | the upstream killed the credential | `POST /admin/login` again |
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
 | `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 | add accounts, or raise `WB_ACCOUNT_SLOT_WAIT_SECS` |
-| `401 token expired: missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
+| `401` with `missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
+| `401` with `missing or invalid admin key` | the caller used the API key while `WB_ADMIN_KEYS` is set | send the admin key, or unset `WB_ADMIN_KEYS` |
 | `/v1/models` lists ids you did not expect | the bundled snapshot is answering | the upstream fetch failed; check the network and that an account is `ready` |
-| a new credential is not being used | the pool was loaded before it existed | restart `serve` |
+| `/admin/accounts` is empty after an import | the import was refused | the answer says why; a credential with no uid is rejected |
 | `check this machine's network` in a `503` | no route to the upstream host | fix the network; the account is not parked |
+| `500 io error: Permission denied` in a container | the bind-mounted accounts directory is not writable | `--userns=keep-id`, or copy the directory in |

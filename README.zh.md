@@ -26,12 +26,16 @@ Claude 兼容端点。
 本工程做的事：
 
 - **账号登录** —— 对接 workbuddy.cn 插件端点的设备流 OAuth，支持刷新令牌
-  轮换，凭证以 JSON 文件落盘。
+  轮换，凭证以 JSON 文件落盘。发起与轮询都走 HTTP
+  （`POST /admin/login`、`GET /admin/login/{state}`），因为服务不停。
 - **自动领取福利** —— 每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
-  盲盒与连登管家，由后台调度器按可配置时段窗口驱动。
+  盲盒与连登管家，由后台调度器按可配置时段窗口驱动；另有一次性
+  `POST /admin/welfare` 供手动跑一轮。
 - **API 端点** —— `GET /v1/models`、`POST /v1/chat/completions` 与
   `POST /v1/messages`（含 `count_tokens`），流式与非流式皆可，底层是带故障
   转移的账号池。
+- **运维路由** —— `/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
+  号，都不用重启进程。
 
 ## 特性
 
@@ -67,16 +71,28 @@ just check
 just image
 ```
 
-登录账号，然后启动网关：
+`serve` 是唯一的命令：网关是常驻服务，所以运维能做的事——登录账号、看池子、刷令
+牌、跑一轮福利——都是它上面的 HTTP 路由，而不是一次性命令。`--host` 与 `--port`
+（或 `WB_HOST` / `WB_PORT`）决定绑定位置，默认回环地址。
 
 ```bash
-cargo run -- login --realm cn     # 打印授权 URL，然后轮询
-cargo run -- accounts             # 列出已存账号及其是否可用
-cargo run -- welfare              # 手动跑一轮福利
+# 登录账号：答案里带着要人打开的 URL
+curl -s -X POST localhost:8788/admin/login \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn"}'
+
+# 然后轮询它返回的 state，账号就进轮询了
+curl -s -H 'Authorization: Bearer admin-key' localhost:8788/admin/login/<state>
+
+# 或者直接导入桌面端导出的凭证，不用重启
+curl -s -X POST localhost:8788/admin/accounts \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d @credential.json
 ```
 
-[使用](docs/usage.zh.md) 走完整条运维路径：把账号加进轮询、列出网关能服务的模
-型、调用 OpenAI 与 Claude 路由，以及凭证失败时账号队列会怎么做。
+[使用](docs/usage.zh.md) 走完整条运维路径：管理路由、守着两半界面的两套密钥、
+`/v1/models` 怎么在上游各 agent 的模型列表之间挑、每种路由家族一个可跑的例
+子，以及凭证失败时账号队列会怎么做。
 
 ## 文档
 

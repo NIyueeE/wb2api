@@ -2,116 +2,14 @@
 
 > [English](usage.md) | 简体中文
 
-本页是运维者的操作路径：把凭证放进去、启动网关、问它能服务什么、然后调用它。
-页面上每条命令都在本项目验证期间真实跑通过——登录、目录和 API 调用是对着本地
-桩上游跑的——配置参考见[架构](architecture.zh.md)。
+本页是运维者的操作路径：把服务跑起来、把凭证放进去、问它能服务什么、然后调用
+它。页面上每条命令和请求都在本项目验证期间真实跑通过——登录、目录和 API 调用
+是对着本地桩上游跑的。配置参考见[架构](architecture.zh.md)。
 
-## 构建
+这个服务本来就该一直开着，所以运维能做的事全是 HTTP 路由，不是命令。二进制只
+有一个子命令 `serve`，它的参数只有绑定选项。
 
-```bash
-cargo build --release      # 或者：just build-release
-./target/release/wb2api --help
-```
-
-不需要配置文件：每个设置都有 `WB_` 前缀的环境变量和默认值，所以裸跑 `serve`
-就能用。不带子命令运行二进制，会打印它最终解析出来的配置，这是看一次部署到底
-会怎么做的最快方式：
-
-```
-$ wb2api --accounts-dir ./accounts
-wb2api 0.1.0 — resolved configuration
-  bind            127.0.0.1:8788
-  accounts dir    ./accounts
-  config file     ./accounts/config.json
-  api keys        0
-  max concurrent  8
-  welfare         on
-  welfare gap     1.00s
-  checkin hours   [0, 8]
-  accounts        2
-```
-
-## 把账号加进轮询队列
-
-三条入口，最后都落到账号目录下一个 `<uid>.json` 文件：
-
-**1. 走设备流登录**（常规方式）：
-
-```bash
-wb2api login --realm cn
-```
-
-命令先向上游要一个 `state`，打印授权链接，然后每两秒轮询一次，直到浏览器里
-确认。窗口是十分钟；超时没确认就得重新开始。成功后它会读昵称、写
-`<uid>.json`，然后退出：
-
-```
-Open this URL to authorise: https://copilot.tencent.com/authorize?state=st-…
-wb2api: signed in as 演示账号 (demo-uid-0001) in the cn region
-```
-
-`--platform` 是上游记录的字符串；存下来的身份永远是桌面端（
-`"product": "workbuddy"`）。决定出站身份的是凭证自己的 `product` 字段，所以把
-文件改成 `cli` 或 `vscode`，就会按那个客户端派发——请求头、对话主机和请求体压
-缩都跟着变。
-
-**2. 直接丢一个凭证文件进去。** 磁盘形状是 camelCase，和官方桌面端写出来的一
-样，所以从任何一边导出的凭证都能直接拷进来：
-
-```json
-{
-  "uid": "demo-uid-0002",
-  "nickname": "二号账号",
-  "realm": "cn",
-  "product": "workbuddy",
-  "domain": "copilot.tencent.com",
-  "accessToken": "…",
-  "refreshToken": "…",
-  "expiresAt": 4102444800,
-  "enabled": true,
-  "tasksEnabled": true,
-  "source": "import"
-}
-```
-
-`realm` 是 `cn` 或 `intl`；`product` 是 `workbuddy`、`vscode` 或 `cli`。解析不
-了的文件只会带着一条警告被跳过，不会让网关起不来，所以一个坏凭证拖不垮整个池
-子。
-
-**3. 从另一台机器拷目录**——都是普通 JSON，而且 `accounts/` 按设计就是
-git-ignore 的。
-
-看看池子里现在有什么，以及每个账号是否真的能服务：
-
-```bash
-wb2api accounts
-```
-
-```
-演示账号                         cn     workbuddy  ready
-二号账号                         cn     workbuddy  disabled
-```
-
-最后一列是账号自己的解释：`ready`、`disabled`、`access token expired`、
-`login expired — run wb2api login again`，或者 `cooling down for Ns`。文件上有
-两个开关可以在不删除任何东西的前提下控制它：`enabled` 让账号退出 API 派发，
-`tasksEnabled` 让账号退出福利周期。要彻底退役一个账号，删掉它的文件。
-
-**池子在启动时加载一次。** `serve` 已经在跑的时候写进去的凭证，要到下次启动才
-会被认——轮询继续用它启动时那一套。所以要么先加账号再启动，要么加完重启。这是
-刻意的：重启是池子能给目录拍一张一致快照的唯一时刻。
-
-某个账号快到过期时，手动轮换令牌：
-
-```bash
-wb2api refresh demo-uid-0001     # 指定 uid，一个账号
-wb2api refresh                   # 所有需要刷新的账号
-```
-
-上游每次成功都会轮换 refresh token，所以返回的一对会写回文件。刷新返回 `401`
-意味着凭证已经死了，只有重新 `login` 能救回来。
-
-## 启动网关
+## 启动服务
 
 ```bash
 wb2api serve                       # 127.0.0.1:8788
@@ -119,19 +17,159 @@ wb2api serve --host 0.0.0.0 --port 9000
 ```
 
 ```
-wb2api: serving 2 account(s) from ./accounts on 127.0.0.1:8788
+wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
 wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
+wb2api: no admin key configured — /admin/* is open; set WB_ADMIN_KEYS to close it
 ```
 
-不设 `WB_API_KEYS` 时网关来者不拒，第一次跑正需要这样，而对外暴露的端口绝不
-应该这样。暴露端口之前先设上：
+`--host` 和 `--port`（或 `WB_HOST` / `WB_PORT`）决定监听位置；默认是回环地址，
+单机部署正需要这样，而对外暴露则必须是刻意为之的改动。
+
+两套密钥守着两半界面，而且是刻意分开的：
+
+| 变量 | 守什么 |
+|------|--------|
+| `WB_API_KEYS` | LLM 路由（`/v1/*`） |
+| `WB_ADMIN_KEYS` | 运维路由（`/admin/*`）；为空则回退到 `WB_API_KEYS` |
 
 ```bash
-WB_API_KEYS=key-one,key-two wb2api serve
+WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 ```
+
+不设 `WB_ADMIN_KEYS` 时 API 密钥也能开管理路由，所以单密钥部署只有一个值要轮
+换。两套都不设时两半都敞开——回环绑定没问题，公网绑定绝对不行。两套都设了之后
+彼此不能替代：聊天密钥管不了账号，管理密钥也花不掉一次聊天。
 
 `Ctrl-C` 会干净地关停：HTTP 服务排空，福利循环取消，进程打印
 `wb2api: stopped`。
+
+## 登录账号
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/login \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn","platform":"CLI"}'
+```
+
+```json
+{"state":"st-…","authUrl":"https://copilot.tencent.com/authorize?state=st-…",
+ "realm":"cn","platform":"CLI"}
+```
+
+在浏览器里打开这个 URL 并确认，然后轮询这个 state：
+
+```bash
+curl -s -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/login/st-…
+```
+
+```json
+{"status":"completed",
+ "account":{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
+            "product":"workbuddy","enabled":true,"tasksEnabled":true,
+            "ready":true,"state":"ready"}}
+```
+
+浏览器确认之前 `status` 一直是 `pending`，十分钟窗口过了是 `expired`，上游拒绝
+则是带原因的 `failed`。在 `completed` 之前什么都不落盘，所以起了头又放弃的登
+录不会污染池子——`DELETE /admin/login/{state}` 则是主动放弃。
+
+`platform` 是上游记录的字符串；存下来的身份永远是桌面端
+（`"product": "workbuddy"`）。决定出站身份的是凭证自己的 `product` 字段，所以
+把凭证改成 `cli` 或 `vscode`，就会按那个客户端派发——请求头、对话主机和请求体
+压缩都跟着变。
+
+## 不重启地加账号
+
+`POST /admin/accounts` 收的就是磁盘上那个 camelCase 形状，所以从桌面端导出的凭
+证可以原样发过来：
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/accounts \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"uid":"demo-uid-0002","nickname":"二号账号","realm":"cn",
+       "product":"workbuddy","accessToken":"…","refreshToken":"…",
+       "expiresAt":4102444800,"source":"import"}'
+```
+
+```json
+{"uid":"demo-uid-0002","ready":true,"state":"ready","enabled":true}
+```
+
+账号会写进 `accounts/<uid>.json`，**同时**进派发器读的那个池子，所以下一个请求
+就能用它。导入之后连续两次对话会在两个账号之间交替：
+
+```
+POST /v2/chat/completions  X-User-Id: demo-uid-0001
+POST /v2/chat/completions  X-User-Id: demo-uid-0002
+```
+
+既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。
+
+## 读取和修改池子
+
+```bash
+curl -s -H 'Authorization: Bearer admin-key' http://127.0.0.1:8788/admin/accounts
+```
+
+```json
+{"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
+          "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "ready":true,"state":"ready","expiresAt":4102444800}]}
+```
+
+列表永远不带令牌：它必须能安全地进日志、进浏览器。`state` 是账号自己对"为什么
+不能服务"的解释——`ready`、`disabled`、`access token expired`、
+`login expired — sign in again with POST /admin/login`，或者 `cooling down for Ns`。
+
+就地改一个，不用碰文件：
+
+```bash
+# 让它退出 API 派发
+curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"enabled":false}'
+
+# 或者让它退出福利周期
+curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"tasksEnabled":false}'
+```
+
+被禁用的账号下一个请求就退出轮询，差别是看得见的：
+
+```
+POST /v2/chat/completions  X-User-Id: demo-uid-0002   ← 之前
+POST /v2/chat/completions  X-User-Id: demo-uid-0001   ← 之后
+POST /v2/chat/completions  X-User-Id: demo-uid-0001
+```
+
+彻底退役一个：
+
+```bash
+curl -s -X DELETE -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204，文件一并删除
+```
+
+## 刷新令牌
+
+```bash
+# 一个账号
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/demo-uid-0001/refresh
+
+# 所有需要刷新的账号
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  http://127.0.0.1:8788/admin/accounts/refresh
+```
+
+```json
+{"ok":true,"uid":"demo-uid-0001","expiresAt":4102444800,"ready":true}
+```
+
+上游每次成功都会轮换 refresh token，所以返回的一对会写回文件。刷新返回 `401`
+时答案是 `"ok":false` 加 `"tokenExpired":true`，并把凭证标记为已死：只有重新登
+录能救回来。
 
 ## 获取可用模型列表
 
@@ -171,6 +209,15 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 上游够不着的时候——冷启动没网，或者没有能服务该区域的账号——网关用国内桌面端目
 录的内置快照（27 个 id）应答，而不是回一个空列表，免得客户端以为"这个实例没有
 模型"直接放弃。实时抓取永远优先；快照是地板，不是天花板。
+
+`GET /admin/config` 报告这个进程解析出来的设置，密钥只给个数不给值：
+
+```json
+{"bind":"127.0.0.1:8788","accountsDir":"./accounts","apiKeys":1,"adminKeys":1,
+ "maxConcurrentChat":8,"modelsCacheTtlSecs":300,
+ "welfare":{"enabled":true,"gapSecs":1.0,"checkinHours":[0,8],"travelHours":[1,9],
+            "keepaliveHours":[2],"catHours":[1]}}
+```
 
 ## 调用端点
 
@@ -269,7 +316,7 @@ curl -s http://127.0.0.1:8788/v1/messages \
 
 失败的请求会转向下一个账号，所以一个被限流的凭证不会拖垮整轮——最多试
 `MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌、在同一账号上重试，然后才轮走。
-失败的账号会被停 60 秒，原因记在文件上，`wb2api accounts` 随后显示的就是它。
+失败的账号会被停 60 秒，原因记在文件上，`/admin/accounts` 随后显示的就是它。
 主机没有网络通路被算作这台机器的问题，不是账号的问题，所以什么都不停。
 
 请求带一个会话键：`x-session-id` / `x-conversation-id` 头、负载里的
@@ -288,9 +335,25 @@ curl -s http://127.0.0.1:8788/v1/messages \
 想手动跑一轮——在窗口打开之前，或者看看某个账号会拿到什么：
 
 ```bash
-wb2api welfare                          # 所有开了任务的国内账号
-wb2api welfare --uid demo-uid-0001      # 只跑这一个
-wb2api welfare --no-claim               # 只汇报进度，不领奖
+# 所有开了任务的国内账号，领取
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:8788/admin/welfare
+
+# 只跑这一个
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{"uid":"demo-uid-0001"}' \
+  http://127.0.0.1:8788/admin/welfare
+
+# 只汇报进度，不领奖
+curl -s -X POST -H 'Authorization: Bearer admin-key' \
+  -H 'Content-Type: application/json' -d '{"claim":false}' \
+  http://127.0.0.1:8788/admin/welfare
+```
+
+```json
+{"data":[{"uid":"demo-uid-0001","ok":true,"earnedCredit":400,
+          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}]}
 ```
 
 一轮会汇报连签天数、点亮并领取成长任务、跑猫旅行、开 buddy box、问连签管家，然
@@ -319,16 +382,33 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # 或者 ANTHROPIC_API_KEY
 
 模型 id 是上游自己的，所以从 `/v1/models` 读，别照着某家的命名猜。
 
+## 在容器里跑
+
+```bash
+podman run -d --rm -p 8788:8788 \
+  -e WB_HOST=0.0.0.0 \
+  -e WB_API_KEYS=key-one -e WB_ADMIN_KEYS=admin-key \
+  -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+```
+
+两个细节要紧。`WB_HOST=0.0.0.0` 是发布端口能连上进程的前提，因为默认绑的是容器
+自己的回环。另外 rootless 引擎默认把容器里的 uid 映射到某个 subuid，挂进来的
+`accounts/` 因此不可写——现象是聊天明明成功了，却回一个 `500` 带
+`io error: Permission denied (os error 13)`。加 `--userns=keep-id` 以宿主机用户
+身份运行，或者干脆把目录拷进去而不是挂载。
+
 ## 排查
 
 | 现象 | 原因 | 处理 |
 |------|------|------|
-| `no accounts configured — run wb2api login --realm cn first` | 目录是空的 | 登录，或者丢一个凭证文件进去 |
-| `no usable cn account (2 of 2 loaded): …: access token expired` | 访问令牌过期了 | `wb2api refresh`；返回 `401` 就只能重新登录 |
-| `…: login expired — run wb2api login again` | 上游把凭证作废了 | `wb2api login --realm cn` |
+| `no accounts configured — sign in with POST /admin/login first` | 池子是空的 | `POST /admin/login`，或者导入一个凭证 |
+| `no usable cn account (2 of 2 loaded): …: access token expired` | 访问令牌过期了 | `POST /admin/accounts/{uid}/refresh`；返回 `401` 就只能重新登录 |
+| `…: login expired — sign in again with POST /admin/login` | 上游把凭证作废了 | 重新 `POST /admin/login` |
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
 | `every cn account is busy (2 in flight)` | 并发超过了账号数 × 2 | 加账号，或者调大 `WB_ACCOUNT_SLOT_WAIT_SECS` |
-| `401 token expired: missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
+| `401` 带 `missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
+| `401` 带 `missing or invalid admin key` | 设了 `WB_ADMIN_KEYS`，但调用方用的是 API 密钥 | 换管理密钥，或者不设 `WB_ADMIN_KEYS` |
 | `/v1/models` 列出了没想到的 id | 答话的是内置快照 | 上游抓取失败了；检查网络，并确认有账号是 `ready` |
-| 新加的凭证没被用上 | 池子在它存在之前就加载完了 | 重启 `serve` |
+| 导入后 `/admin/accounts` 是空的 | 导入被拒绝了 | 答案里写了原因；没有 uid 的凭证会被拒 |
 | `503` 里带 `check this machine's network` | 到上游主机没有路由 | 修网络；账号不会被停 |
+| 容器里 `500 io error: Permission denied` | 挂载的 accounts 目录不可写 | `--userns=keep-id`，或者把目录拷进去 |

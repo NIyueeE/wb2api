@@ -5,8 +5,9 @@
 //! the single place a gateway error becomes an `OpenAI`-shaped or
 //! Anthropic-shaped body. The `OpenAI` routes live in [`openai`], the Messages
 //! routes in [`claude`], and both share the converters in [`stream`] and the
-//! translation table in [`translate`].
+//! translation table in [`translate`]. The operator's routes live in [`admin`].
 
+pub mod admin;
 pub mod claude;
 pub mod openai;
 pub mod session;
@@ -18,13 +19,15 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 
+use crate::auth::AuthFlow;
 use crate::config::Settings;
 use crate::error::Error;
 use crate::pool::AccountPool;
 use crate::store::AccountStore;
 use crate::upstream::ChatChannel;
+use crate::welfare::WelfareRunner;
 
 /// Everything a handler needs.
 #[derive(Clone)]
@@ -35,10 +38,18 @@ pub struct AppState {
     pub pool: Arc<AccountPool>,
     /// The upstream channel the chat routes dispatch over.
     pub channel: Arc<dyn ChatChannel>,
+    /// The device-code flow the admin login routes drive.
+    pub auth: Arc<AuthFlow>,
+    /// The welfare cycle the admin welfare route triggers.
+    pub welfare: Arc<WelfareRunner>,
 }
 
 impl AppState {
     /// Builds the state over an already-loaded store.
+    ///
+    /// The auth flow and the welfare runner are built here from the shared HTTP
+    /// client, so a test that never touches the network still gets a state the
+    /// admin routes can be driven against.
     #[must_use]
     pub fn new(
         settings: Arc<Settings>,
@@ -46,28 +57,43 @@ impl AppState {
         channel: Arc<dyn ChatChannel>,
     ) -> Self {
         let pool = Arc::new(AccountPool::new(store));
-        Self {
-            settings,
-            pool,
-            channel,
-        }
+        Self::assemble(settings, pool, channel)
     }
 
     /// Builds the state over an already-built pool.
     ///
     /// Used when the channel and the API must share one pool: two pools over the
     /// same directory would each keep their own selection state and their own
-    /// view of a runtime-added account.
+    /// view of an account added at runtime.
     #[must_use]
     pub fn with_pool(
         settings: Arc<Settings>,
         pool: Arc<AccountPool>,
         channel: Arc<dyn ChatChannel>,
     ) -> Self {
+        Self::assemble(settings, pool, channel)
+    }
+
+    /// Builds the shared pieces every constructor needs.
+    fn assemble(
+        settings: Arc<Settings>,
+        pool: Arc<AccountPool>,
+        channel: Arc<dyn ChatChannel>,
+    ) -> Self {
+        // A client that cannot be built is a broken TLS stack, not a runtime
+        // condition: the default client keeps the admin routes reachable so an
+        // operator can still see why nothing is being served.
+        let client = crate::http::HttpClient::new().unwrap_or_default();
+        let welfare = Arc::new(WelfareRunner::with_gap(
+            client.clone(),
+            settings.welfare_gap,
+        ));
         Self {
             settings,
             pool,
             channel,
+            auth: Arc::new(AuthFlow::new(client)),
+            welfare,
         }
     }
 }
@@ -164,6 +190,20 @@ pub fn router(state: AppState) -> Router {
         .route("/messages", post(claude::messages))
         .route("/v1/messages/count_tokens", post(claude::count_tokens))
         .route("/messages/count_tokens", post(claude::count_tokens))
+        .route("/admin/config", get(admin::config))
+        .route("/admin/accounts", get(admin::accounts))
+        .route("/admin/accounts", post(admin::import_account))
+        .route("/admin/accounts/refresh", post(admin::refresh_accounts))
+        .route("/admin/accounts/{uid}", patch(admin::patch_account))
+        .route("/admin/accounts/{uid}", delete(admin::delete_account))
+        .route(
+            "/admin/accounts/{uid}/refresh",
+            post(admin::refresh_account),
+        )
+        .route("/admin/login", post(admin::login_start))
+        .route("/admin/login/{state}", get(admin::login_status))
+        .route("/admin/login/{state}", delete(admin::login_cancel))
+        .route("/admin/welfare", post(admin::welfare))
         .with_state(state)
 }
 
@@ -178,7 +218,16 @@ async fn health() -> axum::Json<serde_json::Value> {
 /// until they set `WB_API_KEYS`.
 #[must_use]
 pub fn authorized(headers: &axum::http::HeaderMap, settings: &Settings) -> bool {
-    if settings.api_keys.is_empty() {
+    authorized_with(headers, &settings.api_keys)
+}
+
+/// Whether the request carries a key from an explicit set.
+///
+/// The admin routes share this so their fallback key set behaves exactly like
+/// the API one: an empty set means "no key required".
+#[must_use]
+pub fn authorized_with(headers: &axum::http::HeaderMap, keys: &[String]) -> bool {
+    if keys.is_empty() {
         return true;
     }
     let Some(value) = headers
@@ -188,5 +237,5 @@ pub fn authorized(headers: &axum::http::HeaderMap, settings: &Settings) -> bool 
         return false;
     };
     let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
-    settings.api_keys.iter().any(|key| key == supplied)
+    keys.iter().any(|key| key == supplied)
 }

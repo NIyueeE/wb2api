@@ -30,12 +30,17 @@ What the crate does:
 
 - **Account login** — device-code OAuth against the workbuddy.cn plugin
   endpoints, with refresh-token rotation and JSON credential files on disk.
+  Started and polled over HTTP (`POST /admin/login`,
+  `GET /admin/login/{state}`), because the service stays up.
 - **Automated welfare** — daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a background
-  scheduler with operator-configurable hour windows.
+  scheduler with operator-configurable hour windows, plus a one-shot
+  `POST /admin/welfare` for running a cycle by hand.
 - **API endpoints** — `GET /v1/models`, `POST /v1/chat/completions` and
   `POST /v1/messages` (plus `count_tokens`), streaming and non-streaming,
   backed by an account pool with failover.
+- **Operator routes** — `/admin/*` manages the pool live: import, list,
+  enable/disable, retire and refresh accounts without restarting the process.
 
 ## Features
 
@@ -73,17 +78,31 @@ just check
 just image
 ```
 
-Log an account in, then start the gateway:
+`serve` is the only command: the gateway is a long-running service, so every
+operator action — signing an account in, listing the pool, refreshing a token,
+running a welfare cycle — is an HTTP route on it rather than a one-shot command.
+`--host` and `--port` (or `WB_HOST` / `WB_PORT`) set the bind, which defaults to
+the loopback interface.
 
 ```bash
-cargo run -- login --realm cn     # prints an authorization URL, then polls
-cargo run -- accounts             # list what is stored and whether it is ready
-cargo run -- welfare              # run one welfare cycle by hand
+# sign an account in: the answer carries the URL a human has to open
+curl -s -X POST localhost:8788/admin/login \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn"}'
+
+# then poll the state it returned, and the account is in the rotation
+curl -s -H 'Authorization: Bearer admin-key' localhost:8788/admin/login/<state>
+
+# or import a credential exported from the desktop client, with no restart
+curl -s -X POST localhost:8788/admin/accounts \
+  -H 'Authorization: Bearer admin-key' -H 'Content-Type: application/json' \
+  -d @credential.json
 ```
 
-[Usage](docs/usage.md) walks the whole operator path: adding an account to the
-rotation, listing the models the gateway can serve, calling the OpenAI and
-Claude routes, and what the account queue does when a credential fails.
+[Usage](docs/usage.md) walks the whole operator path: the admin routes, the two
+key sets that guard the two halves of the surface, how `/v1/models` picks between
+the upstream's per-agent model lists, a worked example per route family, and what
+the account queue does when a credential fails.
 
 ## Documentation
 

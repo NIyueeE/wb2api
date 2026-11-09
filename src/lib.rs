@@ -19,12 +19,8 @@
 //! | [`auth`] | device-code OAuth login and token refresh |
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
-//! | [`catalog`] | the model catalogue behind `GET /v1/models` |
+//! | [`api`] | the HTTP router: `OpenAI` / Claude endpoints plus `/admin` |
 //! | [`welfare`] | the daily welfare cycle (check-in, tasks, travel) |
-//! | [`scheduler`] | the background loop that drives [`welfare`] |
-//! | [`api`] | the HTTP router: `OpenAI` and Claude Messages endpoints |
-//! | [`welfare`] | the daily welfare cycle (check-in, tasks, travel) |
-//! | [`scheduler`] | the background loop that drives [`welfare`] |
 //! | [`scheduler`] | the background loop that drives [`welfare`] |
 //!
 //! # Extension points
@@ -36,6 +32,10 @@
 //!   tables, so a new region or identity is one table row plus one match arm.
 //! - [`welfare::tasks`] keeps a declarative task catalogue; a new growth task is
 //!   a row, and [`welfare::events`] maps its kind onto an event payload.
+//! - [`api::admin`] is where an operator's actions live. They are routes rather
+//!   than commands because the service is meant to stay up: every one of them
+//!   mutates the live [`pool`], so a change is visible to the next request
+//!   without a restart.
 
 pub mod account;
 pub mod api;

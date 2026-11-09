@@ -16,7 +16,13 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
                   │
                   └─ api::translate（Anthropic ⇄ Chat Completions）
                   └─ api::stream（面向客户端的 SSE 帧）
+
+运维者 ──HTTP──▶ api::admin ──▶ 同一个 pool（登录、账号、刷新、福利）
 ```
+
+两半共用同一个 [`pool`]。这正是管理半边"热"的原因：通过路由加进来、禁用或删掉
+的凭证，就是派发器和调度器下一秒读的那个凭证——因为只有一个池子，它跟着进程活
+着。
 
 请求永远到不了某个具体上游：[`api`](../src/api/mod.rs) 只持有
 `Arc<dyn ChatChannel>` 并调用 [`upstream::ChatChannel::chat`]。`WorkBuddy`
@@ -39,12 +45,13 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `catalog` | `GET /v1/models` 背后的模型目录 |
 | `upstream` | 对话通道：请求体构造、故障转移、SSE 折叠 |
 | `api` | 路由、共享状态、面向客户端的错误映射 |
+| `api::admin` | 运维路由：登录、账号、刷新、福利 |
 | `welfare` | 每日福利周期及其各例行 |
 | `scheduler` | 驱动 `welfare` 的后台循环 |
 
 ## 扩展点
 
-三个接缝承担了大部分后续工作：
+四个接缝承担了大部分后续工作：
 
 1. **新的上游出口。** 实现 [`upstream::ChatChannel`] 并交给
    [`api::AppState::new`]。路由一行都不用改——API 层从不指名具体通道。同一模块
@@ -58,6 +65,10 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
    事件形状，就在 [`welfare::events::build_events`] 里加一个分支。其余由 runner
    下一轮自动接上。
 
+4. **新的运维动作。** [`api::admin`] 就是一个普通的路由模块：加一条路由、校验
+   管理密钥、改池子。没有需要同步的命令层，因为这个服务本来就该一直开着，它提供
+   的每个动作都是一个请求。
+
 ## 配置
 
 每个设置都有 `WB_` 前缀的环境变量和默认值，所以裸跑 `wb2api serve` 不需要任何
@@ -69,6 +80,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `WB_PORT` | `8788` | 服务绑定的端口 |
 | `WB_ACCOUNTS_DIR` | `accounts` | 凭证文件所在目录 |
 | `WB_API_KEYS` | *(空)* | 逗号分隔的 bearer 令牌；为空表示不鉴权 |
+| `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；为空则回退到 `WB_API_KEYS` |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | 国内版对话主机 |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数 |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | 请求等待空闲账号名额的时长 |
@@ -119,11 +131,17 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | 所有账号都忙 | 等 `WB_ACCOUNT_SLOT_WAIT_SECS` 后报 `503` |
 | 流在body中间断掉 | 客户端收到终止错误帧；一个字都没吐过的流会在同一账号上重试一次 |
 
-失败账号会被停放 60 秒并记下原因，下一个请求因此跳过它，`wb2api accounts`
-也能看到为什么。
+失败账号会被停放 60 秒并记下原因，下一个请求因此跳过它，账号列表里也能看到
+为什么。
 
 ## 刻意没做的部分
 
 参考实现里的看板、多 Key 权限分发、媒体生成、CodeArts 出口、用量流水与更新
 检查都没有实现。[`upstream::ChatChannel`] 接缝与声明式任务目录的存在，正是为了
 让这些后续能加进来，而不用重构现在已经有的东西。
+
+参考实现的*运维*界面则被刻意改成了另一种形状。它给的是一次性命令（`login`、
+`accounts`、`refresh`、`welfare`），得对着一个已经在内存里握着账号的进程敲。
+本网关让服务一直开着，把同样的动作暴露成 [`api::admin`] 路由：通过
+`POST /admin/accounts` 加进来的账号，下一个请求就在轮询里了——不需要重启，也不
+会出现第二个需要自己维护一份池子视图的进程。

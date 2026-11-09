@@ -117,6 +117,22 @@ impl AccountPool {
         self.store()?.update(uid, mutate)
     }
 
+    /// Removes one account and deletes its file.
+    ///
+    /// The in-flight count of a removed account is dropped with it, so a request
+    /// that still holds a lease releases into a pool that no longer tracks it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the uid is unknown or the file cannot be deleted.
+    pub fn remove(&self, uid: &str) -> Result<()> {
+        self.store()?.remove(uid)?;
+        if let Ok(mut state) = self.lock_state() {
+            state.in_flight.remove(uid);
+        }
+        Ok(())
+    }
+
     /// Leases the next usable account for one region.
     ///
     /// The lease holds an in-flight slot until it is dropped. When every
@@ -182,7 +198,7 @@ impl AccountPool {
         let total = store.accounts().len();
         if total == 0 {
             return Error::NoAccount(
-                "no accounts configured — run `wb2api login --realm cn` first".to_owned(),
+                "no accounts configured — sign in with POST /admin/login first".to_owned(),
             );
         }
         let reasons: Vec<String> = store
@@ -199,7 +215,7 @@ impl AccountPool {
             .collect();
         if reasons.is_empty() {
             return Error::NoAccount(format!(
-                "no {realm} accounts configured — run `wb2api login --realm {realm}`"
+                "no {realm} accounts configured — sign in with POST /admin/login"
             ));
         }
         Error::NoAccount(format!(
@@ -293,7 +309,7 @@ mod tests {
         let err = pool
             .lease(Realm::Cn, std::time::Duration::from_millis(10))
             .err();
-        assert!(err.is_some_and(|e| e.to_string().contains("wb2api login")));
+        assert!(err.is_some_and(|e| e.to_string().contains("POST /admin/login")));
     }
 
     #[test]
@@ -333,5 +349,19 @@ mod tests {
             .count_ready(Realm::Cn)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_removed_account_leaves_the_pool() {
+        let pool = pool_with(&[account("a", "cn"), account("b", "cn")]);
+        pool.remove("a").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pool.list().unwrap_or_default().len(), 1);
+        // A lease held before the removal still releases cleanly.
+        let held = pool
+            .lease(Realm::Cn, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| panic!("{e}"));
+        pool.remove(held.uid()).unwrap_or_else(|e| panic!("{e}"));
+        drop(held);
+        assert!(pool.list().unwrap_or_default().is_empty());
     }
 }

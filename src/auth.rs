@@ -2,9 +2,11 @@
 //!
 //! `WorkBuddy`'s plugin endpoints implement a device flow: the gateway asks for a
 //! `state`, the operator opens the returned URL in a browser and approves it,
-//! and the gateway polls the same `state` until a token shows up. There is no
+//! and the same `state` is then polled until a token shows up. There is no
 //! local redirect to serve, which is why a headless binary can drive the whole
-//! flow from a terminal.
+//! flow from a terminal — and why the admin routes can drive it from a browser
+//! instead: [`AuthFlow::start`] hands back the URL, [`AuthFlow::poll`] reports
+//! the state of it, and the caller decides who waits.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -28,8 +30,6 @@ const REFRESH_PATH: &str = "/v2/plugin/auth/token/refresh";
 const LOGIN_PENDING: i64 = 11217;
 /// How long a login `state` stays valid.
 const LOGIN_TTL: Duration = Duration::from_secs(600);
-/// How often a pending login is polled.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// One in-flight login.
 #[derive(Debug, Clone)]
@@ -42,6 +42,8 @@ pub struct PendingLogin {
     pub realm: Realm,
     /// The platform string the upstream records.
     pub platform: String,
+    /// When the login was started, for the window check.
+    pub started_at: Instant,
 }
 
 /// The outcome of one poll.
@@ -108,6 +110,7 @@ impl AuthFlow {
             auth_url,
             realm,
             platform: platform.to_owned(),
+            started_at: Instant::now(),
         };
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(login.state.clone(), login.clone());
@@ -117,10 +120,14 @@ impl AuthFlow {
 
     /// Polls one login.
     ///
+    /// A login whose window has passed is reported as [`LoginStatus::Expired`]
+    /// and forgotten, so a caller that keeps polling a dead state is told to
+    /// start again rather than waiting forever.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the upstream cannot be reached at all; a login that
-    /// is simply not finished yet is reported as [`LoginStatus::Pending`].
+    /// Returns an error when the login table cannot be locked; a login that is
+    /// simply not finished yet is reported as [`LoginStatus::Pending`].
     pub async fn poll(&self, state: &str) -> Result<LoginStatus> {
         let login = {
             let pending = self
@@ -134,6 +141,10 @@ impl AuthFlow {
                 "state not recognised — start the login again".to_owned(),
             ));
         };
+        if login.started_at.elapsed() >= LOGIN_TTL {
+            self.cancel(state);
+            return Ok(LoginStatus::Expired);
+        }
 
         let url = format!(
             "{}{}?state={}",
@@ -196,45 +207,6 @@ impl AuthFlow {
         }));
         self.cancel(state);
         Ok(LoginStatus::Completed(Box::new(account)))
-    }
-
-    /// Runs a login to completion, waiting for the browser.
-    ///
-    /// The wait is bounded by [`LOGIN_TTL`]; the caller is expected to have
-    /// printed the URL from [`AuthFlow::start`] first.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the login fails or expires.
-    pub async fn run_to_completion(&self, realm: Realm, platform: &str) -> Result<Account> {
-        let login = self.start(realm, platform).await?;
-        println!("Open this URL to authorise: {}", login.auth_url);
-        let deadline = Instant::now() + LOGIN_TTL;
-        loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
-            match self.poll(&login.state).await? {
-                LoginStatus::Pending => {
-                    if Instant::now() >= deadline {
-                        self.cancel(&login.state);
-                        return Err(Error::BadRequest(
-                            "the login window expired — start again".to_owned(),
-                        ));
-                    }
-                }
-                LoginStatus::Completed(account) => return Ok(*account),
-                LoginStatus::Expired => {
-                    return Err(Error::BadRequest(
-                        "the login window expired — start again".to_owned(),
-                    ));
-                }
-                LoginStatus::Failed(reason) => {
-                    return Err(Error::Upstream {
-                        status: 200,
-                        detail: reason,
-                    });
-                }
-            }
-        }
     }
 
     /// Reads the nickname of a finished login; a failure is not fatal.
@@ -435,6 +407,39 @@ mod tests {
     }
 
     #[test]
+    fn a_login_past_its_window_reports_expired() {
+        let Ok(client) = HttpClient::new() else {
+            return;
+        };
+        let flow = AuthFlow::new(client);
+        let stale = PendingLogin {
+            state: "stale".to_owned(),
+            auth_url: "https://example.invalid/authorize?state=stale".to_owned(),
+            realm: Realm::Cn,
+            platform: "CLI".to_owned(),
+            started_at: Instant::now()
+                .checked_sub(LOGIN_TTL + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        };
+        {
+            let mut pending = flow.pending.lock().unwrap_or_else(|_| unreachable!());
+            pending.insert(stale.state.clone(), stale);
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|_| unreachable_runtime());
+        let status = runtime.block_on(flow.poll("stale"));
+        assert!(matches!(status, Ok(LoginStatus::Expired)), "got {status:?}");
+        assert!(
+            flow.pending().is_empty(),
+            "an expired login must be forgotten"
+        );
+    }
+
+    /// A runtime for the one async test; building one cannot realistically fail.
+    fn unreachable_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().unwrap_or_else(|err| panic!("runtime build failed: {err}"))
+    }
+
+    #[test]
     fn polling_an_unknown_state_fails_cleanly() {
         let Ok(client) = HttpClient::new() else {
             return;
@@ -446,10 +451,5 @@ mod tests {
             Ok(LoginStatus::Failed(reason)) => assert!(reason.contains("state not recognised")),
             other => panic!("expected a refusal, got {other:?}"),
         }
-    }
-
-    /// A runtime for the one async test; building one cannot realistically fail.
-    fn unreachable_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Runtime::new().unwrap_or_else(|err| panic!("runtime build failed: {err}"))
     }
 }

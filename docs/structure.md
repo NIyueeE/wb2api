@@ -4,7 +4,7 @@
 
 | Path | Purpose |
 |------|---------|
-| `src/main.rs` | the CLI: `serve`, `login`, `accounts`, `refresh`, `welfare` |
+| `src/main.rs` | the CLI: one command, `serve`, plus the bind options |
 | `src/lib.rs` | crate root: module list, re-exports, extension-point notes |
 | `src/config.rs` | environment-first settings with an optional `config.json` |
 | `src/error.rs` | the error type and its OpenAI / Anthropic mappings |
@@ -23,6 +23,7 @@
 | `src/api/mod.rs` | router, shared state, client-facing error mapping |
 | `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+| `src/api/admin.rs` | the `/admin/*` routes: login, accounts, refresh, welfare |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and derivation |

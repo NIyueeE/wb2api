@@ -16,7 +16,14 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
                   │
                   └─ api::translate (Anthropic ⇄ Chat Completions)
                   └─ api::stream (client-facing SSE frames)
+
+operator ──HTTP──▶ api::admin ──▶ the same pool (login, accounts, refresh, welfare)
 ```
+
+The two halves share one [`pool`]. That is what makes the admin half hot: a
+credential added, disabled or removed through a route is the credential the
+dispatcher and the scheduler read next, because there is only one pool and it
+lives in memory for the life of the process.
 
 A request never reaches a concrete upstream: [`api`](../src/api/mod.rs) holds an
 `Arc<dyn ChatChannel>` and calls [`upstream::ChatChannel::chat`]. The
@@ -41,12 +48,13 @@ into what the client asked for.
 | `catalog` | the model catalogue behind `GET /v1/models` |
 | `upstream` | the chat channel: body building, failover, SSE folding |
 | `api` | the router, the shared state, the client-facing error mapping |
+| `api::admin` | the operator routes: login, accounts, refresh, welfare |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
 
 ## Extension points
 
-Three seams carry most future work:
+Four seams carry most future work:
 
 1. **A new upstream exit.** Implement [`upstream::ChatChannel`] and hand it to
    [`api::AppState::new`]. No route changes: the API layer never names a
@@ -62,6 +70,11 @@ Three seams carry most future work:
    needs a new event shape, one arm in [`welfare::events::build_events`]. The
    runner picks the rest up on its next cycle.
 
+4. **A new operator action.** [`api::admin`] is a plain router module: add a
+   route, take the admin key, and mutate the pool. There is no command layer to
+   keep in step, because the service is meant to stay up and every action it
+   offers is a request.
+
 ## Configuration
 
 Every setting has a `WB_`-prefixed environment variable and a default, so a bare
@@ -73,6 +86,7 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_PORT` | `8788` | the port the server binds |
 | `WB_ACCOUNTS_DIR` | `accounts` | where credential files live |
 | `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens; empty means open |
+| `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; empty falls back to `WB_API_KEYS` |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
@@ -134,3 +148,11 @@ The dashboard, multi-key permissions, media generation, the CodeArts exit, the
 usage ledger and the update checker of the reference implementation are not
 implemented. The [`upstream::ChatChannel`] seam and the declarative task
 catalogue exist so those can be added without reshaping what is here.
+
+The reference implementation's *operator* surface is deliberately different,
+though. It ships one-shot commands (`login`, `accounts`, `refresh`, `welfare`)
+that have to be run against a process which is already holding the accounts in
+memory. This gateway keeps the service up and exposes the same actions as
+[`api::admin`] routes, so an account added through `POST /admin/accounts` is in
+the rotation on the next request — no restart, and no second process that would
+need its own view of the pool.

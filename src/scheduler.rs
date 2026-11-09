@@ -113,21 +113,13 @@ impl Scheduler {
                 continue;
             }
             let claim = run_checkin;
-            match runner.run(&mut account, claim).await {
-                Ok(report) => {
-                    for line in &report.logs {
-                        tracing::info!("[{}] {line}", account.uid);
-                    }
-                    if let Err(err) = self.pool.update(&account.uid, |stored| {
-                        stored.last_checkin.clone_from(&account.last_checkin);
-                        stored
-                            .last_activity_report
-                            .clone_from(&account.last_activity_report);
-                    }) {
-                        tracing::warn!("cannot persist {} after the cycle: {err}", account.uid);
-                    }
+            let outcome = crate::welfare::run_account(&self.pool, &runner, account, claim).await;
+            if outcome.ok {
+                for line in &outcome.logs {
+                    tracing::info!("[{}] {line}", outcome.uid);
                 }
-                Err(err) => tracing::warn!("the welfare cycle failed for {}: {err}", account.uid),
+            } else if let Some(reason) = &outcome.error {
+                tracing::warn!("the welfare cycle failed for {}: {reason}", outcome.uid);
             }
         }
         Ok(())

@@ -21,18 +21,20 @@ something the next session needs to know.
 ## Current state (2026-11-09)
 
 - **All three target features are implemented and verified.** Account login
-  (`wb2api login`, device-code OAuth with refresh-token rotation), the welfare
-  cycle (`wb2api welfare`, run by hand or by `scheduler`), and the API endpoints
-  (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`,
-  `POST /v1/messages/count_tokens`; streaming and non-streaming).
+  (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
+  refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
+  or by `scheduler`), and the API endpoints (`GET /v1/models`,
+  `POST /v1/chat/completions`, `POST /v1/messages`,
+  `POST /v1/messages/count_tokens`; streaming and non-streaming). The binary has
+  one command, `serve`, whose only arguments are the bind options.
 - **The chain is proven end to end.** `wb2api serve` was driven against a local
   stub upstream: `/v1/models` returned the catalogue parsed from the stub's
   `/v3/config`, a non-streaming chat folded the upstream SSE into one
   `chat.completion`, the streaming form emitted one id per reply with a trailing
   choices-less usage frame before `[DONE]`, and the Messages form followed the
-  fixed `message_start … message_stop` sequence. `wb2api welfare` lit and claimed
-  growth tasks, claimed the travel reward, opened the buddy box, and skipped a
-  desktop-only task with its deep link.
+  fixed `message_start … message_stop` sequence. The welfare cycle lit and
+  claimed growth tasks, claimed the travel reward, opened the buddy box, and
+  skipped a desktop-only task with its deep link.
 - **The upstream protocol was reverse-engineered from
   `ardeyouxipianyi/workbuddy2api-hub`** (cloned into `reference/`, git-ignored).
   Header families, endpoint paths, event payloads, task catalogue and id pools
@@ -87,6 +89,24 @@ something the next session needs to know.
   re-read per request — would need a consistency story for the in-flight map and
   the round-robin cursor, which is not worth it for a pool an operator adds to a
   handful of times. `docs/usage.md` states it plainly so nobody hunts for a bug.
+  *(Superseded in part: the admin routes now mutate the live pool directly, so an
+  account added through `POST /admin/accounts` is in the rotation on the next
+  request. The startup-only load still applies to files dropped into the
+  directory behind the gateway's back.)*
+- **There are no one-shot subcommands, by design.** The reference implementation
+  ships `login` / `accounts` / `refresh` / `welfare` as commands, which have to
+  be run against a process that already holds the accounts in memory. This
+  gateway keeps the service up and exposes the same actions as `/admin/*` routes
+  that mutate the live pool. `serve` is the only command and its only arguments
+  are the bind options. `AuthFlow::run_to_completion` went with the CLI: the
+  polling loop belongs to the caller now, and the ten-minute window is enforced
+  inside `AuthFlow::poll`.
+- **The admin routes take their own key set.** `WB_ADMIN_KEYS` falls back to
+  `WB_API_KEYS` when unset (one secret to rotate in a single-key deployment) and
+  overrides it when set. The two sets do not substitute for each other once both
+  exist: a chat key cannot import an account and an admin key cannot spend a
+  chat. A listing never carries a token — `GET /admin/accounts` answers from the
+  summary shape rather than the credential, which is what makes it safe to log.
 
 ## Open threads
 
@@ -132,6 +152,33 @@ Every gate in the chain was run on the final commit:
 | `just image` (podman) | static musl binary + scratch image, smoke test ok |
 | `just check` (pre-commit + pre-push) | passed |
 | `just tag-check` | correctly reports **not releasable**: no dated `## [0.1.0]` section. Do not tag without an explicit human request (AGENTS.md §5). |
+
+A second pass re-ran the operator path against a local stub upstream
+(`/v2/plugin/auth/*`, `/v3/config`, `/v2/chat/completions`) to write
+`docs/usage.md` from real output rather than from the code: the device-code login,
+a credential dropped in by hand, `refresh` rotating both tokens, the round-robin
+alternating between two accounts, a third file being ignored until restart,
+`enabled: false` removing an account from dispatch, and the bundled catalogue
+answering once no account was usable.
+
+A third pass replaced the one-shot commands with the `/admin/*` routes and drove
+the whole flow over HTTP against the same stub: `POST /admin/login` returned the
+authorization URL, `GET /admin/login/{state}` reported `completed` and stored the
+account, `POST /admin/accounts` imported a second one and the next two chats
+alternated between them, `PATCH` took one out of the rotation, `DELETE` retired
+it and removed its file, `POST /admin/accounts/{uid}/refresh` rotated the tokens
+on disk, and `GET /admin/config` reported the resolved settings. The two key sets
+were checked from both sides: the API key is refused on `/admin/*` and the admin
+key is refused on `/v1/*` once `WB_ADMIN_KEYS` is set. Two bugs were caught by
+the new router tests and fixed in the same change — the accounts listing
+serialised the credential instead of the summary, and the admin `deny` answered
+`200` instead of `401`.
+
+Container smoke test: `podman run --network host --userns=keep-id` over the stub
+served a real chat. Without `--userns=keep-id` the rootless uid mapping leaves a
+bind-mounted `accounts/` unwritable, which surfaces as a `500` with
+`io error: Permission denied (os error 13)` after a chat that otherwise
+succeeded; that is now documented rather than debugged from scratch.
 
 A second pass re-ran the operator path against a local stub upstream
 (`/v2/plugin/auth/*`, `/v3/config`, `/v2/chat/completions`) to write

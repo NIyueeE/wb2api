@@ -48,6 +48,9 @@ pub struct Settings {
     pub accounts_dir: PathBuf,
     /// Accepted bearer tokens; empty means "no key required".
     pub api_keys: Vec<String>,
+    /// Accepted bearer tokens on the admin routes; empty falls back to
+    /// [`Settings::api_keys`].
+    pub admin_keys: Vec<String>,
     /// How many chat requests may be in flight at once.
     pub max_concurrent_chat: usize,
     /// How long a request waits for a free per-account slot.
@@ -69,6 +72,7 @@ impl Default for Settings {
             port: 8788,
             accounts_dir: PathBuf::from("accounts"),
             api_keys: Vec::new(),
+            admin_keys: Vec::new(),
             max_concurrent_chat: 8,
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
@@ -102,6 +106,21 @@ impl Settings {
     #[must_use]
     pub fn bind_address(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// The keys the admin routes accept.
+    ///
+    /// `WB_ADMIN_KEYS` wins when it is set. When it is not, the API keys are
+    /// reused, so a single-secret deployment has one value to rotate. With
+    /// neither set the admin routes are open, exactly like the API routes —
+    /// which is what a loopback bind wants and a public bind must not have.
+    #[must_use]
+    pub fn admin_key_set(&self) -> &[String] {
+        if self.admin_keys.is_empty() {
+            &self.api_keys
+        } else {
+            &self.admin_keys
+        }
     }
 
     /// The path of the optional JSON configuration file.
@@ -143,6 +162,13 @@ impl Settings {
         }
         if let Some(value) = env_string("WB_API_KEYS") {
             self.api_keys = value
+                .split(',')
+                .map(|key| key.trim().to_owned())
+                .filter(|key| !key.is_empty())
+                .collect();
+        }
+        if let Some(value) = env_string("WB_ADMIN_KEYS") {
+            self.admin_keys = value
                 .split(',')
                 .map(|key| key.trim().to_owned())
                 .filter(|key| !key.is_empty())
@@ -190,6 +216,15 @@ impl Settings {
             "api_keys" => {
                 if let Some(list) = value.as_array() {
                     self.api_keys = list
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+            "admin_keys" => {
+                if let Some(list) = value.as_array() {
+                    self.admin_keys = list
                         .iter()
                         .filter_map(serde_json::Value::as_str)
                         .map(str::to_owned)
@@ -316,6 +351,28 @@ mod tests {
         let mut settings = Settings::default();
         settings.set("port", &serde_json::json!("not-a-number"));
         assert_eq!(settings.port, 8788);
+    }
+
+    #[test]
+    fn admin_keys_fall_back_to_the_api_keys() {
+        let mut settings = Settings::default();
+        assert!(
+            settings.admin_key_set().is_empty(),
+            "an unset variable must not read as a key"
+        );
+        settings.api_keys = vec!["k1".to_owned()];
+        assert_eq!(settings.admin_key_set(), ["k1".to_owned()]);
+        settings.admin_keys = vec!["admin-only".to_owned()];
+        assert_eq!(settings.admin_key_set(), ["admin-only".to_owned()]);
+    }
+
+    #[test]
+    fn admin_keys_come_from_the_environment() {
+        let mut settings = Settings::default();
+        settings.apply_env();
+        // `WB_ADMIN_KEYS` is not set in the test environment, so the fallback
+        // holds: an unset variable must not look like an empty key list.
+        assert_eq!(settings.admin_key_set(), settings.api_keys);
     }
 
     #[test]

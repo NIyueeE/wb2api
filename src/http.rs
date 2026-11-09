@@ -17,6 +17,19 @@ pub struct HttpClient {
     inner: reqwest::Client,
 }
 
+impl Default for HttpClient {
+    /// The client used when [`HttpClient::new`] cannot initialise the TLS stack.
+    ///
+    /// Only the gateway's timeouts are dropped in that case. This is the same
+    /// fallback [`crate::upstream::WorkBuddyChannel`] already takes, so a broken
+    /// TLS stack degrades identically wherever a client is built.
+    fn default() -> Self {
+        Self {
+            inner: reqwest::Client::new(),
+        }
+    }
+}
+
 impl HttpClient {
     /// Builds a client with rustls and the gateway's timeouts.
     ///

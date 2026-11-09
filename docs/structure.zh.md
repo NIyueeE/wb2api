@@ -4,7 +4,7 @@
 
 | 路径 | 用途 |
 |------|------|
-| `src/main.rs` | CLI：`serve`、`login`、`accounts`、`refresh`、`welfare` |
+| `src/main.rs` | CLI：只有一个命令 `serve`，外加绑定参数 |
 | `src/lib.rs` | crate 根：模块清单、再导出、扩展点说明 |
 | `src/config.rs` | 环境变量优先的设置，可选 `config.json` |
 | `src/error.rs` | 错误类型及其 OpenAI / Anthropic 映射 |
@@ -23,6 +23,7 @@
 | `src/api/mod.rs` | 路由、共享状态、面向客户端的错误映射 |
 | `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
+| `src/api/admin.rs` | `/admin/*` 路由：登录、账号、刷新、福利 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |

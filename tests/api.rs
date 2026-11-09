@@ -345,3 +345,273 @@ async fn the_stub_channel_opens_a_stream() -> Result<()> {
     assert_eq!(folded["choices"][0]["message"]["content"], "Hello world");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// The admin routes: account management without a restart.
+// ---------------------------------------------------------------------------
+
+/// A credential directory with one seeded account.
+fn seeded_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("wb2api-admin-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(
+        dir.join("seeded.json"),
+        r#"{"uid":"seeded-1","nickname":"seeded","realm":"cn","product":"workbuddy",
+            "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800}"#,
+    )
+    .unwrap_or_else(|e| panic!("write: {e}"));
+    dir
+}
+
+/// Builds the router over a seeded accounts directory.
+fn admin_app(tag: &str) -> axum::Router {
+    router(AppState::new(
+        Arc::new(Settings {
+            api_keys: vec!["test-key".to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ))
+}
+
+/// Builds the router over a seeded directory with its own admin key.
+fn admin_app_with_keys(tag: &str) -> axum::Router {
+    router(AppState::new(
+        Arc::new(Settings {
+            api_keys: vec!["test-key".to_owned()],
+            admin_keys: vec!["admin-key".to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ))
+}
+
+/// Sends a request with an arbitrary method and body.
+async fn send(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    key: Option<&str>,
+) -> (StatusCode, String) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    let body = match body {
+        Some(value) => {
+            request = request.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap_or_default())
+        }
+        None => Body::empty(),
+    };
+    let request = request.body(body).unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn the_admin_config_route_reports_the_resolved_settings() {
+    let (status, body) = get(admin_app("config"), "/admin/config", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["bind"], "127.0.0.1:8788");
+    assert_eq!(parsed["accounts"], 1);
+    assert_eq!(parsed["apiKeys"], 1);
+    assert_eq!(parsed["welfare"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn the_admin_accounts_route_lists_the_pool() {
+    let (status, body) = get(admin_app("list"), "/admin/accounts", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let entry = &parsed["data"][0];
+    assert_eq!(entry["uid"], "seeded-1");
+    assert_eq!(entry["nickname"], "seeded");
+    assert_eq!(entry["realm"], "cn");
+    assert_eq!(entry["ready"], true);
+    // A listing must never carry a token.
+    assert!(!body.contains("accessToken"), "{body}");
+    assert!(!body.contains("refreshToken"), "{body}");
+    assert!(!body.contains("\"tok\""), "{body}");
+}
+
+#[tokio::test]
+async fn an_imported_account_joins_the_pool_without_a_restart() {
+    let app = admin_app("import");
+    let credential = serde_json::json!({
+        "uid": "hot-added",
+        "nickname": "hot",
+        "realm": "cn",
+        "product": "workbuddy",
+        "accessToken": "tok",
+        "expiresAt": 4_102_444_800i64,
+    });
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/accounts",
+        Some(credential),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains("\"uid\":\"hot-added\""), "{body}");
+
+    // The very next read of the pool sees it: no restart happened.
+    let (status, body) = get(app, "/admin/accounts", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let uids: Vec<&str> = parsed["data"]
+        .as_array()
+        .map(|list| list.iter().filter_map(|e| e["uid"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(uids.contains(&"hot-added"), "{uids:?}");
+}
+
+#[tokio::test]
+async fn an_account_without_a_uid_is_refused() {
+    let (status, body) = send(
+        admin_app("no-uid"),
+        "POST",
+        "/admin/accounts",
+        Some(serde_json::json!({"nickname": "anonymous"})),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("no uid"), "{body}");
+}
+
+#[tokio::test]
+async fn disabling_an_account_changes_what_the_pool_can_serve() {
+    let app = admin_app("disable");
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"enabled": false})),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"ready\":false"), "{body}");
+    assert!(body.contains("\"state\":\"disabled\""), "{body}");
+
+    // The welfare flag is independent of the dispatch flag.
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"tasksEnabled": false})),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"tasksEnabled\":false"), "{body}");
+}
+
+#[tokio::test]
+async fn a_removed_account_leaves_the_pool_and_the_disk() {
+    let dir = seeded_dir("remove");
+    let app = admin_app("remove");
+    let (status, _) = send(
+        app,
+        "DELETE",
+        "/admin/accounts/seeded-1",
+        None,
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        !dir.join("seeded.json").exists(),
+        "the credential file must be deleted with the account"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_welfare_route_reports_an_unknown_account() {
+    let (status, body) = send(
+        admin_app("welfare-unknown"),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "ghost"})),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("no account with uid ghost"), "{body}");
+}
+
+#[tokio::test]
+async fn a_login_start_reports_an_unreachable_upstream() {
+    let (status, body) = send(
+        admin_app("login"),
+        "POST",
+        "/admin/login",
+        Some(serde_json::json!({"realm": "cn"})),
+        Some("test-key"),
+    )
+    .await;
+    // The route answers in the gateway's own vocabulary rather than panicking.
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        parsed.get("error").is_some() || parsed.get("authUrl").is_some(),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn polling_an_unknown_login_state_fails_cleanly() {
+    let (status, body) = get(
+        admin_app("login-poll"),
+        "/admin/login/bogus",
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"status\":\"failed\""), "{body}");
+}
+
+#[tokio::test]
+async fn the_admin_routes_take_their_own_key() {
+    // With no admin key set, the API key opens the admin routes: one secret to
+    // rotate in a single-key deployment.
+    let fallback = admin_app("keys-fallback");
+    let (status, _) = get(fallback, "/admin/accounts", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // With one set, the API key stops working and the admin key takes over.
+    let strict = admin_app_with_keys("keys-strict");
+    let (status, body) = get(strict.clone(), "/admin/accounts", Some("test-key")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("admin key"), "{body}");
+
+    let (status, body) = get(strict, "/admin/accounts", Some("admin-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("seeded-1"), "{body}");
+}
+
+#[tokio::test]
+async fn an_open_admin_surface_needs_no_key() {
+    let settings = Arc::new(Settings::default());
+    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-admin-open"))
+        .unwrap_or_default();
+    let app = router(AppState::new(settings, store, Arc::new(StubChannel)));
+    let (status, _) = get(app, "/admin/config", None).await;
+    assert_eq!(status, StatusCode::OK);
+}

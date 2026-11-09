@@ -9,6 +9,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/admin/*`: the operator surface, as routes rather than commands. `POST
+  /admin/login` starts a device-code login and returns the URL a human has to
+  open; `GET /admin/login/{state}` reports `pending` / `completed` / `expired` /
+  `failed` and stores the account on completion; `DELETE /admin/login/{state}`
+  abandons one. `GET/POST /admin/accounts` lists and imports credentials,
+  `PATCH/DELETE /admin/accounts/{uid}` enables, disables and retires them,
+  `POST /admin/accounts/{uid}/refresh` and `POST /admin/accounts/refresh`
+  rotate tokens, and `POST /admin/welfare` runs one cycle with an optional
+  `uid` and `claim`. `GET /admin/config` reports the resolved settings with the
+  keys as counts. Every mutation goes through the live `AccountPool`, so an
+  imported account is in the rotation on the next request and a disabled one is
+  out of it — no restart.
+- `WB_ADMIN_KEYS`: a separate key set for the admin routes, falling back to
+  `WB_API_KEYS` when unset so a single-secret deployment has one value to
+  rotate. Once both are set they no longer substitute for each other: a chat
+  key cannot manage accounts and an admin key cannot spend a chat.
+- The login window is now enforced inside `AuthFlow::poll` (ten minutes), so a
+  caller polling a dead state is told `expired` rather than waiting forever.
+- `welfare::run_account`: the one place that runs a cycle and persists what it
+  learned, shared by the scheduler and the admin route.
+- `docs/usage.md`: the operator path, rewritten around the admin routes, plus a
+  container section covering the `WB_HOST` bind and the rootless uid mapping.
+
+### Changed
+
+- **The binary has one subcommand, `serve`.** The `login`, `accounts`,
+  `refresh` and `welfare` commands are gone: each of them had to be run against
+  a process that was already holding the accounts in memory, which is exactly
+  the state a one-shot command cannot see. `serve` keeps its `--host` / `--port`
+  options, which default to the loopback interface.
+- `AppState` carries the shared `AuthFlow` and `WelfareRunner` alongside the
+  pool, the channel and the settings, so the admin routes and the background
+  loop work over one account view.
+- `AccountPool::remove` drops an account and its in-flight count together, so a
+  lease held across a removal releases into a pool that no longer tracks it.
+
+### Fixed
+
+- `GET /admin/accounts` answers from the account summary, never from the
+  credential itself: a listing has to be safe to log and to hand to a browser.
+- The admin routes answer `401` on a bad key instead of a `200` carrying an
+  error body.
+
+
 - Project skeleton derived from
   [`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template):
   strict `[lints]`, layered git hooks, bilingual docs and CI/CD. The `deny.toml`
