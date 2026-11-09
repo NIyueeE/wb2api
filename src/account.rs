@@ -1,0 +1,655 @@
+//! The credential model: one workbuddy account, its on-disk shape and the
+//! outbound header sets it produces.
+
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+use crate::identity::{self, IdentityRequest, Product};
+use crate::realm::Realm;
+
+/// Which upstream an outbound call is aimed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderPurpose {
+    /// Conversation traffic: full client identity.
+    Chat,
+    /// Billing and welfare traffic: lightweight web identity.
+    Billing,
+    /// Event reporting: the web identity the desktop client uses.
+    Report,
+}
+
+/// One stored account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Account {
+    /// The account's stable id, taken from the token's `sub` claim.
+    #[serde(default)]
+    pub uid: String,
+    /// The display name; empty when the upstream never supplied one.
+    #[serde(default)]
+    pub nickname: String,
+    /// The region this account belongs to.
+    #[serde(default)]
+    pub realm: String,
+    /// The client identity this account impersonates.
+    #[serde(default)]
+    pub product: String,
+    /// The `X-Domain` value recorded at login.
+    #[serde(default)]
+    pub domain: String,
+    /// The access token.
+    #[serde(default)]
+    pub access_token: String,
+    /// The refresh token, rotated by every successful refresh.
+    #[serde(default)]
+    pub refresh_token: String,
+    /// The optional device token the China client reports.
+    #[serde(default)]
+    pub device_token: String,
+    /// Unix seconds at which the access token expires; `0` means "no expiry".
+    #[serde(default)]
+    pub expires_at: i64,
+    /// The enterprise id, when this is an enterprise account.
+    #[serde(default)]
+    pub enterprise_id: String,
+    /// Where the credential came from (`oauth`, `import`, …).
+    #[serde(default)]
+    pub source: String,
+    /// Whether API dispatch may use this account.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether the welfare cycle may touch this account.
+    #[serde(default = "default_true")]
+    pub tasks_enabled: bool,
+    /// Unix seconds at which the account was added.
+    #[serde(default)]
+    pub added_at: f64,
+    /// Local timestamp of the last successful check-in.
+    #[serde(default)]
+    pub last_checkin: String,
+    /// Local timestamp of the last successful activity report.
+    #[serde(default)]
+    pub last_activity_report: String,
+    /// The last upstream error, for the CLI listing.
+    #[serde(default)]
+    pub last_error: String,
+    /// Unix seconds until which this account is parked after failures.
+    #[serde(default)]
+    pub cooldown_until: f64,
+    /// Whether the last refresh said the credential is dead.
+    #[serde(default)]
+    pub token_expired: bool,
+    /// The file this account was loaded from; `None` until it is saved.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
+}
+
+/// `serde`'s default for a flag that reads as on when absent.
+fn default_true() -> bool {
+    true
+}
+
+impl Account {
+    /// Builds an account from its stored shape, filling in the derived fields.
+    #[must_use]
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let mut account: Self = serde_json::from_value(value.clone()).unwrap_or_else(|_| Self {
+            uid: String::new(),
+            nickname: String::new(),
+            realm: String::new(),
+            product: String::new(),
+            domain: String::new(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            device_token: String::new(),
+            expires_at: 0,
+            enterprise_id: String::new(),
+            source: String::new(),
+            enabled: true,
+            tasks_enabled: true,
+            added_at: 0.0,
+            last_checkin: String::new(),
+            last_activity_report: String::new(),
+            last_error: String::new(),
+            cooldown_until: 0.0,
+            token_expired: false,
+            path: None,
+        });
+        account.realm = Realm::parse(&account.realm).to_string();
+        account.product = Product::parse(&account.product).to_string();
+        if account.domain.is_empty() {
+            account
+                .realm_enum()
+                .domain()
+                .clone_into(&mut account.domain);
+        }
+        if account.source.is_empty() {
+            "oauth".clone_into(&mut account.source);
+        }
+        if account.uid.is_empty() {
+            account.uid = jwt_uid(&account.access_token).unwrap_or_default();
+        }
+        if account.enterprise_id.is_empty() {
+            account.enterprise_id = jwt_enterprise_id(&account.access_token).unwrap_or_default();
+        }
+        if account.expires_at == 0 {
+            account.expires_at = jwt_exp(&account.access_token).unwrap_or(0);
+        }
+        account
+    }
+
+    /// The stored shape, ready to be written to disk.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The region as a typed value.
+    #[must_use]
+    pub fn realm_enum(&self) -> Realm {
+        Realm::parse(&self.realm)
+    }
+
+    /// The client identity as a typed value.
+    #[must_use]
+    pub fn product_enum(&self) -> Product {
+        Product::parse(&self.product)
+    }
+
+    /// The base URL this account's conversation traffic goes to.
+    #[must_use]
+    pub fn chat_base_url(&self) -> String {
+        identity::endpoint_for(self.realm_enum(), self.product_enum())
+            .chat
+            .to_owned()
+    }
+
+    /// Whether the access token has passed its expiry.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.expires_at > 0 && now_secs_i64() >= self.expires_at
+    }
+
+    /// Whether the token is close enough to expiry to be worth refreshing.
+    #[must_use]
+    pub fn needs_refresh(&self) -> bool {
+        self.expires_at > 0 && now_secs_i64() >= self.expires_at - REFRESH_MARGIN_SECS
+    }
+
+    /// Whether this account can serve traffic right now.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.enabled
+            && !self.token_expired
+            && !self.is_expired()
+            && now_secs() >= self.cooldown_until
+            && !self.access_token.is_empty()
+    }
+
+    /// A human-readable reason this account cannot serve traffic.
+    #[must_use]
+    pub fn unavailable_reason(&self) -> String {
+        if !self.enabled {
+            return "disabled".to_owned();
+        }
+        if self.access_token.is_empty() {
+            return "no access token".to_owned();
+        }
+        if self.token_expired {
+            return "login expired — run `wb2api login` again".to_owned();
+        }
+        if self.is_expired() {
+            return "access token expired".to_owned();
+        }
+        if now_secs() < self.cooldown_until {
+            let left = self.cooldown_until - now_secs();
+            return format!("cooling down for {:.0}s", left.max(0.0));
+        }
+        String::new()
+    }
+
+    /// The outbound header set for one purpose.
+    #[must_use]
+    pub fn headers(&self, purpose: HeaderPurpose) -> Vec<(String, String)> {
+        let realm = self.realm_enum();
+        match purpose {
+            HeaderPurpose::Chat => self.chat_headers(realm),
+            HeaderPurpose::Billing => self.billing_headers(realm),
+            HeaderPurpose::Report => self.report_headers(realm),
+        }
+    }
+
+    /// The full client identity, used for conversation traffic.
+    fn chat_headers(&self, realm: Realm) -> Vec<(String, String)> {
+        let identity = identity::build_identity_headers(&IdentityRequest {
+            uid: &self.uid,
+            token: &self.access_token,
+            realm,
+            product: self.product_enum(),
+            enterprise_id: &self.enterprise_id,
+            tenant_id: &self.enterprise_id,
+            ..IdentityRequest::default()
+        });
+        let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+        if self.product_enum() == Product::Cli {
+            // The CLI's requests come from the OpenAI Node SDK, which sends no
+            // browser headers at all.
+            headers.push(("Accept".to_owned(), "application/json".to_owned()));
+        } else {
+            headers.push((
+                "Accept".to_owned(),
+                "application/json, text/plain, */*".to_owned(),
+            ));
+            headers.push(("X-Requested-With".to_owned(), "XMLHttpRequest".to_owned()));
+            headers.push(("Origin".to_owned(), realm.origin().to_owned()));
+            headers.push(("Referer".to_owned(), format!("{}/", realm.origin())));
+            headers.push(("X-CodeBuddy-Request".to_owned(), "1".to_owned()));
+            headers.push((
+                "Accept-Language".to_owned(),
+                realm.accept_language().to_owned(),
+            ));
+        }
+        headers.extend(identity);
+        headers
+    }
+
+    /// The lightweight web identity, used for billing and welfare endpoints.
+    fn billing_headers(&self, realm: Realm) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            (
+                "Accept".to_owned(),
+                "application/json, text/plain, */*".to_owned(),
+            ),
+            ("X-Requested-With".to_owned(), "XMLHttpRequest".to_owned()),
+            ("User-Agent".to_owned(), desktop_ua(realm)),
+            ("Origin".to_owned(), realm.origin().to_owned()),
+            ("Referer".to_owned(), format!("{}/", realm.origin())),
+            (
+                "Authorization".to_owned(),
+                format!("Bearer {}", self.access_token),
+            ),
+            ("X-User-Id".to_owned(), self.uid.clone()),
+            ("X-Domain".to_owned(), self.domain.clone()),
+            ("X-CodeBuddy-Request".to_owned(), "1".to_owned()),
+            (
+                "Accept-Language".to_owned(),
+                realm.accept_language().to_owned(),
+            ),
+            ("X-Request-ID".to_owned(), identity::new_message_id()),
+            ("X-Machine-ID".to_owned(), derived_id(&self.uid, "machine")),
+            ("X-Session-ID".to_owned(), derived_id(&self.uid, "session")),
+        ];
+        if self.enterprise_id.is_empty() {
+            headers.push(("X-No-Enterprise-Id".to_owned(), "1".to_owned()));
+        } else {
+            headers.push(("X-Enterprise-Id".to_owned(), self.enterprise_id.clone()));
+            headers.push(("X-Tenant-Id".to_owned(), self.enterprise_id.clone()));
+        }
+        if realm == Realm::Cn {
+            headers.push(("X-Product".to_owned(), "SaaS".to_owned()));
+        }
+        if !self.device_token.is_empty() {
+            headers.push(("X-Device-Token".to_owned(), self.device_token.clone()));
+        }
+        headers
+    }
+
+    /// The identity event reporting uses: the billing shape plus a client
+    /// platform marker.
+    fn report_headers(&self, realm: Realm) -> Vec<(String, String)> {
+        let mut headers = self.billing_headers(realm);
+        headers.push(("X-Client-Platform".to_owned(), "web".to_owned()));
+        headers
+    }
+
+    /// Whether the daily check-in has not run today.
+    #[must_use]
+    pub fn can_checkin(&self) -> bool {
+        self.realm_enum().has_checkin() && !Self::today(&self.last_checkin)
+    }
+
+    /// Whether the activity report has not run today.
+    #[must_use]
+    pub fn can_report_activity(&self) -> bool {
+        !Self::today(&self.last_activity_report)
+    }
+
+    /// Whether a timestamp is missing or not from today.
+    fn today(stamp: &str) -> bool {
+        !stamp.is_empty() && stamp.starts_with(&today_string())
+    }
+
+    /// Marks a failure: records the reason and parks the account for `cooldown`.
+    pub fn note_failure(&mut self, message: &str, cooldown: std::time::Duration) {
+        self.last_error = message.chars().take(200).collect();
+        self.cooldown_until = now_secs() + cooldown.as_secs_f64();
+    }
+
+    /// Clears the failure state after a successful request.
+    pub fn note_success(&mut self) {
+        self.last_error.clear();
+        self.cooldown_until = 0.0;
+        self.token_expired = false;
+    }
+
+    /// A redacted view for the CLI listing.
+    #[must_use]
+    pub fn public(&self) -> serde_json::Value {
+        serde_json::json!({
+            "uid": self.uid,
+            "nickname": self.nickname,
+            "realm": self.realm,
+            "product": self.product,
+            "enabled": self.enabled,
+            "tasks_enabled": self.tasks_enabled,
+            "expires_at": self.expires_at,
+            "last_checkin": self.last_checkin,
+            "last_activity_report": self.last_activity_report,
+            "last_error": self.last_error,
+            "ready": self.is_ready(),
+            "unavailable_reason": self.unavailable_reason(),
+        })
+    }
+}
+
+/// How long before expiry a token is refreshed, in seconds.
+const REFRESH_MARGIN_SECS: i64 = 300;
+
+/// The desktop user agent for one region, used by the billing header set.
+fn desktop_ua(realm: Realm) -> String {
+    identity::desktop_ua(realm)
+}
+
+/// A per-account derived id: the gateway runs one process for many accounts, so
+/// a process-level value would tie them together.
+fn derived_id(uid: &str, salt: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{salt}|{uid}").as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Current Unix time in whole seconds.
+fn now_secs_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Current Unix time in seconds.
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Today's date in the local timezone, as `YYYY-MM-DD`.
+fn today_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// The claims of a JWT, decoded without verification.
+///
+/// The token arrives over TLS from the official endpoint, so the gateway only
+/// needs to read it; verifying the signature would add a dependency without
+/// adding a guarantee.
+fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))
+        .ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+/// The `sub` claim, the account's stable id.
+fn jwt_uid(token: &str) -> Option<String> {
+    jwt_claims(token)?
+        .get("sub")?
+        .as_str()
+        .map(str::to_owned)
+        .filter(|uid| !uid.is_empty())
+}
+
+/// The `exp` claim, in Unix seconds.
+fn jwt_exp(token: &str) -> Option<i64> {
+    jwt_claims(token)?.get("exp")?.as_i64()
+}
+
+/// The enterprise id the login wrote into the token, when there is one.
+fn jwt_enterprise_id(token: &str) -> Option<String> {
+    let claims = jwt_claims(token)?;
+    for key in ["enterpriseId", "enterprise_id", "entId"] {
+        if let Some(value) = claims.get(key).and_then(serde_json::Value::as_str)
+            && !value.is_empty()
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Builds a JWT with the given claims, for tests.
+#[cfg(test)]
+fn make_jwt(claims: &serde_json::Value) -> String {
+    let header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+    format!("{header}.{payload}.")
+}
+
+/// Writes an account to `dir`, creating the directory when needed.
+///
+/// # Errors
+///
+/// Returns an error when the directory or the file cannot be written.
+pub fn save_to(account: &mut Account, dir: &Path) -> Result<PathBuf, std::io::Error> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.json", safe_name(&account.uid)));
+    let text = serde_json::to_string_pretty(&account.to_json()).unwrap_or_default();
+    std::fs::write(&path, text)?;
+    account.path = Some(path.clone());
+    Ok(path)
+}
+
+/// Sanitises a uid so it can be a file name.
+fn safe_name(uid: &str) -> String {
+    uid.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Account {
+        Account::from_json(&serde_json::json!({
+            "uid": "u1",
+            "nickname": "tester",
+            "realm": "cn",
+            "access_token": "tok",
+            "refresh_token": "ref",
+        }))
+    }
+
+    #[test]
+    fn stored_shape_is_round_tripped() {
+        let original = account();
+        let restored = Account::from_json(&original.to_json());
+        assert_eq!(restored.uid, "u1");
+        assert_eq!(restored.nickname, "tester");
+        assert_eq!(restored.realm, "cn");
+        assert_eq!(restored.product, "workbuddy");
+        assert!(restored.enabled);
+        assert!(restored.tasks_enabled);
+    }
+
+    #[test]
+    fn a_missing_token_yields_an_empty_account() {
+        let restored = Account::from_json(&serde_json::json!({"nonsense": true}));
+        assert_eq!(restored.uid, "");
+        assert_eq!(restored.realm, "intl");
+    }
+
+    #[test]
+    fn the_chat_base_follows_the_identity() {
+        assert_eq!(account().chat_base_url(), "https://copilot.tencent.com");
+        let vscode = Account::from_json(&serde_json::json!({
+            "uid": "u2", "realm": "cn", "product": "vscode", "access_token": "t",
+        }));
+        assert_eq!(vscode.chat_base_url(), "https://www.workbuddy.cn");
+    }
+
+    #[test]
+    fn chat_headers_carry_the_identity_and_the_browser_shape() {
+        let headers = account().headers(HeaderPurpose::Chat);
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("Authorization"), Some("Bearer tok"));
+        assert_eq!(get("X-User-Id"), Some("u1"));
+        assert_eq!(get("Origin"), Some("https://www.codebuddy.cn"));
+        assert_eq!(get("X-CodeBuddy-Request"), Some("1"));
+    }
+
+    #[test]
+    fn cli_headers_drop_the_browser_shape() {
+        let cli = Account::from_json(&serde_json::json!({
+            "uid": "u3", "realm": "cn", "product": "cli", "access_token": "t",
+        }));
+        let headers = cli.headers(HeaderPurpose::Chat);
+        assert!(!headers.iter().any(|(k, _)| k == "Origin"));
+        assert!(headers.iter().any(|(k, _)| k == "x-stainless-lang"));
+    }
+
+    #[test]
+    fn billing_headers_are_per_account() {
+        let headers = account().headers(HeaderPurpose::Billing);
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            get("X-Machine-ID"),
+            Some(derived_id("u1", "machine").as_str())
+        );
+        assert_eq!(get("X-No-Enterprise-Id"), Some("1"));
+    }
+
+    #[test]
+    fn machine_ids_differ_per_account() {
+        assert_ne!(derived_id("u1", "machine"), derived_id("u2", "machine"));
+    }
+
+    #[test]
+    fn an_expired_token_is_not_ready() {
+        let mut expired = account();
+        expired.expires_at = 1;
+        assert!(expired.is_expired());
+        assert!(!expired.is_ready());
+        assert!(expired.unavailable_reason().contains("expired"));
+    }
+
+    #[test]
+    fn a_token_without_expiry_never_expires() {
+        let fresh = account();
+        assert!(!fresh.is_expired());
+        assert!(!fresh.needs_refresh());
+        assert!(fresh.is_ready());
+    }
+
+    #[test]
+    fn a_near_expiry_token_is_refreshed() {
+        let mut near = account();
+        near.expires_at = now_secs_i64() + 60;
+        assert!(near.needs_refresh());
+    }
+
+    #[test]
+    fn failure_parks_the_account_and_success_clears_it() {
+        let mut parked = account();
+        parked.note_failure("429 rate limited", std::time::Duration::from_secs(60));
+        assert!(!parked.is_ready());
+        assert!(parked.unavailable_reason().contains("cooling down"));
+        parked.note_success();
+        assert!(parked.is_ready());
+        assert_eq!(parked.last_error, "");
+    }
+
+    #[test]
+    fn a_disabled_account_is_not_ready() {
+        let mut off = account();
+        off.enabled = false;
+        assert_eq!(off.unavailable_reason(), "disabled");
+    }
+
+    #[test]
+    fn checkin_depends_on_the_realm() {
+        let cn = account();
+        assert!(cn.can_checkin());
+        let intl = Account::from_json(&serde_json::json!({
+            "uid": "u4", "realm": "intl", "access_token": "t",
+        }));
+        assert!(!intl.can_checkin());
+    }
+
+    #[test]
+    fn checkin_is_skipped_after_it_ran_today() {
+        let mut done = account();
+        done.last_checkin = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        assert!(!done.can_checkin());
+    }
+
+    #[test]
+    fn jwt_claims_are_read_without_verification() {
+        let token = make_jwt(&serde_json::json!({"sub": "uid-42", "exp": 4_102_444_800_i64}));
+        assert_eq!(jwt_uid(&token).as_deref(), Some("uid-42"));
+        assert_eq!(jwt_exp(&token), Some(4_102_444_800));
+        assert_eq!(jwt_uid("not-a-jwt"), None);
+        assert_eq!(jwt_uid("a.b.c"), None);
+    }
+
+    #[test]
+    fn the_uid_falls_back_to_the_token_claims() {
+        let token = make_jwt(&serde_json::json!({"sub": "from-token"}));
+        let loaded = Account::from_json(&serde_json::json!({"access_token": token}));
+        assert_eq!(loaded.uid, "from-token");
+    }
+
+    #[test]
+    fn file_names_are_sanitised() {
+        assert_eq!(safe_name("abc-DEF_123"), "abc-DEF_123");
+        assert_eq!(safe_name("../etc/passwd"), "___etc_passwd");
+    }
+
+    #[test]
+    fn an_account_round_trips_through_disk() {
+        let dir = std::env::temp_dir().join(format!("wb2api-test-{}", std::process::id()));
+        let mut stored = account();
+        let path = save_to(&mut stored, &dir).unwrap_or_else(|e| panic!("save failed: {e}"));
+        assert!(path.exists());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let restored = Account::from_json(
+            &serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null),
+        );
+        assert_eq!(restored.uid, "u1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

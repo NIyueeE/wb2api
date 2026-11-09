@@ -1,0 +1,49 @@
+//! `wb2api` — a workbuddy.cn gateway in Rust.
+//!
+//! The crate turns workbuddy.cn (China region) accounts into `OpenAI`- and
+//! Claude-compatible API endpoints, and automates the daily welfare cycle for
+//! those accounts. It is a learning and personal-use project.
+//!
+//! # Layout
+//!
+//! | Module | Responsibility |
+//! |--------|----------------|
+//! | [`config`] | runtime settings, resolved from the environment |
+//! | [`error`] | the error type and its client-facing mappings |
+//! | [`realm`] | the two upstream regions and their endpoints |
+//! | [`identity`] | outbound client identities (desktop / `VSCode` / `CLI`) |
+//! | [`account`] | the credential model, JWT claims, outbound headers |
+//! | [`store`] | the on-disk account store |
+//! | [`pool`] | account selection, cooldowns and in-flight slots |
+//! | [`http`] | the shared HTTP client and JSON helpers |
+//! | [`auth`] | device-code OAuth login and token refresh |
+//! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
+//! | [`upstream`] | the chat channel: body building, failover, SSE folding |
+//! | [`api`] | the HTTP router: `OpenAI` and Claude Messages endpoints |
+//! | [`welfare`] | the daily welfare cycle (check-in, tasks, travel) |
+//! | [`scheduler`] | the background loop that drives [`welfare`] |
+//!
+//! # Extension points
+//!
+//! - [`upstream::ChatChannel`] is the only seam an additional upstream exit
+//!   (another vendor, another protocol) has to implement; the API layer never
+//!   names a concrete channel.
+//! - [`realm::Realm`] and [`identity::Product`] are closed enums backed by data
+//!   tables, so a new region or identity is one table row plus one match arm.
+//! - [`welfare::tasks`] keeps a declarative task catalogue; a new growth task is
+//!   a row, and [`welfare::events`] maps its kind onto an event payload.
+
+pub mod account;
+pub mod config;
+pub mod error;
+pub mod http;
+pub mod identity;
+pub mod pool;
+pub mod realm;
+pub mod store;
+
+pub use account::Account;
+pub use config::Settings;
+pub use error::{Error, Result};
+pub use realm::Realm;
+pub use store::AccountStore;

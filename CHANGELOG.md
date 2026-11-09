@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The domain layer: `realm` (the two upstream regions and their endpoints,
+  with an operator-pinnable China conversation base), `identity` (the desktop /
+  `VSCode` / `CLI` outbound header families, including the conversation-id
+  derivation and trace headers), `account` (the credential model, JWT claim
+  reading without verification, and the chat / billing header sets), `store`
+  (one JSON file per account), `pool` (weighted round-robin selection with
+  per-account cooldowns and in-flight slots), `http` (the shared client and
+  JSON helpers), `config` (environment-first settings with an optional
+  `config.json`) and `error` (the mappings onto OpenAI and Anthropic error
+  bodies).
+- The `wb2api` CLI prints the resolved configuration, which is the fastest
+  way to check that the environment is read the way an operator expects.
+
+### Changed
+
+- `Account::note_failure` takes a `Duration` rather than a second count.
+
 - Project skeleton derived from
   [`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template):
   strict `[lints]`, layered git hooks, bilingual docs and CI/CD. The `deny.toml`
