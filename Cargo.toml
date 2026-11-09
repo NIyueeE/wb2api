@@ -1,0 +1,29 @@
+[package]
+name = "wb2api"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust gateway that turns workbuddy.cn accounts into OpenAI- and Claude-compatible API endpoints, with automated daily welfare claiming."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ardeyouxipianyi/wb2api"
+
+[dependencies]
+
+# Distribution binaries: thin LTO, one codegen unit, abort on panic, stripped
+# symbols. The dev profile stays fast for the inner loop.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"

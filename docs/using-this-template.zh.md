@@ -1,0 +1,55 @@
+# 从本模板派生新项目
+
+> [English](using-this-template.md) | 简体中文
+
+`wb2api` 派生自
+[`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template)，
+本仓库运行的严格 lint、分层 git hook、CI/CD 与发布流水线都来自它。本页记录
+派生时改了什么，读者因此能分清「模板机器」与「项目代码」——同一套做法也可以
+再用一次。
+
+## 派生时改了什么
+
+| # | 文件 | 改动 |
+|---|------|------|
+| 1 | `Cargo.toml` | `name` → `wb2api`，新的 `description` / `repository`，`version` 重置为 `0.1.0`。`[lints]` 与 `[profile.release]` 沿用模板，未动。 |
+| 2 | `deny.toml` | license 白名单加 `CDLA-Permissive-2.0`：`reqwest` 的 `rustls-tls` 特性会带入 `webpki-roots`，它以数据许可发布内置的 Mozilla CA 根库。 |
+| 3 | `justfile` | `image` 配方改为按二进制名冒烟，而不是模板的那句问候语。 |
+| 4 | `githooks/check-docs` | 随上面的 `justfile` 改动同步对应断言。 |
+| 5 | `tests/cli.rs` | 冒烟测试改为断言 `--help` 成功且输出含二进制名。 |
+| 6 | `README.md` / `README.zh.md` | 项目标题、徽章、clone URL、范围与文档索引。 |
+| 7 | `CHANGELOG.md` | 历史重置，项目从 `## [Unreleased]` 起步。 |
+| 8 | `LICENSE` / `LICENSE-MIT` / `LICENSE-APACHE` | 版权持有人。 |
+| 9 | `.gitignore` | 增加 `/accounts/`（运行时凭证）与 `/reference/`（上游参考工程的本地 clone）。 |
+
+其余全部是模板原样：`rust-toolchain.toml`、`deny.toml` 中除那一条许可之外的
+策略、`Containerfile`、`.editorconfig`、`githooks/*`（除那一处断言）、
+`.github/**`（workflow、composite action、`targets.json`、`dependabot.yml`）与
+`tests/check-docs.sh`。
+
+## 再从本工程派生
+
+同一份清单照样适用。二进制名、发布归档路径、test-build 产物路径与镜像构建
+参数都来自 `Cargo.toml`；`tests/cli.rs` 的环境名用 `CARGO_PKG_NAME`。查找残留：
+
+```bash
+grep -rn "wb2api" . --exclude-dir={.git,target,accounts,reference}
+```
+
+然后：
+
+```bash
+just setup        # 激活 hooks + 安装工具
+just check        # 完整检查链——会抓住任何漏掉的改名
+git add -A && git commit -m "chore: rename project"   # pre-commit 在这里跑
+```
+
+## 日常开发
+
+- 提交跑快检，推送跑重检（见 [Checks](checks.zh.md)）
+- 门禁拦住改动时，先改代码。豁免只发生在代码层且需要理由
+  （[Lint policy](lint-policy.zh.md)）
+- 要出二进制，先 `just tag` 做本地评审并打 tag，再推送 `v*` tag
+  （[Release](release.zh.md)）
+- GHCR 镜像名跟随仓库名自动变化；如果派生项目要公开发布，记得在包的设置里
+  把它改成 public

@@ -1,0 +1,103 @@
+# wb2api
+
+> 一个把 workbuddy.cn（国内版）账号包装成 OpenAI / Claude 兼容 API 端点的 Rust
+> 网关，附带每日福利自动领取。
+
+[![CI](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+
+[English](README.md) | 简体中文
+
+`wb2api` 用 Rust 重新实现 workbuddy.cn（国内版）反代的核心逻辑：设备流账号
+登录、每日福利自动领取，以及 OpenAI / Claude Messages 兼容端点。本项目仅用于
+协议学习与个人自用，请使用自己拥有的账号，不要使用主账号。
+
+## 当前状态
+
+crate 正在逐提交搭建。[CHANGELOG.md](CHANGELOG.md) 的 `## [Unreleased]`
+记录已经落地的内容；下面是目标范围。参考项目里的看板、多 API Key 权限分发、
+媒体生成、CodeArts 出口与更新检查都不在本次范围内。
+
+目标范围：
+
+- **账号登录** —— 对接 workbuddy.cn 插件端点的设备流 OAuth，支持刷新令牌
+  轮换，凭证以 JSON 文件落盘。
+- **自动领取福利** —— 每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
+  盲盒与连登管家，由后台调度器按可配置时段窗口驱动。
+- **API 端点** —— `GET /v1/models`、`POST /v1/chat/completions` 与
+  `POST /v1/messages`（含 `count_tokens`），流式与非流式皆可，底层是带故障
+  转移的账号池。
+
+## 特性
+
+- 最新 stable 工具链：`rust-toolchain.toml` 声明 `channel = "stable"`，
+  rustup 在每台机器上解析最新 stable 版本，`clippy` 与 `rustfmt` 是必需组件。
+- 严格 lint：`unsafe_code = "forbid"`；clippy `all` 与 `pedantic` 全部 deny
+  （见 [Lint policy](docs/lint-policy.zh.md)）。
+- 分层检查门禁：pre-commit 跑快检，pre-push 跑重检，CI 再加上发布构建、
+  macOS/Windows 测试、镜像冒烟与 workflow/hook lint（见
+  [Checks](docs/checks.zh.md)）。
+- 受审的、tag 驱动的发布：`just tag` 先跑本地发布评审；推送 `v*` tag 会
+  发布草稿 release，附带五个归档（Linux x86_64/arm64、macOS arm64/x86_64、
+  Windows x86_64）、SHA-256 文件、CycloneDX SBOM、构建证明与 GHCR 镜像
+  （见 [Release](docs/release.zh.md)）。
+- Rust 2024 edition。
+
+## 快速开始
+
+```bash
+git clone https://github.com/ardeyouxipianyi/wb2api.git
+cd wb2api
+
+# 每个 clone 一次性 setup：激活 hooks + 安装缺失的检查工具
+just setup   # （或手动：git config core.hooksPath githooks）
+
+cargo run -- serve
+
+# 随时跑一遍完整的本地检查链（pre-commit + pre-push）
+just check
+
+# 可选：本地构建并冒烟测试 GHCR 镜像
+# （Linux；需要 musl-tools 与 docker 或 podman）
+just image
+```
+
+`serve` 运行期间，在另一个终端登录账号：
+
+```bash
+cargo run -- login --realm cn     # 打印授权 URL，然后轮询
+cargo run -- welfare              # 手动跑一轮福利
+```
+
+## 文档
+
+| 文档 | 内容 |
+|------|------|
+| [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
+| [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |
+| [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 及其级别、豁免规则 |
+| [docs/release.zh.md](docs/release.zh.md) | tag 评审，然后是归档、校验和与 GHCR 镜像 |
+| [docs/structure.zh.md](docs/structure.zh.md) | 仓库里每个文件是做什么的 |
+| [HANDOFF.md](HANDOFF.md) | 智能体交接：当前状态、决策、待办 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 如何贡献 |
+| [SECURITY.md](SECURITY.md) | 漏洞报告 |
+| [AGENTS.md](AGENTS.md) | AI 编码智能体（以及人类）的规则 |
+
+`docs/` 下每一页都有 `*.zh.md` 简体中文镜像，README 双语也互为镜像。仓库元
+数据文件（`AGENTS.md`、`HANDOFF.md`、`CONTRIBUTING.md`、`SECURITY.md`、
+`CHANGELOG.md`）按决定只用英文。
+
+## 配置
+
+每个设置都有对应的环境变量；凭证在运行时写入 `accounts/`，永不提交。
+`docs/structure.zh.md` 列出源码布局。
+
+## 贡献
+
+欢迎 PR。参见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可证
+
+以 MIT OR Apache-2.0 双许可发布。详见 [`LICENSE`](LICENSE)。
+
+© 2026 wb2api contributors
