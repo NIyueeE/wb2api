@@ -7,6 +7,7 @@
 
 use clap::{Parser, Subcommand};
 
+use wb2api::account::Account;
 use wb2api::auth::AuthFlow;
 use wb2api::config::Settings;
 use wb2api::http::HttpClient;
@@ -59,6 +60,15 @@ enum Command {
         /// The account uid; defaults to every account that needs it.
         uid: Option<String>,
     },
+    /// Run one welfare cycle by hand.
+    Welfare {
+        /// Only this account; defaults to every task-enabled China account.
+        #[arg(long)]
+        uid: Option<String>,
+        /// Report progress without claiming the rewards.
+        #[arg(long)]
+        no_claim: bool,
+    },
 }
 
 fn main() {
@@ -66,6 +76,10 @@ fn main() {
     let cli = Cli::parse();
     let mut settings = Settings::from_env();
     settings.accounts_dir = cli.accounts_dir;
+    // The China conversation base is a process-wide setting: every command that
+    // talks to the upstream has to see the same host, or a login would land on
+    // one host and a chat request on another.
+    wb2api::realm::set_cn_chat_base(&std::env::var("WB_CN_CHAT_UPSTREAM").unwrap_or_default());
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -86,6 +100,9 @@ fn main() {
         }
         Some(Command::Accounts) => list_accounts(&settings),
         Some(Command::Refresh { uid }) => runtime.block_on(refresh(&settings, uid.as_deref())),
+        Some(Command::Welfare { uid, no_claim }) => {
+            runtime.block_on(welfare(&settings, uid.as_deref(), !no_claim))
+        }
     };
     if let Err(err) = outcome {
         eprintln!("wb2api: {err}");
@@ -141,6 +158,59 @@ fn print_configuration(settings: &Settings) {
     }
 }
 
+/// Runs one welfare cycle over the selected accounts.
+async fn welfare(settings: &Settings, uid: Option<&str>, claim: bool) -> wb2api::error::Result<()> {
+    let client = HttpClient::new()?;
+    let runner = wb2api::welfare::WelfareRunner::with_gap(client, settings.welfare_gap);
+    let store = AccountStore::open(&settings.accounts_dir)?;
+    let targets: Vec<Account> = match uid {
+        Some(uid) => store
+            .get(uid)
+            .cloned()
+            .map(|account| vec![account])
+            .unwrap_or_default(),
+        None => store
+            .task_accounts()
+            .into_iter()
+            .filter(|account| account.realm_enum() == Realm::Cn)
+            .cloned()
+            .collect(),
+    };
+    if targets.is_empty() {
+        println!("no task-enabled China accounts — run `wb2api login --realm cn`");
+        return Ok(());
+    }
+    let mut store = store;
+    for mut account in targets {
+        let label = if account.nickname.is_empty() {
+            account.uid.clone()
+        } else {
+            account.nickname.clone()
+        };
+        println!("== {label} ({})", account.uid);
+        match runner.run(&mut account, claim).await {
+            Ok(report) => {
+                for line in &report.logs {
+                    println!("   {line}");
+                }
+                if let Err(err) = store.update(&account.uid, |stored| {
+                    stored.last_checkin.clone_from(&account.last_checkin);
+                    stored
+                        .last_activity_report
+                        .clone_from(&account.last_activity_report);
+                }) {
+                    eprintln!("wb2api: cannot persist the account state: {err}");
+                }
+            }
+            Err(err) => eprintln!(
+                "wb2api: the welfare cycle failed for {}: {err}",
+                account.uid
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// Runs the gateway until the process is asked to stop.
 async fn serve(
     settings: &Settings,
@@ -154,8 +224,6 @@ async fn serve(
     if let Some(port) = port {
         settings.port = port;
     }
-    wb2api::realm::set_cn_chat_base(&std::env::var("WB_CN_CHAT_UPSTREAM").unwrap_or_default());
-
     let store = AccountStore::open(&settings.accounts_dir)?;
     let accounts = store.len();
     // One pool shared by the API layer and the channel: two pools over the same
@@ -194,13 +262,24 @@ async fn serve(
         );
     }
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutdown signal received");
-        })
-        .await
-        .map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let scheduler_shutdown = shutdown.clone();
+    let scheduler_pool = std::sync::Arc::clone(&pool);
+    let scheduler_settings = std::sync::Arc::new(settings.clone());
+    let scheduler = tokio::spawn(async move {
+        wb2api::scheduler::Scheduler::new(scheduler_settings, scheduler_pool)
+            .run(scheduler_shutdown)
+            .await
+    });
+
+    let server = axum::serve(listener, router).with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("shutdown signal received");
+    });
+    let outcome = server.await;
+    shutdown.cancel();
+    let _ = scheduler.await;
+    outcome.map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
     println!("wb2api: stopped");
     Ok(())
 }

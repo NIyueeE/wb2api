@@ -1,0 +1,689 @@
+//! The daily welfare routines.
+//!
+//! Each routine is one upstream conversation, and each one swallows its own
+//! errors: a single dead endpoint must not abort a whole cycle, because the
+//! remaining routines still have work to do. The runner in
+//! [`crate::welfare`] sequences them with a gap between calls.
+
+use serde_json::Value;
+
+use crate::account::{Account, HeaderPurpose};
+use crate::error::Result;
+use crate::http::HttpClient;
+use crate::realm::Realm;
+
+/// How the upstream classified a check-in answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckinState {
+    /// The check-in landed today.
+    Checked,
+    /// The account had already checked in today.
+    Already,
+    /// The upstream is still working on it.
+    Pending,
+    /// The upstream refused.
+    Failed,
+}
+
+impl CheckinState {
+    /// Whether the routine may record a check-in time.
+    #[must_use]
+    pub fn counts(self) -> bool {
+        matches!(self, Self::Checked | Self::Already)
+    }
+}
+
+/// Classifies a check-in answer.
+///
+/// The wording matters more than the code: `10001` is not a success-only code,
+/// and a `code = 0` answer can still say the day's quota is not met. The failure
+/// hint is checked first because "已签到" appears inside "签到失败，已签到天数不足
+/// 7 天" — the substring would otherwise read as a success.
+#[must_use]
+pub fn checkin_state(code: i64, message: &str) -> CheckinState {
+    const PENDING: [&str; 4] = ["处理中", "请勿重复操作", "系统繁忙", "稍后再试"];
+    const ALREADY: [&str; 1] = ["已签到"];
+    const FAILURE: [&str; 1] = ["失败"];
+    if FAILURE.iter().any(|hint| message.contains(hint)) {
+        return CheckinState::Failed;
+    }
+    if PENDING.iter().any(|hint| message.contains(hint)) {
+        return CheckinState::Pending;
+    }
+    if ALREADY.iter().any(|hint| message.contains(hint)) {
+        return CheckinState::Already;
+    }
+    if code == 0 || code == 10001 {
+        return CheckinState::Checked;
+    }
+    CheckinState::Failed
+}
+
+/// One welfare routine's outcome.
+#[derive(Debug, Clone, Default)]
+pub struct RoutineOutcome {
+    /// Whether the routine did its work.
+    pub ok: bool,
+    /// A line for the operator's log.
+    pub message: String,
+    /// The credits that landed.
+    pub credit: u32,
+    /// The action the routine took, when it has one.
+    pub action: String,
+}
+
+/// The daily check-in.
+#[derive(Debug)]
+pub struct Checkin {
+    /// The shared HTTP client.
+    client: HttpClient,
+}
+
+impl Checkin {
+    /// Builds the routine over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self { client }
+    }
+
+    /// Runs the check-in for one account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the request itself fails; a refusal is
+    /// reported in the outcome.
+    pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
+        if account.realm_enum() != Realm::Cn {
+            return Ok(RoutineOutcome {
+                ok: false,
+                message: "签到仅支持国内版账号".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
+        let realm = account.realm_enum();
+        let url = format!(
+            "{}/v2/billing/meter/daily-checkin",
+            realm.billing_upstream()
+        );
+        let headers = account.headers(HeaderPurpose::Billing);
+        let payload = self.client.post_json(&url, &headers, Some(b"{}")).await?;
+        let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let message = payload
+            .get("msg")
+            .and_then(Value::as_str)
+            .unwrap_or("ok")
+            .to_owned();
+        let state = checkin_state(code, &message);
+        if state.counts() {
+            account.last_checkin = today_string();
+        }
+        Ok(RoutineOutcome {
+            ok: state.counts(),
+            message: format!("签到: {message}"),
+            ..RoutineOutcome::default()
+        })
+    }
+}
+
+/// The daily activity report that keeps the growth streak alive.
+#[derive(Debug)]
+pub struct ActivityReport {
+    /// The shared HTTP client.
+    client: HttpClient,
+}
+
+impl ActivityReport {
+    /// Builds the routine over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self { client }
+    }
+
+    /// Reports one chat event and reads the streak back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the request itself fails.
+    pub async fn run(
+        &self,
+        account: &mut Account,
+        growth: &crate::welfare::tasks::GrowthClient,
+    ) -> Result<RoutineOutcome> {
+        let event =
+            crate::welfare::events::build_events(account, crate::welfare::tasks::TaskKind::Chat, 0);
+        if !growth.report(account, &event).await? {
+            return Ok(RoutineOutcome {
+                ok: false,
+                message: "活跃上报被上游拒绝".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
+        account.last_activity_report = today_string();
+        let days = self.streak_days(account).await;
+        let message = match days {
+            Some(days) if days > 0 => format!("对话活跃上报成功（连续打卡 {days} 天）"),
+            _ => "对话活跃上报成功（连登天数未知）".to_owned(),
+        };
+        Ok(RoutineOutcome {
+            ok: true,
+            message,
+            ..RoutineOutcome::default()
+        })
+    }
+
+    /// Reads the current streak length.
+    async fn streak_days(&self, account: &Account) -> Option<u32> {
+        let url = format!("{}/activity/growth/streak", account.chat_base_url());
+        let headers = account.headers(HeaderPurpose::Chat);
+        let payload = self.client.get_json(&url, &headers).await.ok()?;
+        payload
+            .get("data")
+            .and_then(|data| data.get("streak"))
+            .and_then(|streak| streak.get("days"))
+            .and_then(Value::as_u64)
+            .and_then(|days| u32::try_from(days).ok())
+    }
+}
+
+/// The cat travel routine.
+#[derive(Debug)]
+pub struct CatTravel {
+    /// The shared HTTP client.
+    client: HttpClient,
+}
+
+impl CatTravel {
+    /// Builds the routine over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self { client }
+    }
+
+    /// Claims a finished trip or sends the cat out again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the request itself fails.
+    pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
+        let base = account.chat_base_url();
+        let headers = account.headers(HeaderPurpose::Chat);
+        let status_url = format!("{base}/activity/growth/buddy/travel/status");
+        let status = match self.client.get_json(&status_url, &headers).await {
+            Ok(payload) => payload.get("data").cloned().unwrap_or(Value::Null),
+            Err(err) => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: format!("查询旅行状态失败: {err}"),
+                    ..RoutineOutcome::default()
+                });
+            }
+        };
+        let state = status
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+
+        if state == "arrived" {
+            let claim_url = format!("{base}/activity/growth/buddy/travel/claim");
+            let payload = self
+                .client
+                .post_json(&claim_url, &headers, Some(b"{}"))
+                .await?;
+            let credit = payload
+                .get("data")
+                .and_then(|data| data.get("reward_credit"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            return Ok(RoutineOutcome {
+                ok: true,
+                action: "claim".to_owned(),
+                credit,
+                message: format!("旅行归来领奖成功，获得 {credit} 积分"),
+            });
+        }
+
+        if state == "idle" {
+            if status
+                .get("daily_limit_reached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok(RoutineOutcome {
+                    ok: true,
+                    action: "idle".to_owned(),
+                    message: "猫猫今日已完成旅行，明日 00:00 刷新".to_owned(),
+                    ..RoutineOutcome::default()
+                });
+            }
+            return self.depart(&base, &headers).await;
+        }
+
+        Ok(RoutineOutcome {
+            ok: true,
+            action: state.clone(),
+            message: format!("当前状态: {state}"),
+            ..RoutineOutcome::default()
+        })
+    }
+
+    /// Sends the cat out, adopting a Buddy first when the upstream asks for one.
+    async fn depart(&self, base: &str, headers: &[(String, String)]) -> Result<RoutineOutcome> {
+        let location = self.first_location(base, headers).await;
+        let body =
+            serde_json::to_vec(&serde_json::json!({"location_id": location})).unwrap_or_default();
+        let url = format!("{base}/activity/growth/buddy/travel/depart");
+        match self.client.post_json(&url, headers, Some(&body)).await {
+            Ok(payload) => {
+                let name = payload
+                    .get("data")
+                    .and_then(|data| data.get("location"))
+                    .and_then(|location| location.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(RoutineOutcome {
+                    ok: true,
+                    action: "depart".to_owned(),
+                    message: format!("猫猫已出发前往「{name}」"),
+                    ..RoutineOutcome::default()
+                })
+            }
+            Err(err) => {
+                // `no active buddy` means the account has not adopted one yet;
+                // the `first_buddy` task's reward is the Buddy itself.
+                let detail = err.to_string();
+                if !detail.to_ascii_lowercase().contains("no active buddy") {
+                    return Ok(RoutineOutcome {
+                        ok: false,
+                        message: format!("派出旅行失败: {detail}"),
+                        ..RoutineOutcome::default()
+                    });
+                }
+                Ok(RoutineOutcome {
+                    ok: false,
+                    action: "need_buddy".to_owned(),
+                    message: "还没有 Buddy：需先完成并领取「领取一只 Buddy」任务".to_owned(),
+                    ..RoutineOutcome::default()
+                })
+            }
+        }
+    }
+
+    /// Reads the first travel destination.
+    async fn first_location(&self, base: &str, headers: &[(String, String)]) -> Value {
+        let url = format!("{base}/activity/growth/buddy/travel/config");
+        let Ok(payload) = self.client.get_json(&url, headers).await else {
+            return Value::from(1);
+        };
+        payload
+            .get("data")
+            .and_then(|data| data.get("locations"))
+            .and_then(Value::as_array)
+            .and_then(|locations| locations.first())
+            .and_then(|location| location.get("id"))
+            .cloned()
+            .unwrap_or_else(|| Value::from(1))
+    }
+}
+
+/// The Buddy blind-box routine.
+#[derive(Debug)]
+pub struct BuddyBox {
+    /// The shared HTTP client.
+    client: HttpClient,
+}
+
+impl BuddyBox {
+    /// Builds the routine over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self { client }
+    }
+
+    /// Spends accumulated energy on blind boxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the request itself fails.
+    pub async fn run(&self, account: &Account) -> Result<RoutineOutcome> {
+        let base = account.chat_base_url();
+        let headers = account.headers(HeaderPurpose::Chat);
+        let quota_url = format!("{base}/v2/activity/growth/buddy/quota");
+        let quota = match self.client.get_json(&quota_url, &headers).await {
+            Ok(payload) => payload.get("data").cloned().unwrap_or(Value::Null),
+            Err(err) => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: format!("查询盲盒配额失败: {err}"),
+                    ..RoutineOutcome::default()
+                });
+            }
+        };
+        let affordable = quota.get("affordable").and_then(Value::as_u64).unwrap_or(0);
+        if affordable == 0 {
+            return Ok(RoutineOutcome {
+                ok: true,
+                action: "idle".to_owned(),
+                message: "成长能量不足以开启 Buddy 盲盒".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
+        let max_open = quota
+            .get("max_open_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let count = affordable.min(max_open);
+        let token = uuid::Uuid::new_v4().to_string();
+        let body = serde_json::to_vec(&serde_json::json!({"count": count, "client_token": token}))
+            .unwrap_or_default();
+        let open_url = format!("{base}/v2/activity/growth/buddy/open");
+        let payload = self
+            .client
+            .post_json(&open_url, &headers, Some(&body))
+            .await?;
+        if payload.get("code").and_then(Value::as_i64) == Some(0) {
+            return Ok(RoutineOutcome {
+                ok: true,
+                action: "open".to_owned(),
+                message: format!("开启 Buddy 盲盒 ×{count} 成功"),
+                ..RoutineOutcome::default()
+            });
+        }
+        Ok(RoutineOutcome {
+            ok: false,
+            message: format!(
+                "开盲盒失败: {}",
+                payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("未知原因")
+            ),
+            ..RoutineOutcome::default()
+        })
+    }
+}
+
+/// The streak butler: make-up cards, gift packs, tier redemption and the lottery.
+#[derive(Debug)]
+pub struct StreakButler {
+    /// The shared HTTP client.
+    client: HttpClient,
+}
+
+impl StreakButler {
+    /// Builds the routine over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self { client }
+    }
+
+    /// Runs the whole butler cycle for one account.
+    ///
+    /// Every step is idempotent: an unlocked tier, an already-claimed gift or a
+    /// spent lottery is skipped silently rather than reported as a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when a request fails in a way the caller must see.
+    pub async fn run(&self, account: &Account) -> Result<RoutineOutcome> {
+        let base = account.chat_base_url();
+        let headers = account.headers(HeaderPurpose::Chat);
+        let mut log = Vec::new();
+
+        self.makeup_yesterday(&base, &headers, &mut log).await;
+        self.claim_gifts(&base, account, &mut log).await;
+        self.redeem_tiers(&base, &headers, &mut log).await;
+        let drawn = self.draw_lottery(&base, &headers, &mut log).await;
+        if drawn > 0 {
+            log.push(format!("完成成长抽奖 {drawn} 次"));
+        }
+
+        Ok(RoutineOutcome {
+            ok: true,
+            message: if log.is_empty() {
+                "连登状态正常（无需兑换/无抽奖次数）".to_owned()
+            } else {
+                log.join("; ")
+            },
+            ..RoutineOutcome::default()
+        })
+    }
+
+    /// Spends a make-up card on yesterday when it was missed.
+    async fn makeup_yesterday(
+        &self,
+        base: &str,
+        headers: &[(String, String)],
+        log: &mut Vec<String>,
+    ) {
+        let heatmap_url = format!("{base}/activity/growth/heatmap");
+        let Ok(payload) = self.client.get_json(&heatmap_url, headers).await else {
+            return;
+        };
+        let cells = payload
+            .get("data")
+            .and_then(|data| data.get("cells"))
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let yesterday = chrono::Local::now()
+            .checked_sub_days(chrono::Days::new(1))
+            .map(|day| day.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        let missed = cells.iter().any(|cell| {
+            cell.get("date").and_then(Value::as_str) == Some(yesterday.as_str())
+                && cell.get("score").and_then(Value::as_u64) == Some(0)
+        });
+        if !missed {
+            return;
+        }
+        let streak_url = format!("{base}/activity/growth/streak");
+        let Ok(payload) = self.client.get_json(&streak_url, headers).await else {
+            return;
+        };
+        let cards = payload
+            .get("data")
+            .and_then(|data| data.get("makeup_cards"))
+            .and_then(|cards| cards.get("balance"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if cards == 0 {
+            return;
+        }
+        let body =
+            serde_json::to_vec(&serde_json::json!({"target_date": yesterday})).unwrap_or_default();
+        let use_url = format!("{base}/activity/growth/makeup-cards/use");
+        if self
+            .client
+            .post_json(&use_url, headers, Some(&body))
+            .await
+            .is_ok()
+        {
+            log.push(format!("已消耗 1 张补签卡补签昨日 ({yesterday})"));
+        }
+    }
+
+    /// Claims the newcomer gift pack and the activity compensation.
+    async fn claim_gifts(&self, base: &str, account: &Account, log: &mut Vec<String>) {
+        let billing = account.realm_enum().billing_upstream();
+        let headers = account.headers(HeaderPurpose::Billing);
+        for (path, name) in [
+            ("/billing/meter/claim-gift", "新手礼包"),
+            ("/billing/meter/claim-compensation", "活动补偿"),
+        ] {
+            let url = format!("{billing}{path}");
+            let _ = base;
+            if let Ok(payload) = self.client.post_json(&url, &headers, Some(b"{}")).await
+                && payload.get("code").and_then(Value::as_i64) == Some(0)
+            {
+                let credit = payload
+                    .get("data")
+                    .and_then(|data| data.get("credit"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                log.push(format!("领取{name} +{credit}积分"));
+            }
+        }
+    }
+
+    /// Redeems every streak tier that is unlocked and unclaimed.
+    async fn redeem_tiers(&self, base: &str, headers: &[(String, String)], log: &mut Vec<String>) {
+        let streak_url = format!("{base}/activity/growth/streak");
+        let Ok(payload) = self.client.get_json(&streak_url, headers).await else {
+            return;
+        };
+        let redemption = payload
+            .get("data")
+            .and_then(|data| data.get("redemption_status"))
+            .and_then(Value::as_object);
+        let Some(redemption) = redemption else {
+            return;
+        };
+        let tiers = redemption
+            .get("tiers")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for tier in tiers {
+            let name = tier.get("tier").and_then(Value::as_str).unwrap_or("");
+            let status = redemption
+                .get(&format!("tier_{name}_status"))
+                .and_then(Value::as_str)
+                .unwrap_or("locked");
+            if status == "locked" || status == "claimed" {
+                continue;
+            }
+            let token = uuid::Uuid::new_v4().to_string();
+            let body =
+                serde_json::to_vec(&serde_json::json!({"tier": name, "client_token": token}))
+                    .unwrap_or_default();
+            let url = format!("{base}/activity/growth/redeem");
+            if self
+                .client
+                .post_json(&url, headers, Some(&body))
+                .await
+                .is_ok_and(|payload| payload.get("code").and_then(Value::as_i64) == Some(0))
+            {
+                log.push(format!("成功兑换连登 {name} 档位"));
+            }
+        }
+    }
+
+    /// Draws every lottery chance the account holds.
+    async fn draw_lottery(
+        &self,
+        base: &str,
+        headers: &[(String, String)],
+        log: &mut Vec<String>,
+    ) -> u32 {
+        let summary_url = format!("{base}/activity/growth/lottery/summary");
+        let Ok(payload) = self.client.get_json(&summary_url, headers).await else {
+            return 0;
+        };
+        let chances = payload
+            .get("data")
+            .and_then(|data| data.get("chances"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut drawn = 0;
+        for _ in 0..chances {
+            let token = uuid::Uuid::new_v4().to_string();
+            let body =
+                serde_json::to_vec(&serde_json::json!({"client_token": token})).unwrap_or_default();
+            let url = format!("{base}/activity/growth/lottery/draw");
+            let Ok(payload) = self.client.post_json(&url, headers, Some(&body)).await else {
+                break;
+            };
+            if payload.get("code").and_then(Value::as_i64) == Some(0) {
+                drawn += 1;
+            } else {
+                break;
+            }
+        }
+        let _ = log;
+        drawn
+    }
+}
+
+/// Today's date in the local timezone, as `YYYY-MM-DD`.
+fn today_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_success_is_checked() {
+        assert_eq!(checkin_state(0, "ok"), CheckinState::Checked);
+        assert_eq!(checkin_state(10001, "ok"), CheckinState::Checked);
+    }
+
+    #[test]
+    fn an_already_marker_wins_over_the_code() {
+        assert_eq!(checkin_state(0, "今天已签到"), CheckinState::Already);
+        assert!(checkin_state(0, "今天已签到").counts());
+    }
+
+    #[test]
+    fn a_failure_containing_the_already_marker_is_still_a_failure() {
+        // "已签到" is a substring of "已签到天数不足", so the failure hint has to
+        // be checked first or this reads as a success.
+        assert_eq!(
+            checkin_state(0, "签到失败，已签到天数不足 7 天"),
+            CheckinState::Failed
+        );
+    }
+
+    #[test]
+    fn a_pending_marker_is_not_a_success() {
+        for hint in ["处理中", "请勿重复操作", "系统繁忙", "稍后再试"] {
+            let state = checkin_state(0, &format!("请求{hint}"));
+            assert_eq!(state, CheckinState::Pending, "{hint}");
+            assert!(!state.counts());
+        }
+    }
+
+    #[test]
+    fn a_failure_marker_is_not_a_success() {
+        assert_eq!(
+            checkin_state(0, "签到失败，已签到天数不足 7 天"),
+            CheckinState::Failed
+        );
+        assert!(!checkin_state(0, "签到失败").counts());
+    }
+
+    #[test]
+    fn an_unknown_code_is_a_failure() {
+        assert_eq!(checkin_state(400, "bad request"), CheckinState::Failed);
+    }
+
+    #[test]
+    fn only_checked_and_already_count() {
+        assert!(CheckinState::Checked.counts());
+        assert!(CheckinState::Already.counts());
+        assert!(!CheckinState::Pending.counts());
+        assert!(!CheckinState::Failed.counts());
+    }
+
+    #[test]
+    fn the_checkin_refuses_a_non_china_account() {
+        let Ok(client) = HttpClient::new() else {
+            return;
+        };
+        let checkin = Checkin::new(client);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|err| panic!("runtime: {err}"));
+        let mut account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "intl", "accessToken": "t",
+        }));
+        let outcome = runtime.block_on(checkin.run(&mut account));
+        match outcome {
+            Ok(outcome) => assert!(!outcome.ok),
+            Err(err) => panic!("{err}"),
+        }
+    }
+}

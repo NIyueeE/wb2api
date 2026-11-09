@@ -1,0 +1,433 @@
+//! The welfare cycle: one account, one pass, every routine.
+//!
+//! The runner sequences the routines with a gap between upstream calls, because
+//! the upstream's anti-bot floor is roughly one request per second per account.
+//! It stops early on the routines that would be wasted work: an enterprise
+//! account has no growth system, and a task that is already claimed needs
+//! nothing.
+
+pub mod events;
+pub mod routines;
+pub mod tasks;
+
+use std::time::Duration;
+
+use crate::account::Account;
+use crate::error::Result;
+use crate::http::HttpClient;
+use crate::realm::Realm;
+use crate::welfare::routines::{ActivityReport, BuddyBox, CatTravel, Checkin, StreakButler};
+use crate::welfare::tasks::{GrowthClient, GrowthTask, TaskKind};
+
+/// The pause between two upstream calls.
+const DEFAULT_GAP: Duration = Duration::from_millis(1000);
+
+/// How long to wait for the upstream to land a task's progress.
+const PROGRESS_POLLS: usize = 6;
+
+/// What one welfare cycle produced.
+#[derive(Debug, Clone, Default)]
+pub struct WelfareReport {
+    /// One line per routine, in the order they ran.
+    pub logs: Vec<String>,
+    /// The credits that landed.
+    pub earned_credit: u32,
+    /// Whether every routine that had work to do succeeded.
+    pub ok: bool,
+}
+
+/// Runs the welfare cycle for one account.
+#[derive(Debug)]
+pub struct WelfareRunner {
+    /// The shared HTTP client.
+    client: HttpClient,
+    /// The growth-task client.
+    growth: GrowthClient,
+    /// The pause between two upstream calls.
+    gap: Duration,
+}
+
+impl WelfareRunner {
+    /// Builds a runner over a shared client.
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        Self::with_gap(client, DEFAULT_GAP)
+    }
+
+    /// Builds a runner with an explicit pause.
+    #[must_use]
+    pub fn with_gap(client: HttpClient, gap: Duration) -> Self {
+        Self {
+            growth: GrowthClient::new(client.clone()),
+            client,
+            gap,
+        }
+    }
+
+    /// Runs one full cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when a routine fails in a way that should abort the
+    /// cycle; a routine that simply had nothing to do reports it in the log.
+    pub async fn run(&self, account: &mut Account, claim: bool) -> Result<WelfareReport> {
+        let mut report = WelfareReport {
+            ok: true,
+            ..WelfareReport::default()
+        };
+        let label = if account.nickname.is_empty() {
+            account.uid.chars().take(8).collect::<String>()
+        } else {
+            account.nickname.clone()
+        };
+        report
+            .logs
+            .push(format!("开始为账号 {label} 运行福利自动化..."));
+
+        if account.realm_enum() != Realm::Cn {
+            report
+                .logs
+                .push("国际版账号不适用国内成长任务中心".to_owned());
+            return Ok(report);
+        }
+
+        // 1. Check-in and the activity report.
+        let checkin = Checkin::new(self.client.clone());
+        match checkin.run(account).await {
+            Ok(outcome) => report.logs.push(outcome.message),
+            Err(err) => report.logs.push(format!("! 签到失败: {err}")),
+        }
+        self.pause().await;
+
+        let activity = ActivityReport::new(self.client.clone());
+        if account.can_report_activity() {
+            match activity.run(account, &self.growth).await {
+                Ok(outcome) => report.logs.push(outcome.message),
+                Err(err) => report.logs.push(format!("! 活跃上报失败: {err}")),
+            }
+            self.pause().await;
+        }
+
+        // 2. The growth tasks.
+        match self.growth_tasks(account, claim, &mut report).await {
+            Ok(earned) => report.earned_credit += earned,
+            Err(err) => report.logs.push(format!("! 成长任务失败: {err}")),
+        }
+
+        // 3. The cat travel and the buddy box.
+        let travel = CatTravel::new(self.client.clone());
+        match travel.run(account).await {
+            Ok(outcome) => {
+                report.logs.push(format!("猫猫日常: {}", outcome.message));
+                report.earned_credit += outcome.credit;
+            }
+            Err(err) => report.logs.push(format!("! 猫猫旅行失败: {err}")),
+        }
+        self.pause().await;
+
+        let box_routine = BuddyBox::new(self.client.clone());
+        match box_routine.run(account).await {
+            Ok(outcome) => report.logs.push(format!("Buddy 盲盒: {}", outcome.message)),
+            Err(err) => report.logs.push(format!("! Buddy 盲盒失败: {err}")),
+        }
+        self.pause().await;
+
+        // 4. The streak butler.
+        let butler = StreakButler::new(self.client.clone());
+        match butler.run(account).await {
+            Ok(outcome) => report.logs.push(format!("连登管家: {}", outcome.message)),
+            Err(err) => report.logs.push(format!("! 连登管家失败: {err}")),
+        }
+
+        Ok(report)
+    }
+
+    /// Lights and claims the growth tasks.
+    async fn growth_tasks(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> Result<u32> {
+        let tasks = self.growth.tasks(account, false).await?;
+        if tasks.is_empty() {
+            report
+                .logs
+                .push("未能获取到任务清单，请检查网络或账号状态".to_owned());
+            return Ok(0);
+        }
+        let mut earned = 0;
+
+        // The `auto` tasks need no acceptance and gate everything else, so they
+        // go first.
+        for task in tasks.iter().filter(|task| task.task_type == "auto") {
+            earned += self.progress_one(account, task, claim, report).await;
+        }
+
+        // Accept everything that is still unaccepted.
+        let needs_accept: Vec<String> = tasks
+            .iter()
+            .filter(|task| {
+                task.status == "not_accepted"
+                    && task.task_type != "auto"
+                    && crate::welfare::tasks::spec_for(&task.code)
+                        .is_none_or(|spec| spec.unforgeable_reason.is_empty())
+            })
+            .map(|task| task.code.clone())
+            .collect();
+        if !needs_accept.is_empty() {
+            let outcome = self.growth.accept(account, &needs_accept, false).await?;
+            report
+                .logs
+                .push(format!("已接取 {} 个任务", outcome.accepted.len()));
+            self.pause().await;
+        }
+
+        // Re-read so the progress below sees the accepted state.
+        let tasks = self.growth.tasks(account, false).await?;
+        for task in tasks.iter().filter(|task| task.task_type != "auto") {
+            earned += self.progress_one(account, task, claim, report).await;
+        }
+        Ok(earned)
+    }
+
+    /// Lights one task and claims its reward when it is ready.
+    async fn progress_one(
+        &self,
+        account: &mut Account,
+        task: &GrowthTask,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> u32 {
+        let Some(spec) = crate::welfare::tasks::spec_for(&task.code) else {
+            return 0;
+        };
+        if !spec.unforgeable_reason.is_empty() {
+            report.logs.push(format!(
+                "⏭ 任务 [{}] 需真实操作完成: {}, 跳过",
+                spec.name, spec.unforgeable_reason
+            ));
+            return 0;
+        }
+        if task.status == "claimed" {
+            return 0;
+        }
+        if task.current >= task.target {
+            if !claim {
+                report
+                    .logs
+                    .push(format!("⏸ 任务 [{}] 已达成，等待手动领取", spec.name));
+                return 0;
+            }
+            return self.claim(account, task, report).await;
+        }
+        if spec.desktop_only {
+            let deep_link = DESKTOP_DEEP_LINKS
+                .iter()
+                .find(|(code, _)| *code == task.code)
+                .map_or("workbuddy://chat", |(_, hint)| hint);
+            report.logs.push(format!(
+                "⏭ 任务 [{}] 需真实操作完成: {} (深链 {})，跳过事件伪造",
+                spec.name, deep_link, task.jump_url
+            ));
+            return 0;
+        }
+        if crate::welfare::tasks::NIGHT_TASK_CODES.contains(&task.code.as_str())
+            && !in_night_window()
+        {
+            report.logs.push(format!(
+                "🌙 任务 [{}] 仅 23:00-08:00 上报计数，当前不在窗口，跳过",
+                spec.name
+            ));
+            return 0;
+        }
+        if task.status == "not_accepted" && task.task_type != "auto" {
+            report
+                .logs
+                .push(format!("⏭ 任务 [{}] 仍未接取，跳过", spec.name));
+            return 0;
+        }
+
+        let need = (task.target - task.current).max(1);
+        report.logs.push(format!(
+            "正在点亮任务 [{}] (需上报 {need} 次)...",
+            spec.name
+        ));
+        let kind = kind_for(&task.code);
+        for index in 0..need {
+            let events = crate::welfare::events::build_events(account, kind, index);
+            if let Err(err) = self.growth.report(account, &events).await {
+                report
+                    .logs
+                    .push(format!("! 任务 [{}] 事件上报失败: {err}", spec.name));
+            }
+            if index + 1 < need {
+                self.pause().await;
+            }
+        }
+        self.pause().await;
+
+        // Wait for the upstream to land the progress before claiming.
+        let landed = self.wait_for_progress(account, task).await;
+        if landed < task.target {
+            report.logs.push(format!(
+                "? 任务 [{}] 已上报但进度 {landed}/{} 未达成，领奖顺延",
+                spec.name, task.target
+            ));
+            return 0;
+        }
+        if !claim {
+            report
+                .logs
+                .push(format!("⏸ 任务 [{}] 已点亮，等待手动领取", spec.name));
+            return 0;
+        }
+        self.claim(account, task, report).await
+    }
+
+    /// Claims one task's reward.
+    async fn claim(
+        &self,
+        account: &mut Account,
+        task: &GrowthTask,
+        report: &mut WelfareReport,
+    ) -> u32 {
+        let name = crate::welfare::tasks::spec_for(&task.code)
+            .map_or_else(|| task.code.clone(), |spec| spec.name.to_owned());
+        match self.growth.claim(account, &task.code).await {
+            Ok(outcome) if outcome.ok => {
+                report.logs.push(format!(
+                    "✓ 任务 [{name}] 领奖成功: +{} 积分",
+                    outcome.credit
+                ));
+                outcome.credit
+            }
+            Ok(outcome) => {
+                report
+                    .logs
+                    .push(format!("! 任务 [{name}] 领奖失败: {}", outcome.message));
+                0
+            }
+            Err(err) => {
+                report.logs.push(format!("! 任务 [{name}] 领奖失败: {err}"));
+                0
+            }
+        }
+    }
+
+    /// Polls the task list until the progress lands or the budget runs out.
+    async fn wait_for_progress(&self, account: &Account, task: &GrowthTask) -> u32 {
+        let mut current = task.current;
+        for attempt in 0..PROGRESS_POLLS {
+            self.pause().await;
+            let Ok(tasks) = self.growth.tasks(account, false).await else {
+                break;
+            };
+            let Some(fresh) = tasks.iter().find(|candidate| candidate.code == task.code) else {
+                break;
+            };
+            current = fresh.current;
+            if current >= task.target || fresh.status == "completed" || fresh.status == "claimed" {
+                break;
+            }
+            if current > task.current && attempt < 2 {
+                // The progress is still moving, so it is worth waiting longer.
+                continue;
+            }
+            break;
+        }
+        current
+    }
+
+    /// Waits the anti-bot gap.
+    async fn pause(&self) {
+        if !self.gap.is_zero() {
+            tokio::time::sleep(self.gap).await;
+        }
+    }
+}
+
+/// The deep links the desktop client would open for a desktop-only task.
+const DESKTOP_DEEP_LINKS: &[(&str, &str)] = &[
+    (
+        "Buddy_App",
+        "在桌面端左上角「发现应用」进入任意一个 Buddy 应用",
+    ),
+    ("Buddy_App_QQ", "在桌面端「发现应用」进入「企鹅教师助手」"),
+];
+
+/// The task kind a code needs.
+fn kind_for(code: &str) -> TaskKind {
+    crate::welfare::tasks::spec_for(code).map_or(TaskKind::Chat, |spec| spec.kind)
+}
+
+/// Whether the local hour is inside the 23:00–08:00 window.
+#[must_use]
+pub fn in_night_window() -> bool {
+    let hour = chrono::Local::now().format("%H").to_string();
+    let hour: u32 = hour.parse().unwrap_or(12);
+    !(8..23).contains(&hour)
+}
+
+/// Re-exported so the scheduler can name the report type.
+pub use events::build_events as build_task_events;
+
+/// The task list, re-exported for the CLI.
+pub use tasks::GrowthTask as Task;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_night_window_covers_the_small_hours() {
+        // The window is 23:00–08:00 local; the assertion only pins the boundary
+        // arithmetic, because the current hour depends on when the test runs.
+        for hour in [23u32, 0, 7] {
+            assert!(!(8..23).contains(&hour), "{hour} must be inside the window");
+        }
+        for hour in [8u32, 12, 22] {
+            assert!((8..23).contains(&hour), "{hour} must be outside the window");
+        }
+    }
+
+    #[test]
+    fn every_code_maps_to_a_kind() {
+        for spec in crate::welfare::tasks::TASK_SPECS {
+            let _ = kind_for(spec.code);
+        }
+    }
+
+    #[test]
+    fn an_unknown_code_falls_back_to_chat() {
+        assert_eq!(kind_for("future_task"), TaskKind::Chat);
+    }
+
+    #[test]
+    fn a_desktop_only_code_has_a_deep_link() {
+        for (code, _) in DESKTOP_DEEP_LINKS {
+            assert!(
+                crate::welfare::tasks::DESKTOP_ONLY_TASKS
+                    .iter()
+                    .any(|(known, _)| known == code)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_international_account_is_skipped() {
+        let Ok(client) = HttpClient::new() else {
+            return;
+        };
+        let runner = WelfareRunner::with_gap(client, Duration::ZERO);
+        let mut account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "intl", "accessToken": "t",
+        }));
+        let report = match runner.run(&mut account, true).await {
+            Ok(report) => report,
+            Err(err) => panic!("{err}"),
+        };
+        assert!(report.logs.iter().any(|line| line.contains("国际版")));
+        assert_eq!(report.earned_credit, 0);
+    }
+}

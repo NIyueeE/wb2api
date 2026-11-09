@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (login)
 
+- `welfare`: the daily cycle — check-in, activity report, growth tasks, cat
+  travel, buddy blind boxes and the streak butler — driven by a declarative task
+  catalogue and an event builder that rotates expert and team ids so progress
+  advances. Each routine swallows its own errors so one dead endpoint cannot
+  abort a cycle, and a desktop-only task is skipped honestly with its deep link
+  instead of being forged. `scheduler` runs the loop on configurable hour
+  windows, staggering accounts so a burst from one host never looks automated.
+
 - `api`: the HTTP router with `GET /v1/models`, `POST /v1/chat/completions` and
   `POST /v1/messages` plus `count_tokens`, streaming and non-streaming. The
   Anthropic translation table covers system prompts, tool use and tool results,
