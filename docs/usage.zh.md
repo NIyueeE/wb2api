@@ -316,6 +316,53 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 录的内置快照（27 个 id）应答，而不是回一个空列表，免得客户端以为"这个实例没有
 模型"直接放弃。实时抓取永远优先；快照是地板，不是天花板。
 
+### 每个模型花多少
+
+目录给每个模型发布一个积分倍率，形如 `x0.34 credits` 或 `x0.11` 这样的字符串。
+它跟着每一条 `/v1/models` 条目一起发：
+
+```bash
+curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models \
+  | grep -A2 deepseek-v4-flash
+```
+
+```json
+{"id":"deepseek-v4-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
+```
+
+三个键，而第三个要小心读：
+
+- `credits` 是上游自己的字符串，原样。如果它写的是解析不出来的东西——一个短语
+  而不是数字——你看到的就是那句话。
+- `creditMultiplier` 是那个字符串转成的数字，里面没有数字时是 `null`。
+- `isFree` 只在读到了数字时出现，而且只有明确的 `x0.00` 才为真。**目录什么都没
+  说的模型，根本没有 `isFree` 这个键**：未知的倍率不是零倍率，把它报成免费会低
+  估在它上面一个请求的花费。
+
+这是目录的标价，不是实测。它说的是上游对每个模型收多少，不是某个请求实际花了多
+少——那个数字在上游返回的用量行上，而网关不记这个账。
+
+想看此刻的倍率，而不是五分钟缓存最后一次见到的样子：
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
+```
+
+```json
+{"realm":"cn","source":"remote","fetchedAt":1794278917000,
+ "models":[{"id":"glm-5.3","credits":"x0.34 credits","creditMultiplier":0.34,
+            "isFree":false}],
+ "counts":{"models":27,"priced":19,"free":0}}
+```
+
+`source` 说明答案从哪来——上游答了就是 `remote`，没答、由冷启动快照顶上的就是
+`bundled`。内置快照不带倍率，所以由它应答的网关上每个模型都是未标价；这是诚实的
+答案，不是该靠猜测填上的空缺。`counts` 把三种情况汇总，面板不用遍历列表就能显示
+"27 个模型里 19 个有标价"。
+
+倍率变化对 `/v1/models` 生效要等 `WB_MODELS_CACHE_TTL_SECS`；`/admin/models` 立即
+抓，而且因为目录是共享的，它会把新鲜答案留在公共路由读的那份缓存里。
+
 `GET /admin/config` 报告这个进程解析出来的设置，密钥只给个数不给值：
 
 ```json

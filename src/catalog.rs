@@ -41,6 +41,65 @@ pub struct ModelEntry {
     pub context_length: Option<i64>,
     /// The maximum output tokens, when known.
     pub max_output_tokens: Option<i64>,
+    /// The credit multiplier the catalogue publishes, when it publishes one.
+    pub credits: Option<CreditRate>,
+}
+
+/// One model's credit multiplier, as the catalogue publishes it.
+///
+/// The upstream spells it as a string — `x0.34 credits`, `x0.11`, `x0.00` — and
+/// the spelling is the data: a value that does not carry a number is kept as
+/// "published but unreadable" rather than being dropped, because an operator
+/// looking at a rate column wants to see the upstream's own words.
+#[derive(Debug, Clone)]
+pub struct CreditRate {
+    /// The upstream's string, verbatim.
+    pub raw: String,
+    /// The multiplier as a number, when the string carries one.
+    pub multiplier: Option<f64>,
+}
+
+impl CreditRate {
+    /// Reads one catalogue value.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            raw: trimmed.to_owned(),
+            multiplier: parse_multiplier(trimmed),
+        })
+    }
+
+    /// Whether the catalogue prices this model as free.
+    ///
+    /// Only an explicit zero counts. An absent or unreadable value is unknown,
+    /// not free — reporting an unknown model as free would understate what a
+    /// request on it costs.
+    #[must_use]
+    pub fn is_free(&self) -> bool {
+        self.multiplier == Some(0.0)
+    }
+}
+
+/// Reads the number out of a catalogue rate string.
+///
+/// The catalogue spells it `x0.34 credits`; a leading `x`, `*` or `×` is a
+/// decoration rather than part of the value, and everything from the first
+/// character that cannot belong to a number is the unit.
+fn parse_multiplier(raw: &str) -> Option<f64> {
+    let text = raw.trim().to_ascii_lowercase();
+    let digits = text.trim_start_matches(['x', '*', '×']);
+    let end = digits
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(digits.len());
+    let number = &digits[..end];
+    if number.is_empty() || number == "." {
+        return None;
+    }
+    number.parse().ok()
 }
 
 impl ModelEntry {
@@ -112,6 +171,20 @@ impl ModelEntry {
             item.insert("max_output_tokens".to_owned(), Value::from(output));
             item.insert("max_completion_tokens".to_owned(), Value::from(output));
         }
+        // The rate is the catalogue's own figure, so it is published under the
+        // upstream's spelling as well as as a number. A model the catalogue
+        // prices at nothing is flagged; a model it says nothing about is not
+        // reported as free, because an unknown rate is not a zero one.
+        if let Some(rate) = &self.credits {
+            item.insert("credits".to_owned(), Value::String(rate.raw.clone()));
+            item.insert(
+                "creditMultiplier".to_owned(),
+                rate.multiplier.map_or(Value::Null, Value::from),
+            );
+            if rate.multiplier.is_some() {
+                item.insert("isFree".to_owned(), Value::Bool(rate.is_free()));
+            }
+        }
         Value::Object(item)
     }
 }
@@ -119,8 +192,11 @@ impl ModelEntry {
 /// A cached catalogue for one region.
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    /// When the catalogue was fetched.
+    /// When the catalogue was fetched, as a monotonic instant.
     at: Instant,
+    /// When it was fetched, in epoch milliseconds, for a reader that has to
+    /// show an age.
+    fetched_at: i64,
     /// The entries.
     entries: Vec<ModelEntry>,
     /// Where the entries came from.
@@ -144,18 +220,23 @@ impl ModelCatalog {
     pub async fn load(settings: &Settings) -> Result<Self> {
         let catalog = Self::default();
         let realm = Realm::default();
-        catalog.refresh(settings, realm).await?;
+        catalog.refresh(settings, realm, false).await?;
         Ok(catalog)
     }
 
     /// Refreshes one region's cache.
-    async fn refresh(&self, settings: &Settings, realm: Realm) -> Result<()> {
+    ///
+    /// `force` ignores the age of what is cached, which is what an operator
+    /// asking for the rates *now* wants: a five-minute-old catalogue is a
+    /// reasonable answer for a model list and a wrong one for "did the rate
+    /// just change".
+    async fn refresh(&self, settings: &Settings, realm: Realm, force: bool) -> Result<()> {
         let cached = self
             .cache
             .lock()
             .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
             .get(&realm)
-            .filter(|entry| entry.at.elapsed() < TTL)
+            .filter(|entry| !force && entry.at.elapsed() < TTL)
             .cloned();
         if cached.is_some() {
             return Ok(());
@@ -170,6 +251,7 @@ impl ModelCatalog {
                 realm,
                 CacheEntry {
                     at: Instant::now(),
+                    fetched_at: now_millis(),
                     entries,
                     source,
                 },
@@ -184,13 +266,45 @@ impl ModelCatalog {
     ///
     /// Returns an error when the cache lock is poisoned.
     pub async fn entries(&self, settings: &Settings, realm: Realm) -> Result<Vec<ModelEntry>> {
-        self.refresh(settings, realm).await?;
+        self.refresh(settings, realm, false).await?;
         self.cache
             .lock()
             .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
             .get(&realm)
             .map(|entry| entry.entries.clone())
             .ok_or_else(|| Error::Store("the catalogue cache is empty".to_owned()))
+    }
+
+    /// The entries of one region, fetched again even when the cache is fresh.
+    ///
+    /// This is the "what is the rate *now*" read: the cached answer may be five
+    /// minutes old, which is fine for a model list and wrong for a number an
+    /// operator is about to act on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cache lock is poisoned.
+    pub async fn entries_fresh(
+        &self,
+        settings: &Settings,
+        realm: Realm,
+    ) -> Result<Vec<ModelEntry>> {
+        self.refresh(settings, realm, true).await?;
+        self.entries(settings, realm).await
+    }
+
+    /// Where the current entries came from, and when they were fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cache lock is poisoned.
+    pub fn provenance(&self, realm: Realm) -> Result<(&'static str, i64)> {
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
+            .get(&realm)
+            .map_or(("none", 0), |entry| (entry.source, entry.fetched_at)))
     }
 
     /// The entries as `/v1/models` data.
@@ -419,6 +533,10 @@ fn entry_from(id: &str, meta: &Value) -> ModelEntry {
             .unwrap_or(false),
         context_length: meta.get("maxInputTokens").and_then(Value::as_i64),
         max_output_tokens: meta.get("maxOutputTokens").and_then(Value::as_i64),
+        // The rate is a string on the catalogue, not a number: `x0.34 credits`.
+        // It is kept verbatim and parsed alongside, so a value the parser cannot
+        // read is still shown to the operator in the upstream's own words.
+        credits: CreditRate::parse(&text(meta, "credits")),
     }
 }
 
@@ -450,6 +568,10 @@ pub fn bundled(realm: Realm) -> Vec<ModelEntry> {
                 reasoning: *reasoning,
                 context_length: None,
                 max_output_tokens: None,
+                // The bundled snapshot is a fallback for a cold start, and it
+                // carries no rates: a model whose rate is unknown is reported as
+                // unknown rather than as free.
+                credits: None,
             })
             .collect(),
     }
@@ -509,6 +631,13 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Current Unix time in milliseconds.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]
@@ -575,6 +704,158 @@ mod tests {
         assert!(enabled.vision);
     }
 
+    /// A catalogue with one seeded entry, as a fetch would have left it.
+    fn seeded() -> ModelCatalog {
+        let catalog = ModelCatalog::default();
+        let realm = Realm::Cn;
+        let mut cache = catalog
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            realm,
+            CacheEntry {
+                at: Instant::now(),
+                fetched_at: now_millis(),
+                entries: vec![ModelEntry {
+                    id: "marker".to_owned(),
+                    name: "Marker".to_owned(),
+                    description: String::new(),
+                    vision: false,
+                    tool_calls: false,
+                    reasoning: false,
+                    context_length: None,
+                    max_output_tokens: None,
+                    credits: None,
+                }],
+                source: "seeded",
+            },
+        );
+        drop(cache);
+        catalog
+    }
+
+    /// Settings whose accounts directory does not exist, so no upstream call can
+    /// be made from a test.
+    fn offline() -> Settings {
+        Settings {
+            accounts_dir: std::path::PathBuf::from("/nonexistent-wb2api-catalog-test"),
+            ..Settings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_entry_is_not_refetched() {
+        // The cache only means something if a second read inside the TTL does
+        // not spend an upstream call. The seeded entry survives, which it would
+        // not if the age were ignored.
+        let catalog = seeded();
+        let realm = Realm::Cn;
+        let entries = catalog.entries(&offline(), realm).await.unwrap_or_default();
+        assert_eq!(entries.len(), 1, "the seeded entry was replaced");
+        assert_eq!(entries[0].id, "marker");
+        let (source, _) = catalog.provenance(realm).unwrap_or(("none", 0));
+        assert_eq!(source, "seeded");
+    }
+
+    #[tokio::test]
+    async fn a_forced_read_replaces_a_fresh_entry() {
+        // The upstream is unreachable here, so the bundled snapshot is what
+        // answers — which is still proof the cached entry was discarded.
+        let catalog = seeded();
+        let realm = Realm::Cn;
+        let entries = catalog
+            .entries_fresh(&offline(), realm)
+            .await
+            .unwrap_or_default();
+        assert!(
+            entries.iter().all(|entry| entry.id != "marker"),
+            "the forced read kept the cached entry"
+        );
+        let (source, _) = catalog.provenance(realm).unwrap_or(("none", 0));
+        assert_eq!(source, "bundled");
+    }
+
+    #[test]
+    fn a_catalogue_rate_is_kept_verbatim_and_parsed() {
+        let rate = CreditRate::parse("x0.34 credits").unwrap_or_else(|| panic!("a rate"));
+        assert_eq!(rate.raw, "x0.34 credits");
+        assert_eq!(rate.multiplier, Some(0.34));
+        assert!(!rate.is_free());
+    }
+
+    #[test]
+    fn the_spellings_the_catalogue_uses_all_read_as_numbers() {
+        for (text, expected) in [
+            ("x0.11", Some(0.11)),
+            ("x0.00", Some(0.0)),
+            (" x0.59 credits ", Some(0.59)),
+            ("0.34 credits", Some(0.34)),
+            ("×1.5", Some(1.5)),
+        ] {
+            let rate = CreditRate::parse(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(rate.multiplier, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_rate_is_absent_rather_than_zero() {
+        assert!(CreditRate::parse("").is_none());
+        assert!(CreditRate::parse("   ").is_none());
+    }
+
+    #[test]
+    fn a_rate_without_a_number_is_published_as_it_stands() {
+        let rate = CreditRate::parse("按量付费").unwrap_or_else(|| panic!("kept"));
+        assert_eq!(rate.raw, "按量付费");
+        assert_eq!(rate.multiplier, None);
+        // Unreadable is not free: only an explicit zero is.
+        assert!(!rate.is_free());
+    }
+
+    #[test]
+    fn a_zero_rate_is_the_only_free_one() {
+        let free = CreditRate::parse("x0.00").unwrap_or_else(|| panic!("a rate"));
+        assert!(free.is_free());
+        let dear = CreditRate::parse("x0.01").unwrap_or_else(|| panic!("a rate"));
+        assert!(!dear.is_free());
+    }
+
+    #[test]
+    fn a_remote_entry_keeps_its_rate() {
+        let entry = entry_from("m", &serde_json::json!({"credits": "x0.34 credits"}));
+        let rate = entry.credits.unwrap_or_else(|| panic!("a rate"));
+        assert_eq!(rate.raw, "x0.34 credits");
+        assert_eq!(rate.multiplier, Some(0.34));
+    }
+
+    #[test]
+    fn a_bundled_entry_has_no_rate_to_report() {
+        // The bundled snapshot is a cold-start fallback and carries no rates;
+        // a model with an unknown rate must not be reported as free.
+        for entry in bundled(Realm::Cn) {
+            assert!(entry.credits.is_none(), "{} has a rate", entry.id);
+        }
+    }
+
+    #[test]
+    fn the_answer_publishes_the_rate_under_both_spellings() {
+        let mut entry = entry_from("m", &serde_json::json!({"credits": "x0.34 credits"}));
+        entry.id = "m".to_owned();
+        let json = entry.to_json(0);
+        assert_eq!(json["credits"], "x0.34 credits");
+        assert_eq!(json["creditMultiplier"], 0.34);
+        assert_eq!(json["isFree"], false);
+    }
+
+    #[test]
+    fn an_entry_without_a_rate_says_nothing_about_its_price() {
+        let json = entry_from("m", &serde_json::json!({})).to_json(0);
+        assert!(json.get("credits").is_none(), "{json}");
+        assert!(json.get("creditMultiplier").is_none(), "{json}");
+        assert!(json.get("isFree").is_none(), "{json}");
+    }
+
     #[test]
     fn an_entry_carries_every_capability_spelling() {
         let entry = ModelEntry {
@@ -586,6 +867,7 @@ mod tests {
             reasoning: false,
             context_length: Some(128_000),
             max_output_tokens: Some(4096),
+            credits: None,
         };
         let json = entry.to_json(1);
         assert_eq!(json["id"], "m");

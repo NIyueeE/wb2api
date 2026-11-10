@@ -1673,3 +1673,38 @@ async fn an_admin_call_is_counted_under_its_own_family() {
     // A family with no traffic has no row, rather than a row of zeros.
     assert!(parsed["routes"].get("chat").is_none(), "{parsed}");
 }
+
+// ---------------------------------------------------------------------------
+// The admin catalogue view: where the model list came from, and what it costs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_admin_models_route_needs_admin_credentials() {
+    let (status, _) = get(admin_app("models-denied"), "/admin/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_admin_models_route_reports_its_provenance() {
+    // The test's upstream is unreachable, so the bundled snapshot answers — and
+    // the route has to say so rather than presenting the fallback as the truth.
+    let (status, body) = get(admin_app("models-source"), "/admin/models", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["source"], "bundled");
+    assert_eq!(parsed["realm"], "cn");
+    assert!(
+        parsed["fetchedAt"].as_i64().unwrap_or_default() > 0,
+        "{body}"
+    );
+    let data = parsed["models"].as_array().map_or(&[][..], Vec::as_slice);
+    assert!(!data.is_empty(), "the bundled snapshot must be advertised");
+    // The bundled snapshot carries no rates, and a model with an unknown rate is
+    // reported as unknown — never as free.
+    assert_eq!(parsed["counts"]["priced"], 0);
+    assert_eq!(parsed["counts"]["free"], 0);
+    for entry in data {
+        assert!(entry.get("credits").is_none(), "{entry}");
+        assert!(entry.get("isFree").is_none(), "{entry}");
+    }
+}

@@ -133,6 +133,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worked example per route family, the queue's round-robin / failover / cooldown
   rules, the welfare windows, and a troubleshooting table keyed on the errors the
   gateway actually emits.
+- `GET /admin/models` and the credit multiplier on every `/v1/models` entry.
+  The catalogue publishes a rate per model as a string — `x0.34 credits`,
+  `x0.11` — and it now rides along on the public entries as `credits` (the
+  upstream's own words), `creditMultiplier` (that string as a number) and
+  `isFree` (true only for an explicit `x0.00`). A model the catalogue says
+  nothing about has no `isFree` key at all: an unknown rate is not a zero rate,
+  and calling it free would understate what a request on it costs. The bundled
+  cold-start snapshot carries no rates, so a gateway answering from it reports
+  every model as unpriced rather than filling the gap with invented numbers.
+  `GET /admin/models` answers the operator's version of the same question —
+  "did it just change" — by ignoring the cache's age and reporting where the
+  answer came from (`remote` or `bundled`), when it was fetched, and how many
+  models are priced. This is the catalogue's figure, not a measurement: it says
+  what the upstream charges per model, not what a given request cost.
+- **The model catalogue is shared, so its cache is real.** It used to be built
+  per request, which meant every `/v1/models` spent an upstream call: a
+  catalogue constructed for one answer starts with an empty cache, so its TTL
+  could only ever apply inside that request's lifetime. That is both a waste and
+  a fingerprint — a client polling the model list looks like a scanner. The
+  catalogue now lives in `AppState`, `WB_MODELS_CACHE_TTL_SECS` governs it for
+  real, and the forced refresh `/admin/models` performs leaves the fresh answer
+  in the cache the public route reads.
 - `GET /admin/stats`: the since-start counters, so a panel can answer "is it
   working?" without reading a log. Requests and failures per route family
   (`chat`, `messages`, `responses`, `models`, `admin`, `health`, `other`), tokens

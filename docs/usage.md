@@ -338,6 +338,59 @@ from:
 }
 ```
 
+### What each model costs
+
+The catalogue publishes a credit multiplier per model, as a string like
+`x0.34 credits` or `x0.11`. It rides along on every `/v1/models` entry:
+
+```bash
+curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models \
+  | grep -A2 deepseek-v4-flash
+```
+
+```json
+{"id":"deepseek-v4-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
+```
+
+Three keys, and the third one is the one to read carefully:
+
+- `credits` is the upstream's own string, verbatim. If it says something the
+  parser cannot read — a phrase rather than a number — that is what you see.
+- `creditMultiplier` is that string as a number, or `null` when it carries none.
+- `isFree` appears only when a number was read, and is true only for an explicit
+  `x0.00`. **A model the catalogue says nothing about has no `isFree` key at
+  all**: an unknown rate is not a zero rate, and reporting it as free would
+  understate what a request on it costs.
+
+This is the catalogue's figure, not a measurement. It says what the upstream
+*charges* per model, not what a given request cost — that number is on the usage
+row the upstream returns, and the gateway keeps no ledger of them.
+
+To see the rates as they are *now*, rather than as the five-minute cache last
+saw them:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
+```
+
+```json
+{"realm":"cn","source":"remote","fetchedAt":1794278917000,
+ "models":[{"id":"glm-5.3","credits":"x0.34 credits","creditMultiplier":0.34,
+            "isFree":false}],
+ "counts":{"models":27,"priced":19,"free":0}}
+```
+
+`source` says where the answer came from — `remote` when the upstream answered,
+`bundled` when it did not and the cold-start snapshot is serving instead. The
+bundled snapshot carries no rates, so a gateway answering from it reports every
+model as unpriced; that is the honest answer, not a gap to fill with guesses.
+`counts` totals the three cases so a panel can show "19 of 27 models priced"
+without walking the list.
+
+A rate change takes effect for `/v1/models` within `WB_MODELS_CACHE_TTL_SECS`;
+`/admin/models` fetches immediately and, because the catalogue is shared, leaves
+the fresh answer in the cache the public route reads.
+
 `/v1/models` has no standard for capabilities, so the flags are emitted under
 every spelling the common clients read (`capabilities`, `abilities`,
 `supports_*`, `input_modalities`, …).

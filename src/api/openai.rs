@@ -11,7 +11,6 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::session;
 use crate::api::{ApiError, AppState, authorized};
-use crate::catalog::ModelCatalog;
 use crate::error::Error;
 use crate::realm::Realm;
 use crate::upstream::{ChatRequest, ChatStream};
@@ -26,11 +25,9 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
             .into_response();
     }
     let realm = Realm::default();
-    let catalog = match ModelCatalog::load(&state.settings).await {
-        Ok(catalog) => catalog,
-        Err(err) => return ApiError::openai(err).into_response(),
-    };
-    let data = match catalog.entries_json(&state.settings, realm).await {
+    // The shared catalogue is what makes the cache real: a catalogue built for
+    // this answer would have an empty cache, and the TTL would never apply.
+    let data = match state.catalog.entries_json(&state.settings, realm).await {
         Ok(data) => data,
         Err(err) => return ApiError::openai(err).into_response(),
     };

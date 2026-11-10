@@ -48,7 +48,7 @@ into what the client asked for.
 | `credits` | the credit balance, its packages and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
-| `catalog` | the model catalogue behind `GET /v1/models` |
+| `catalog` | the model catalogue behind `GET /v1/models`, cached per region |
 | `upstream` | the chat channel: body building, failover, SSE folding |
 | `api` | the router, the shared state, the client-facing error mapping |
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
@@ -56,6 +56,7 @@ into what the client asked for.
 | `api::credits` | the credit routes: the pool balance and one account's packages |
 | `api::logs` | the log routes: a bounded tail and a live stream of it |
 | `api::stats` | the counter middleware and the stats route |
+| `api::models` | the operator's catalogue view: provenance and rates |
 | `api::cors` | the browser origin policy, applied to every route |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `stats` | the since-start request, token and account counters |
@@ -109,6 +110,29 @@ wrong.
 Every table is bounded at 256 keys. A client chooses the model id it sends, so
 an unbounded per-model map is a memory leak with a friendly name; past the bound
 a new key is not admitted and the request is still counted in the totals.
+
+## The catalogue is shared, and that is what makes its cache real
+
+[`catalog::ModelCatalog`] lives in [`api::AppState`] rather than being built per
+request. A catalogue constructed for each answer starts with an empty cache, so
+its TTL could only ever apply inside one request's lifetime and every
+`/v1/models` would spend an upstream call — which is both a waste and a
+fingerprint, since a client that polls the model list would look like a scanner.
+The shared instance is what `WB_MODELS_CACHE_TTL_SECS` actually governs.
+
+Two reads sit on top of it. [`api::openai::models`] takes the cached answer,
+which is the right trade for a client that asks once at startup.
+[`api::models`] ignores the age, because an operator looking at a rate column is
+asking "did it just change" and a five-minute-old number is the wrong answer to
+that. Both go through the same instance, so a forced refresh leaves the fresh
+answer where the public route will find it.
+
+The rates themselves are the upstream's own figure and nothing else. A model the
+catalogue says nothing about is reported as unpriced, never as free: an unknown
+rate is not a zero rate, and calling it free would understate what a request on
+that model costs. The bundled snapshot carries no rates at all, so a gateway
+answering from it reports every model as unpriced — the honest answer, rather
+than a table of invented numbers.
 
 ## Extension points
 

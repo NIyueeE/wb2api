@@ -31,6 +31,7 @@
 | `src/api/credits.rs` | 积分路由 |
 | `src/api/logs.rs` | 日志路由：尾行与实时流 |
 | `src/api/stats.rs` | 计数器中间件与统计路由 |
+| `src/api/models.rs` | 运维视角的目录：来源与倍率 |
 | `src/api/cors.rs` | 浏览器来源策略 |
 | `src/observe.rs` | 日志环，以及喂它的 `tracing` layer |
 | `src/stats.rs` | 自启动以来的计数器及其用量解析 |

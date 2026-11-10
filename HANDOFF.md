@@ -177,6 +177,16 @@ something the next session needs to know.
   credit sweep is only visible if it is logged — so those were moved to the
   place where they happen (`welfare::run_account`, the admin handlers) rather
   than left to the scheduler, which was the only caller that logged them.
+- **The rate column is the catalogue's figure, and the gateway invents none of
+  it.** `credits` arrives as a string from `/v3/config` and is published verbatim
+  plus a parsed number. A model the catalogue says nothing about gets no `isFree`
+  key, because an unknown rate is not a zero rate and reporting it as free would
+  understate what a request on it costs. The bundled cold-start snapshot carries
+  no rates at all, so a gateway answering from it reports every model as
+  unpriced — which is the honest answer, and also the likely one until someone
+  confirms the China region populates the field at all. What the field does
+  *not* say is what a request cost: that is the usage row's own number, and the
+  gateway keeps no ledger of them.
 - **CORS is a configured allowlist, and the default is "off".** A gateway with
   no panel configured answers cross-origin requests exactly as it did before the
   policy existed, so adding the layer cannot widen a deployment's surface on its

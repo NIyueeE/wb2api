@@ -42,11 +42,11 @@ What the crate does:
 - **Operator routes** — `/admin/*` manages the pool live: import, list,
   enable/disable, retire and refresh accounts without restarting the process,
   behind a password that the first start mints and prints once.
-- **Observable** — the credit balance and its packages, the gateway's own log,
-  and its since-start counters, all readable over HTTP (`/admin/credits`,
-  `/admin/logs`, `/admin/stats` and a live `/admin/logs/stream`), with an origin
-  policy so a browser panel on another origin can call the gateway
-  (`WB_CORS_ORIGINS`).
+- **Observable** — the credit balance and its packages, each model's credit
+  multiplier, the gateway's own log and its since-start counters, all readable
+  over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
+  and a live `/admin/logs/stream`), with an origin policy so a browser panel on
+  another origin can call the gateway (`WB_CORS_ORIGINS`).
 
 ## Features
 

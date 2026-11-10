@@ -12,6 +12,7 @@ pub mod claude;
 pub mod cors;
 pub mod credits;
 pub mod logs;
+pub mod models;
 pub mod openai;
 pub mod responses;
 pub mod session;
@@ -59,6 +60,8 @@ pub struct AppState {
     pub logs: crate::observe::LogRing,
     /// The since-start counters the stats route serves.
     pub stats: Arc<crate::stats::Stats>,
+    /// The model catalogue, shared so its cache is worth having.
+    pub catalog: Arc<crate::catalog::ModelCatalog>,
 }
 
 impl AppState {
@@ -121,6 +124,18 @@ impl AppState {
         self
     }
 
+    /// Replaces the model catalogue this state serves.
+    ///
+    /// It is shared rather than built per request, because a catalogue that is
+    /// constructed for each answer has a cache nothing can hit: the TTL would
+    /// only ever apply inside one request's lifetime, and every `/v1/models`
+    /// would spend an upstream call.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Arc<crate::catalog::ModelCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
     /// Builds the shared pieces every constructor needs.
     fn assemble(
         settings: Arc<Settings>,
@@ -150,6 +165,7 @@ impl AppState {
             login_limiter: Arc::new(LoginLimiter::default()),
             logs: crate::observe::LogRing::new(),
             stats: Arc::new(crate::stats::Stats::new()),
+            catalog: Arc::new(crate::catalog::ModelCatalog::default()),
         }
     }
 }
@@ -273,7 +289,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/credits/{uid}", get(credits::detail))
         .route("/admin/logs", get(logs::recent))
         .route("/admin/logs/stream", get(logs::stream))
-        .route("/admin/stats", get(stats::snapshot));
+        .route("/admin/stats", get(stats::snapshot))
+        .route("/admin/models", get(models::models));
     // The browser policy wraps every route, so a preflight for any path above
     // is answered before that route's own method set is consulted. The counters
     // wrap it in turn, so a preflight is counted as the request it is.
