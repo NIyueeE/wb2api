@@ -79,6 +79,7 @@ pub async fn chat_completions(
             stream,
             model,
             std::sync::Arc::clone(&state.stats),
+            std::sync::Arc::clone(&state.quotas),
         ))
         .into_response();
     }
@@ -87,6 +88,7 @@ pub async fn chat_completions(
             if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
                 state.stats.note_usage(&model, &uid, prompt, completion);
             }
+            super::stats::note_quota_value(&state.quotas, &uid, &folded);
             Json(folded).into_response()
         }
         Err(err) => ApiError::openai(err).into_response(),
@@ -118,6 +120,7 @@ fn chat_frames(
     stream: ChatStream,
     model: String,
     stats: std::sync::Arc<crate::stats::Stats>,
+    quotas: std::sync::Arc<crate::throttle::Quotas>,
 ) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(FRAME_BUFFER);
@@ -132,6 +135,7 @@ fn chat_frames(
             };
             for frame in converter.feed(&chunk) {
                 super::stats::note_frame(&stats, &model, &uid, &frame.data);
+                super::stats::note_quota(&quotas, &uid, &frame.data);
                 if tx.send(Ok(sse_event(frame))).await.is_err() {
                     return;
                 }
@@ -139,6 +143,7 @@ fn chat_frames(
         }
         for frame in converter.finish() {
             super::stats::note_frame(&stats, &model, &uid, &frame.data);
+            super::stats::note_quota(&quotas, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }

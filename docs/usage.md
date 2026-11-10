@@ -689,6 +689,35 @@ The state is deliberately not persisted: a window is minutes long, so a restart
 losing it costs one wasted request at worst, and writing a file on every rate
 limit would spend a disk write on information that expires on its own.
 
+### What the upstream says about a model's quota
+
+Every answer carries a `quota` block naming the share of the window's allowance
+already spent and the instant it comes back — the one rate-limit signal that
+costs nothing to have, because it rides along on a response that was happening
+anyway:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/quotas
+```
+
+```json
+{"count":2,"full":0,"data":[
+ {"uid":"demo-uid-0001","model":"glm-5.3","percent":0.0,
+  "resetAt":1794312646,"resetIso":"2026-11-10 12:10:46","secondsLeft":17146,
+  "full":false,"seenAt":1794295498}]}
+```
+
+Each model has its own window: two models called minutes apart reported reset
+instants hours apart. Dispatch reads this before it leases an account, and a
+window the upstream has declared **full** is treated as the refusal it is — the
+model is not tried until the window resets, and the client gets a `429` with a
+`Retry-After` naming that instant. A window that is merely *high* is not acted
+on: the upstream has not said the model is unavailable, and refusing a request it
+would have served would be this gateway inventing a limit.
+
+A model the upstream has never described a window for is absent rather than
+zero — an unknown share is not an empty one.
+
 Requests carry a session key: the `x-session-id` / `x-conversation-id` headers,
 the payload's `session_id` / `conversation_id`, or — when the client sends
 nothing — one derived from the conversation's opening messages. That key becomes

@@ -1939,3 +1939,25 @@ async fn the_balance_summary_names_no_account() {
     assert!(parsed.get("rows").is_none(), "{body}");
     assert!(!body.contains("seeded"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// The quota windows: the rate-limit signal that costs nothing.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_quotas_route_needs_admin_credentials() {
+    let (status, _) = get(admin_app("quota-denied"), "/admin/quotas", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_quiet_registry_lists_no_windows() {
+    // An unknown window is absent, not zero: a share the upstream never reported
+    // is not an empty one.
+    let (status, body) = get(admin_app("quota-empty"), "/admin/quotas", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["count"], 0);
+    assert_eq!(parsed["full"], 0);
+    assert_eq!(parsed["data"].as_array().map_or(0, Vec::len), 0);
+}

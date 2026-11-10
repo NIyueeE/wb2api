@@ -122,6 +122,8 @@ pub struct WorkBuddyChannel {
     slot_wait: Duration,
     /// The per-account, per-model cooldowns the upstream's rate limits create.
     throttles: Arc<crate::throttle::Throttles>,
+    /// The quota windows the upstream reports on every answer.
+    quotas: Arc<crate::throttle::Quotas>,
 }
 
 impl WorkBuddyChannel {
@@ -139,6 +141,7 @@ impl WorkBuddyChannel {
             client,
             slot_wait,
             throttles: Arc::new(crate::throttle::Throttles::default()),
+            quotas: Arc::new(crate::throttle::Quotas::default()),
         }
     }
 
@@ -151,6 +154,22 @@ impl WorkBuddyChannel {
     pub fn with_throttles(mut self, throttles: Arc<crate::throttle::Throttles>) -> Self {
         self.throttles = throttles;
         self
+    }
+
+    /// Shares the quota registry with the caller.
+    ///
+    /// The same registry the dispatcher consults, so a panel reads what dispatch
+    /// is acting on rather than a copy of it.
+    #[must_use]
+    pub fn with_quotas(mut self, quotas: Arc<crate::throttle::Quotas>) -> Self {
+        self.quotas = quotas;
+        self
+    }
+
+    /// The quota registry this channel records into.
+    #[must_use]
+    pub fn quotas(&self) -> &Arc<crate::throttle::Quotas> {
+        &self.quotas
     }
 
     /// The throttle registry this channel records into.
@@ -218,6 +237,48 @@ impl WorkBuddyChannel {
             .map_err(|err| map_send_error(&err))
     }
 
+    /// Whether this model is already known to be unservable, before a lease.
+    ///
+    /// Two signals, both consulted before anything is spent. A full quota window
+    /// is the same statement as a refusal, arrived at for free: the usage block
+    /// names the share spent and the instant it resets, and only a *full* window
+    /// counts — a high one is not the upstream saying the model is unavailable,
+    /// and refusing a request it would have served would be this gateway
+    /// inventing a limit. A model cooldown is the same fact learned the
+    /// expensive way.
+    ///
+    /// `Ok(None)` means at least one account can serve the model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pool cannot be read.
+    fn already_limited(&self, realm: Realm, model: &str) -> Result<Option<Error>> {
+        let candidates = self.pool.candidates(realm)?;
+        let uids: Vec<String> = candidates
+            .iter()
+            .map(|account| account.uid.clone())
+            .collect();
+        if let Some(wait) = self.quotas.exhausted_any(&uids, model) {
+            return Ok(Some(Error::RateLimited {
+                message: format!(
+                    "{model} has spent its quota window; it resets in {}s",
+                    wait.as_secs().max(1)
+                ),
+                wait: wait.as_secs().max(1),
+            }));
+        }
+        if let Some(wait) = self.throttles.shortest(&uids, model) {
+            return Ok(Some(Error::RateLimited {
+                message: format!(
+                    "every {realm} account is cooling {model}; retry in {}s",
+                    wait.as_secs().max(1)
+                ),
+                wait: wait.as_secs().max(1),
+            }));
+        }
+        Ok(None)
+    }
+
     /// The body of [`ChatChannel::chat`], boxed by the trait method.
     async fn chat_inner(&self, request: &ChatRequest) -> Result<ChatStream> {
         let realm = request.realm.unwrap_or_default();
@@ -230,21 +291,12 @@ impl WorkBuddyChannel {
         let mut last_error: Option<Error> = None;
 
         // Before anything is leased: if every account that can serve this realm
-        // is already cooling this model, no account can serve the request, and
+        // is already cooling this model — or is inside a quota window the
+        // upstream has declared full — no account can serve the request, and
         // spending four attempts to find that out would only delay the answer
-        // the client needs. One account that is free is enough to carry on.
-        let candidates = self.pool.candidates(realm)?;
-        if let Some(wait) = self.throttles.shortest(
-            &candidates.iter().map(|a| a.uid.clone()).collect::<Vec<_>>(),
-            &model,
-        ) {
-            return Err(Error::RateLimited {
-                message: format!(
-                    "every {realm} account is cooling {model}; retry in {}s",
-                    wait.as_secs().max(1)
-                ),
-                wait: wait.as_secs().max(1),
-            });
+        // the client needs.
+        if let Some(err) = self.already_limited(realm, &model)? {
+            return Err(err);
         }
 
         for attempt in 1..=MAX_ATTEMPTS {
@@ -311,15 +363,23 @@ impl WorkBuddyChannel {
                         // is what a generic failure cooldown does — would take a
                         // healthy credential out of the rotation for models that
                         // were never limited.
-                        self.throttles.note(&uid, &model, wait);
-                        tracing::debug!("{uid} is cooling {model} for a rate limit");
-                        // The wait reported to the client is the one the
-                        // upstream asked for, or the default when it said
-                        // nothing — never a guess based on the body.
-                        let reported = wait.map_or(DEFAULT_WINDOW_SECS, |w| w.as_secs());
+                        // The body's own reset instant beats a default window:
+                        // a Chinese 429 names one too, and reading only the
+                        // English phrasing left those cooling the whole
+                        // credential for a fixed minute instead of until the
+                        // upstream said the allowance came back.
+                        let until = crate::throttle::rate_limit_reset(&detail)
+                            .map(|at| at - crate::throttle::now_secs())
+                            .filter(|left| *left > 0)
+                            .map(|left| Duration::from_secs(u64::try_from(left).unwrap_or(0)));
+                        let window = until.or(wait);
+                        self.throttles.note(&uid, &model, window);
+                        tracing::debug!(
+                            "{uid} is cooling {model} for a rate limit (window {window:?})"
+                        );
                         last_error = Some(Error::RateLimited {
                             message: truncate(&detail),
-                            wait: reported.max(1),
+                            wait: window.map_or(DEFAULT_WINDOW_SECS, |w| w.as_secs()).max(1),
                         });
                         continue;
                     }

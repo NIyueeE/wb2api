@@ -66,6 +66,8 @@ pub struct AppState {
     pub catalog: Arc<crate::catalog::ModelCatalog>,
     /// The per-account, per-model cooldowns a rate limit creates.
     pub throttles: Arc<crate::throttle::Throttles>,
+    /// The quota windows the upstream reports on every answer.
+    pub quotas: Arc<crate::throttle::Quotas>,
     /// The models the public route advertises, changeable at runtime.
     pub model_list: crate::catalog::ModelList,
 }
@@ -152,6 +154,13 @@ impl AppState {
         self
     }
 
+    /// Replaces the quota registry this state serves.
+    #[must_use]
+    pub fn with_quotas(mut self, quotas: Arc<crate::throttle::Quotas>) -> Self {
+        self.quotas = quotas;
+        self
+    }
+
     /// Seeds the advertised-model list from the resolved settings.
     ///
     /// The settings are read once at startup, so a preference has to be copied
@@ -193,6 +202,7 @@ impl AppState {
             stats: Arc::new(crate::stats::Stats::new()),
             catalog: Arc::new(crate::catalog::ModelCatalog::default()),
             throttles: Arc::new(crate::throttle::Throttles::default()),
+            quotas: Arc::new(crate::throttle::Quotas::default()),
             model_list: crate::catalog::ModelList::default(),
         }
     }
@@ -327,6 +337,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(models_config::clear),
         )
         .route("/admin/throttles", get(throttles::list))
+        .route("/admin/quotas", get(throttles::quotas))
         .route("/admin/throttles", axum::routing::delete(throttles::clear));
     // The browser policy wraps every route, so a preflight for any path above
     // is answered before that route's own method set is consulted. The counters

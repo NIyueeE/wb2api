@@ -262,6 +262,25 @@ something the next session needs to know.
   through the 730-day sentinel — which is the field working on real data rather
   than a fixture.
 
+- **The rate-limit picture is now three signals, and the cheapest one was the
+  one nobody read.** A `429` records a per-account, per-model cooldown; the body's
+  own reset instant — English *or* Chinese phrasing, in the body's UTC offset —
+  replaces the fixed minute; and the `quota` block every answer carries names the
+  share spent and the instant it comes back, at zero extra cost. The reference
+  reads the first two and ignores the third, so the quota registry is the one place
+  this gateway knows something the reference does not. Verified live: two models
+  called minutes apart reported reset instants hours apart, and the epoch parsed
+  out of a Chinese `429` body matched the `reset_at` the upstream had already sent
+  in a usage block. Only a window the upstream declared **full** is acted on — a
+  high one is not the upstream saying no, and acting on it would be this gateway
+  inventing a limit.
+- **The 4-request burst on a free model produced no 429**, so the live
+  refusal path is still verified only against the stub. That is the honest state:
+  the registry stayed empty because nothing was limited, which is the correct
+  answer rather than a silent pass. Getting a real 429 on purpose would mean
+  hammering a paid model until the upstream refuses, which is the one thing not
+  worth doing to an account somebody owns.
+
 ## Open threads
 
 - **The bundled catalogue is a floor.** `catalog::bundled(Realm::Cn)` carries the

@@ -29,6 +29,29 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response
     .into_response()
 }
 
+/// `GET /admin/quotas`: the quota windows the upstream has reported.
+///
+/// These arrive on every successful answer at no extra cost, which makes them the
+/// one rate-limit signal that is free to have — and the reason a panel can show
+/// "this model has spent 80% of its window, resets at 12:24" before anything is
+/// refused. A window the upstream has not described is absent rather than zero:
+/// an unknown share is not an empty one.
+pub async fn quotas(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin::authorized(&headers, &state) {
+        return admin::deny();
+    }
+    let rows = state.quotas.snapshot();
+    Json(serde_json::json!({
+        "data": rows,
+        "count": rows.len(),
+        "full": rows
+            .iter()
+            .filter(|row| row["full"] == serde_json::Value::Bool(true))
+            .count(),
+    }))
+    .into_response()
+}
+
 /// `DELETE /admin/throttles`: lift every model cooldown.
 ///
 /// The escape hatch for a window that was installed from a header the upstream

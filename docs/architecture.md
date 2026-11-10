@@ -59,7 +59,7 @@ into what the client asked for.
 | `api::stats` | the counter middleware and the stats route |
 | `api::models` | the operator's catalogue view: provenance and rates |
 | `api::models_config` | the advertised-model list the public route reads |
-| `api::throttles` | the live model cooldowns, and the way to lift them |
+| `api::throttles` | the live model cooldowns and quota windows, and the way to lift them |
 | `api::cors` | the browser origin policy, applied to every route |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `stats` | the since-start request, token and account counters |
@@ -166,6 +166,33 @@ that expires on its own.
 The registry is shared between the channel that writes it and
 [`api::throttles`] that reads it, so a panel shows what dispatch is acting on
 rather than a copy of it — and an operator can lift a window without a restart.
+
+## The quota window the upstream reports for free
+
+Every answer carries a `quota` block naming the share of the window's allowance
+already spent and the instant it comes back. Neither the reference nor this
+gateway read it, which is a shame: it is the one rate-limit signal that costs
+nothing, because it rides along on a response that was happening anyway.
+[`throttle::Quotas`] records it per account and model, and dispatch reads it
+before it leases anything.
+
+Only a window the upstream has declared **full** is acted on. A high one is not:
+the upstream has not said the model is unavailable, and refusing a request it
+would have served would be this gateway inventing a limit. A model the upstream
+has never described a window for is absent rather than zero — an unknown share is
+not an empty one.
+
+The window is recorded under the model the request carried, not the one the
+`quota` block names: the upstream names the *family* (`hy4` for `hy4free`), and
+dispatch keys on what the client asked for. Recording it under the family's name
+would leave a second spelling of the same model with no window at all.
+
+The rate-limit *body* is the other half. A `429` names the instant the allowance
+comes back — in two phrasings, English and Chinese — and
+[`throttle::rate_limit_reset`] reads it, applying the body's own UTC offset
+rather than the host's. Matching only the English phrasing left every Chinese
+answer cooling for a fixed minute, which is what made a model limit read as an
+account-level one.
 
 ## The advertised-model list
 

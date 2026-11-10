@@ -74,6 +74,54 @@ pub fn note_frame(stats: &Stats, model: &str, uid: &str, data: &str) {
     }
 }
 
+/// Records the quota window one frame carries, if it carries one.
+///
+/// The usage block reports `quota: {model, percent, reset_at}` on every answer —
+/// the share of the window's allowance already spent and the instant it comes
+/// back. It is the one rate-limit signal that costs nothing to have, and reading
+/// it here rather than at the call site keeps all three pumps to one line.
+pub fn note_quota(quotas: &crate::throttle::Quotas, uid: &str, data: &str) {
+    if !data.contains("quota") {
+        return;
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(data) else {
+        return;
+    };
+    note_quota_value(quotas, uid, &payload);
+}
+
+/// The same, for a caller that already holds the parsed answer.
+pub fn note_quota_value(quotas: &crate::throttle::Quotas, uid: &str, payload: &serde_json::Value) {
+    // A frame with no recognisable usage cannot carry a quota block either, and
+    // the check is what keeps this off the hot path for content deltas.
+    if crate::stats::usage_in(payload).is_none() {
+        return;
+    }
+    let Some(quota) = payload.get("usage").and_then(|usage| usage.get("quota")) else {
+        return;
+    };
+    let percent = quota.get("percent").and_then(serde_json::Value::as_f64);
+    let reset_at = quota
+        .get("reset_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|at| at.parse::<i64>().ok());
+    if let (Some(percent), Some(reset_at)) = (percent, reset_at) {
+        // The upstream names the *family* the quota belongs to, which is not
+        // always the model the client asked for; the window is recorded under
+        // the model the request carried, because that is what dispatch keys on.
+        quotas.note(uid, &quota_model(payload), percent, reset_at);
+    }
+}
+
+/// The model a usage answer describes.
+fn quota_model(payload: &serde_json::Value) -> String {
+    payload
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

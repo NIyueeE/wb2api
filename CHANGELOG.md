@@ -243,6 +243,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches nothing advertises nothing, so a typo shows an empty picker rather than
   silently showing everything — the failure mode has to be the visible one.
 
+### Added
+
+- **The quota window the upstream reports for free, and the reset instant a
+  rate-limit body names.** Every answer carries a `quota` block naming the share
+  of the window's allowance already spent and the instant it comes back — the one
+  rate-limit signal that costs nothing, because it rides along on a response that
+  was happening anyway. Neither the reference nor this gateway read it.
+  `GET /admin/quotas` serves it per account and model, and dispatch reads it
+  before it leases an account: a window the upstream has declared **full** is
+  treated as the refusal it is, so the model is not tried until it resets and the
+  client gets a `429` with a `Retry-After` naming that instant. A window that is
+  merely high is not acted on — the upstream has not said the model is
+  unavailable, and refusing a request it would have served would be this gateway
+  inventing a limit. A `429` body naming its reset time is now read too, in both
+  the English and the Chinese phrasing, applying the body's own UTC offset rather
+  than the host's: matching only the English one left every Chinese answer
+  cooling for a fixed minute, which is what made a model limit read as an
+  account-level one.
+- The window is recorded under the model the request carried, not the one the
+  `quota` block names. The upstream names the *family* — `hy4` for `hy4free` —
+  and dispatch keys on what the client asked for; recording it under the family
+  would leave a second spelling of the same model with no window at all.
+
 ### Changed
 
 - **The bundled catalogue snapshot is a live one.** It had drifted: it listed five

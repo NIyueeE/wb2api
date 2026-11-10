@@ -122,12 +122,16 @@ async fn serve(
     // One throttle registry, shared by the channel that records into it and the
     // admin routes that read it: a panel shows what dispatch is acting on.
     let throttles = std::sync::Arc::new(wb2api::throttle::Throttles::default());
+    // One quota registry, shared by the channel that records into it and the
+    // admin routes that read it.
+    let quotas = std::sync::Arc::new(wb2api::throttle::Quotas::default());
     let channel = std::sync::Arc::new(
         wb2api::upstream::WorkBuddyChannel::new(
             std::sync::Arc::clone(&pool),
             settings.account_slot_wait,
         )
-        .with_throttles(std::sync::Arc::clone(&throttles)),
+        .with_throttles(std::sync::Arc::clone(&throttles))
+        .with_quotas(std::sync::Arc::clone(&quotas)),
     );
     // The admin password is loaded — or minted, on the very first start — before
     // the router exists, because the router's state holds it.

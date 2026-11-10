@@ -48,6 +48,246 @@ const MAX_WINDOW: Duration = Duration::from_hours(6);
 /// The shortest window that is worth recording at all.
 const MIN_WINDOW: Duration = Duration::from_secs(1);
 
+/// Reads the reset instant out of a rate-limit body, when it names one.
+///
+/// The upstream answers `code 6004` in two phrasings — "your usage will reset at
+/// 2026-09-19 18:29:03 UTC+8" and "您的使用量已超出频率限制，将在 2026-10-02
+/// 16:00:34 UTC+8 重置" — and matching only the English one left every Chinese
+/// answer without a reset time. Such an answer read as an account-level soft
+/// limit, which cooled the whole credential instead of parking just the
+/// throttled model.
+///
+/// The stamp is wall-clock time in the body's own offset, so that offset is
+/// applied rather than the host's: a machine at UTC+0 would otherwise land hours
+/// off. Returns an epoch in seconds, or `None` when the body names no time — an
+/// unreadable body must not break the request path.
+#[must_use]
+pub fn rate_limit_reset(detail: &str) -> Option<i64> {
+    let (start, naive) = find_timestamp(detail)?;
+    let offset = offset_hours(&detail[start..]);
+    Some(naive - i64::from(offset) * 3600)
+}
+
+/// Finds the first `YYYY-MM-DD HH:MM:SS` in a body, as an offset into the text
+/// and a naive epoch.
+///
+/// The shape is matched positionally rather than by keyword, so a localized
+/// phrasing the gateway has never seen still yields its timestamp.
+fn find_timestamp(text: &str) -> Option<(usize, i64)> {
+    for (index, _) in text.char_indices() {
+        // `get` rather than a slice: a 19-byte window that ends inside a
+        // multi-byte character is not a boundary, and skipping past it is the
+        // difference between finding a timestamp in a Chinese body and giving up
+        // on the first one.
+        if let Some(slice) = text.get(index..index + 19)
+            && let Some(epoch) = read_timestamp(slice)
+        {
+            return Some((index, epoch));
+        }
+    }
+    None
+}
+
+/// Reads one fixed-width timestamp, or `None` when the slice is not one.
+fn read_timestamp(slice: &str) -> Option<i64> {
+    let field = |at: usize, len: usize| slice.get(at..at + len)?.parse::<u32>().ok();
+    let byte = |at: usize, expected: u8| slice.as_bytes().get(at) == Some(&expected);
+    let space = |at: usize| matches!(slice.as_bytes().get(at), Some(b' ' | b'T'));
+    if !byte(4, b'-') || !byte(7, b'-') || !space(10) || !byte(13, b':') || !byte(16, b':') {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(
+        i32::try_from(field(0, 4)?).ok()?,
+        field(5, 2)?,
+        field(8, 2)?,
+    )?;
+    let moment = date.and_hms_opt(field(11, 2)?, field(14, 2)?, field(17, 2)?)?;
+    Some(moment.and_utc().timestamp())
+}
+
+/// The UTC offset a timestamp is written in, in hours.
+///
+/// Read from the `UTC±N` that follows the stamp. A body that names no offset is
+/// read as UTC, which is what the upstream writes when it has no local zone to
+/// declare.
+fn offset_hours(after: &str) -> i32 {
+    let Some(at) = after.find("UTC") else {
+        return 0;
+    };
+    let rest = &after[at + 3..];
+    let sign = match rest.as_bytes().first() {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return 0,
+    };
+    let digits: String = rest[1..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(2)
+        .collect();
+    sign * digits.parse::<i32>().unwrap_or(0)
+}
+
+/// One model's quota window, as the upstream reports it on every answer.
+///
+/// The usage block carries `quota: {model, percent, reset_at}` — the share of the
+/// window's allowance already spent and the instant it comes back. Neither the
+/// reference nor this gateway read it, which is a shame: it arrives on every
+/// successful response at no extra cost, so it is the one rate-limit signal that
+/// costs nothing to have.
+#[derive(Debug, Clone)]
+pub struct QuotaWindow {
+    /// The share of the window's allowance already used, 0–100.
+    pub percent: f64,
+    /// When the allowance resets, in epoch seconds.
+    pub reset_at: i64,
+    /// When the upstream last told us, in epoch seconds.
+    pub seen_at: i64,
+}
+
+impl QuotaWindow {
+    /// Whether the upstream says the window is full.
+    ///
+    /// Only a full window is treated as a limit. A high one is not: the upstream
+    /// has not said the model is unavailable, and refusing a request it would
+    /// have served would be this gateway inventing a limit.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.percent >= 100.0
+    }
+}
+
+/// The quota windows the upstream has reported, keyed by account and model.
+#[derive(Debug, Default)]
+pub struct Quotas {
+    /// `(uid, model)` → the last window the upstream described.
+    windows: Mutex<HashMap<(String, String), QuotaWindow>>,
+}
+
+impl Quotas {
+    /// Records the window one answer described.
+    pub fn note(&self, uid: &str, model: &str, percent: f64, reset_at: i64) {
+        if uid.is_empty() || model.is_empty() || !percent.is_finite() {
+            return;
+        }
+        let mut guard = self.lock();
+        guard.insert(
+            (uid.to_owned(), model.to_owned()),
+            QuotaWindow {
+                percent: percent.clamp(0.0, 100.0),
+                reset_at,
+                seen_at: now_secs(),
+            },
+        );
+    }
+
+    /// The window one account and model last reported.
+    #[must_use]
+    pub fn window(&self, uid: &str, model: &str) -> Option<QuotaWindow> {
+        self.lock()
+            .get(&(uid.to_owned(), model.to_owned()))
+            .cloned()
+    }
+
+    /// How much longer a full window keeps this model unavailable.
+    ///
+    /// `None` when the window is not full, has already reset, or was never
+    /// reported — a caller should then try the model rather than assume.
+    #[must_use]
+    pub fn exhausted(&self, uid: &str, model: &str) -> Option<Duration> {
+        let window = self.window(uid, model)?;
+        if !window.is_full() {
+            return None;
+        }
+        let left = window.reset_at - now_secs();
+        (left > 0).then(|| Duration::from_secs(u64::try_from(left).unwrap_or(0)))
+    }
+
+    /// The shortest wait among these accounts' full windows.
+    ///
+    /// The question the dispatcher asks before it leases anything, the same shape
+    /// as [`Throttles::shortest`]: one account whose window is not full is enough
+    /// to carry on.
+    #[must_use]
+    pub fn exhausted_any(&self, uids: &[String], model: &str) -> Option<Duration> {
+        if uids.is_empty() {
+            return None;
+        }
+        let mut soonest: Option<Duration> = None;
+        for uid in uids {
+            let left = self.exhausted(uid, model)?;
+            soonest = Some(soonest.map_or(left, |best| best.min(left)));
+        }
+        soonest.filter(|left| !left.is_zero())
+    }
+
+    /// Every window, for the operator route.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<serde_json::Value> {
+        let mut rows: Vec<serde_json::Value> = self
+            .lock()
+            .iter()
+            .map(|((uid, model), window)| {
+                serde_json::json!({
+                    "uid": uid,
+                    "model": model,
+                    "percent": window.percent,
+                    "resetAt": window.reset_at,
+                    "resetIso": iso(window.reset_at),
+                    "secondsLeft": (window.reset_at - now_secs()).max(0),
+                    "full": window.is_full(),
+                    "seenAt": window.seen_at,
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let left = (
+                a["uid"].as_str().unwrap_or_default(),
+                a["model"].as_str().unwrap_or_default(),
+            );
+            let right = (
+                b["uid"].as_str().unwrap_or_default(),
+                b["model"].as_str().unwrap_or_default(),
+            );
+            left.cmp(&right)
+        });
+        rows
+    }
+
+    /// Locks the map, recovering from a poisoned lock.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), QuotaWindow>> {
+        self.windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The current time in epoch seconds.
+///
+/// Public because a caller that has an instant from the upstream — a reset time
+/// in a rate-limit body — has to compare it against the same clock.
+#[must_use]
+pub fn now_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |span| span.as_secs()),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// An epoch as a local wall-clock string.
+fn iso(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0).map_or_else(
+        || secs.to_string(),
+        |at| {
+            chrono::DateTime::<chrono::Local>::from(at)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        },
+    )
+}
+
 /// The live model cooldowns, keyed by account and model.
 #[derive(Debug, Default)]
 pub struct Throttles {
@@ -176,6 +416,132 @@ impl Throttles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_english_reset_phrasing_yields_an_epoch() {
+        // 2026-09-19 18:29:03 at UTC+8 is 10:29:03 UTC.
+        let detail = "your usage will reset at 2026-09-19 18:29:03 UTC+8";
+        let reset = rate_limit_reset(detail).unwrap_or_else(|| panic!("a reset"));
+        assert_eq!(reset, 1_789_813_743);
+    }
+
+    #[test]
+    fn the_chinese_reset_phrasing_yields_the_same_epoch() {
+        let detail = "您的使用量已超出频率限制，将在 2026-10-02 16:00:34 UTC+8 重置";
+        let reset = rate_limit_reset(detail).unwrap_or_else(|| panic!("a reset"));
+        assert_eq!(reset, 1_790_928_034);
+    }
+
+    #[test]
+    fn a_negative_offset_moves_the_instant_the_other_way() {
+        let east = rate_limit_reset("reset at 2026-09-19 18:29:03 UTC+8").unwrap_or_default();
+        let west = rate_limit_reset("reset at 2026-09-19 18:29:03 UTC-5").unwrap_or_default();
+        assert_eq!(west - east, 13 * 3600, "the offsets are 13 hours apart");
+    }
+
+    #[test]
+    fn a_body_with_no_offset_is_read_as_utc() {
+        let reset = rate_limit_reset("reset at 2026-09-19 18:29:03").unwrap_or_default();
+        assert_eq!(reset, 1_789_842_543);
+    }
+
+    #[test]
+    fn a_timestamp_with_a_t_separator_is_read() {
+        let reset = rate_limit_reset("reset at 2026-09-19T18:29:03Z").unwrap_or_default();
+        assert_eq!(reset, 1_789_842_543);
+    }
+
+    #[test]
+    fn a_body_with_no_time_names_no_reset() {
+        assert!(rate_limit_reset("rate limited").is_none());
+        assert!(rate_limit_reset("").is_none());
+        // A date with no time is not the shape the upstream writes.
+        assert!(rate_limit_reset("reset at 2026-09-19").is_none());
+    }
+
+    #[test]
+    fn an_impossible_timestamp_names_no_reset() {
+        assert!(rate_limit_reset("reset at 2026-13-45 99:99:99 UTC+8").is_none());
+    }
+
+    #[test]
+    fn a_full_window_blocks_and_a_partial_one_does_not() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "m", 100.0, crate::throttle::now_secs() + 600);
+        assert!(
+            quotas.exhausted("u1", "m").is_some(),
+            "a full window blocks"
+        );
+        quotas.note("u1", "m", 99.9, crate::throttle::now_secs() + 600);
+        assert!(
+            quotas.exhausted("u1", "m").is_none(),
+            "a high window is not the upstream saying no"
+        );
+    }
+
+    #[test]
+    fn a_window_that_has_reset_blocks_nothing() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "m", 100.0, crate::throttle::now_secs() - 10);
+        assert!(quotas.exhausted("u1", "m").is_none());
+    }
+
+    #[test]
+    fn one_account_with_room_means_no_realm_wait() {
+        let quotas = Quotas::default();
+        let soon = crate::throttle::now_secs() + 600;
+        quotas.note("u1", "m", 100.0, soon);
+        let uids = vec!["u1".to_owned(), "u2".to_owned()];
+        assert!(
+            quotas.exhausted_any(&uids, "m").is_none(),
+            "u2 has room, so the model is servable"
+        );
+    }
+
+    #[test]
+    fn every_account_full_means_the_soonest_reset_wins() {
+        let quotas = Quotas::default();
+        let now = crate::throttle::now_secs();
+        quotas.note("u1", "m", 100.0, now + 900);
+        quotas.note("u2", "m", 100.0, now + 300);
+        let uids = vec!["u1".to_owned(), "u2".to_owned()];
+        let left = quotas
+            .exhausted_any(&uids, "m")
+            .unwrap_or_else(|| panic!("both full"));
+        assert_eq!(left.as_secs(), 300);
+    }
+
+    #[test]
+    fn a_note_without_an_account_a_model_or_a_number_is_ignored() {
+        let quotas = Quotas::default();
+        quotas.note("", "m", 50.0, 0);
+        quotas.note("u1", "", 50.0, 0);
+        quotas.note("u1", "m", f64::NAN, 0);
+        assert_eq!(quotas.snapshot().len(), 0);
+    }
+
+    #[test]
+    fn the_snapshot_names_the_share_and_the_reset() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "glm-5.3", 42.5, 1_799_275_234);
+        let rows = quotas.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uid"], "u1");
+        assert_eq!(rows[0]["model"], "glm-5.3");
+        assert_eq!(rows[0]["percent"], 42.5);
+        assert_eq!(rows[0]["resetAt"], 1_799_275_234);
+        assert_eq!(rows[0]["full"], false);
+        assert!(rows[0]["resetIso"].is_string());
+    }
+
+    #[test]
+    fn a_percent_over_a_hundred_is_clamped() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "m", 140.0, 1_799_275_234);
+        let rows = quotas.snapshot();
+        assert_eq!(rows[0]["percent"], 100.0);
+        assert_eq!(rows[0]["full"], true);
+    }
 
     fn throttles() -> Throttles {
         Throttles::default()
