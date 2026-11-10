@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::identity::{self, IdentityRequest, Product};
 use crate::pool::AccountPool;
 use crate::realm::Realm;
+use crate::throttle::DEFAULT_WINDOW_SECS;
 use crate::upstream::body::build_upstream_body;
 use crate::upstream::sse::{ChunkFolder, SseLineStream};
 
@@ -119,6 +120,8 @@ pub struct WorkBuddyChannel {
     client: reqwest::Client,
     /// How long a request waits for a free per-account slot.
     slot_wait: Duration,
+    /// The per-account, per-model cooldowns the upstream's rate limits create.
+    throttles: Arc<crate::throttle::Throttles>,
 }
 
 impl WorkBuddyChannel {
@@ -135,7 +138,25 @@ impl WorkBuddyChannel {
             pool,
             client,
             slot_wait,
+            throttles: Arc::new(crate::throttle::Throttles::default()),
         }
+    }
+
+    /// Shares the throttle registry with the caller.
+    ///
+    /// The admin routes read the same registry the dispatcher consults, so what
+    /// a panel shows is what dispatch is acting on — and an operator can lift a
+    /// window without restarting the process.
+    #[must_use]
+    pub fn with_throttles(mut self, throttles: Arc<crate::throttle::Throttles>) -> Self {
+        self.throttles = throttles;
+        self
+    }
+
+    /// The throttle registry this channel records into.
+    #[must_use]
+    pub fn throttles(&self) -> &Arc<crate::throttle::Throttles> {
+        &self.throttles
     }
 
     /// Sends one attempt against one account.
@@ -208,8 +229,45 @@ impl WorkBuddyChannel {
             .to_owned();
         let mut last_error: Option<Error> = None;
 
+        // Before anything is leased: if every account that can serve this realm
+        // is already cooling this model, no account can serve the request, and
+        // spending four attempts to find that out would only delay the answer
+        // the client needs. One account that is free is enough to carry on.
+        let candidates = self.pool.candidates(realm)?;
+        if let Some(wait) = self.throttles.shortest(
+            &candidates.iter().map(|a| a.uid.clone()).collect::<Vec<_>>(),
+            &model,
+        ) {
+            return Err(Error::RateLimited {
+                message: format!(
+                    "every {realm} account is cooling {model}; retry in {}s",
+                    wait.as_secs().max(1)
+                ),
+                wait: wait.as_secs().max(1),
+            });
+        }
+
         for attempt in 1..=MAX_ATTEMPTS {
-            let lease = self.pool.lease(realm, self.slot_wait)?;
+            // An account the upstream has already refused for this model is
+            // skipped rather than tried: the limit is on the model, and a
+            // request through it would come back refused. It stays in the
+            // rotation for every other model.
+            let lease = match self.pool.lease_where(realm, self.slot_wait, |account| {
+                self.throttles.wait(&account.uid, &model).is_none()
+            }) {
+                Ok(lease) => lease,
+                Err(err) => match last_error {
+                    // The pool has nothing to offer *because of what this
+                    // request just learned*: every candidate is now cooling
+                    // this model. The error that explains it is the one from
+                    // the attempt that discovered the limit — the pool's
+                    // complaint is about the consequence, not the cause, and
+                    // answering a rate limit with "no account" would tell the
+                    // client to stop asking instead of when to ask again.
+                    Some(learned) => return Err(learned),
+                    None => return Err(err),
+                },
+            };
             let uid = lease.uid().to_owned();
             let Some(account) = self.pool.store()?.get(&uid).cloned() else {
                 continue;
@@ -220,8 +278,13 @@ impl WorkBuddyChannel {
                     let status = response.status().as_u16();
                     if (200..300).contains(&status) {
                         self.pool.update(&uid, Account::note_success)?;
+                        // A success is the upstream saying the limit is gone.
+                        self.throttles.clear(&uid, &model);
                         return Ok(open_stream(response, &uid, realm, &model));
                     }
+                    // The header is read before the body is consumed: reading
+                    // the body moves the response.
+                    let wait = retry_after(response.headers());
                     let detail = response.text().await.unwrap_or_default();
                     let err = Error::Upstream {
                         status,
@@ -239,6 +302,26 @@ impl WorkBuddyChannel {
                     {
                         self.pool.update(&uid, Account::note_success)?;
                         return Ok(open_stream(retry, &uid, realm, &model));
+                    }
+                    if status == 429 {
+                        // A rate limit is about one model on one account, so it
+                        // is recorded as exactly that: the account keeps serving
+                        // every other model, and this one is not retried until
+                        // the window lapses. Parking the whole account — which
+                        // is what a generic failure cooldown does — would take a
+                        // healthy credential out of the rotation for models that
+                        // were never limited.
+                        self.throttles.note(&uid, &model, wait);
+                        tracing::debug!("{uid} is cooling {model} for a rate limit");
+                        // The wait reported to the client is the one the
+                        // upstream asked for, or the default when it said
+                        // nothing — never a guess based on the body.
+                        let reported = wait.map_or(DEFAULT_WINDOW_SECS, |w| w.as_secs());
+                        last_error = Some(Error::RateLimited {
+                            message: truncate(&detail),
+                            wait: reported.max(1),
+                        });
+                        continue;
                     }
                     self.pool.update(&uid, |stored| {
                         stored.note_failure(&err.to_string(), FAILURE_COOLDOWN);
@@ -307,8 +390,18 @@ fn open_stream(
     }
 }
 
-/// Adjusts the body for the official CLI identity.
+/// Reads the `Retry-After` a rate limit carried.
 ///
+/// The upstream's own number wins when it sends one; a header that is absent,
+/// unparsable, or not a plain delay (`HTTP-date` form) is left to the default
+/// window rather than guessed at.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let seconds: u64 = value.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+/// Adjusts the body for the official CLI identity.///
 /// The CLI drops the Responses API's fields and pins `cache_retention` to
 /// `long`, which is what its request handler injects when the client left the
 /// field out.

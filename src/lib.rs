@@ -19,6 +19,7 @@
 //! | [`http`] | the shared HTTP client and JSON helpers |
 //! | [`observe`] | the gateway's own log, kept in a ring and served over HTTP |
 //! | [`stats`] | the since-start request, token and account counters |
+//! | [`throttle`] | the per-account, per-model cooldowns a rate limit creates |
 //! | [`auth`] | device-code OAuth login and token refresh |
 //! | [`password`] | the operator password: digest, verification, change |
 //! | [`session`] | the admin sessions a password login mints |
@@ -59,6 +60,7 @@ pub mod scheduler;
 pub mod session;
 pub mod stats;
 pub mod store;
+pub mod throttle;
 pub mod upstream;
 pub mod welfare;
 

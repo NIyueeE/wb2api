@@ -91,6 +91,20 @@ impl AccountPool {
         Ok(self.store()?.usable(realm).len())
     }
 
+    /// The accounts that can serve one region, for a caller that has to ask a
+    /// question about all of them before choosing.
+    ///
+    /// The channel uses this to ask whether *every* account is cooling one
+    /// model, which is the question that decides between rotating and answering
+    /// a rate limit outright.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store lock is poisoned.
+    pub fn candidates(&self, realm: Realm) -> Result<Vec<Account>> {
+        Ok(self.store()?.usable(realm).into_iter().cloned().collect())
+    }
+
     /// Every account, for the CLI listing.
     ///
     /// # Errors
@@ -155,14 +169,49 @@ impl AccountPool {
         realm: Realm,
         slot_wait: std::time::Duration,
     ) -> Result<AccountLease> {
+        self.lease_where(realm, slot_wait, |_| true)
+    }
+
+    /// Leases the next usable account the caller has not ruled out.
+    ///
+    /// The predicate is what lets a caller skip an account without spending a
+    /// request to find out why: the channel uses it to step over an account the
+    /// upstream has already rate-limited for this model, so the request goes to
+    /// an account that can serve it instead of failing first and rotating
+    /// afterwards. A ruled-out account is not parked — it stays in the rotation
+    /// for every other model, and for this one as soon as its window lapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoAccount`] when no account can serve the realm, or when
+    /// every account that can is either busy or ruled out.
+    pub fn lease_where(
+        self: &std::sync::Arc<Self>,
+        realm: Realm,
+        slot_wait: std::time::Duration,
+        allow: impl Fn(&Account) -> bool,
+    ) -> Result<AccountLease> {
         let deadline = std::time::Instant::now() + slot_wait;
         loop {
             let candidate = {
                 let store = self.store()?;
                 let mut state = self.lock_state()?;
-                let mut candidates: Vec<&Account> = store.usable(realm);
-                if candidates.is_empty() {
+                let usable: Vec<&Account> = store.usable(realm);
+                if usable.is_empty() {
                     return Err(Self::no_account(realm, &store));
+                }
+                let mut candidates: Vec<&Account> = usable
+                    .into_iter()
+                    .filter(|account| allow(account))
+                    .collect();
+                if candidates.is_empty() {
+                    // The realm has accounts and the caller ruled all of them
+                    // out. Reporting that as "no usable account" would send an
+                    // operator looking for a login that is not needed, so the
+                    // two cases are named apart.
+                    return Err(Error::NoAccount(format!(
+                        "every {realm} account is excluded for this request"
+                    )));
                 }
                 // Highest priority first, then by uid so the order is stable
                 // across calls: a rotating order would make the round-robin
@@ -330,6 +379,54 @@ mod tests {
             .lease(Realm::Intl, wait)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(lease.uid(), "intl1");
+    }
+
+    #[test]
+    fn a_ruled_out_account_is_skipped_without_being_parked() {
+        // The predicate is what lets a caller step over an account without
+        // spending a request: the account stays in the rotation for everything
+        // else, which is the whole point of a model-scoped cooldown.
+        let pool = pool_with(&[account("a", "cn"), account("b", "cn")]);
+        let wait = std::time::Duration::from_millis(50);
+        let first = pool
+            .lease_where(Realm::Cn, wait, |account| account.uid != "a")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first.uid(), "b", "the ruled-out account was leased");
+        drop(first);
+
+        // And it is still there for a caller that has not ruled it out.
+        let second = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            second.uid() == "a" || second.uid() == "b",
+            "the skipped account is still in the rotation"
+        );
+    }
+
+    #[test]
+    fn a_pool_where_every_account_is_ruled_out_says_so() {
+        let pool = pool_with(&[account("a", "cn")]);
+        let err = pool
+            .lease_where(Realm::Cn, std::time::Duration::from_millis(10), |_| false)
+            .err();
+        let message = err.map_or_else(String::new, |e| e.to_string());
+        assert!(
+            message.contains("excluded"),
+            "a pool with nothing admissible must not look like a busy one: {message}"
+        );
+        assert!(
+            !message.contains("busy"),
+            "the accounts are free, they are ruled out: {message}"
+        );
+    }
+
+    #[test]
+    fn the_candidates_of_a_realm_are_only_that_realms() {
+        let pool = pool_with(&[account("cn1", "cn"), account("intl1", "intl")]);
+        let cn = pool.candidates(Realm::Cn).unwrap_or_default();
+        assert_eq!(cn.len(), 1);
+        assert_eq!(cn[0].uid, "cn1");
     }
 
     #[test]
