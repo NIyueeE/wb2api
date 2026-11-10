@@ -624,12 +624,25 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"claim":false}' \
   http://127.0.0.1:8788/admin/welfare
+
+# 只跑这一轮里的一个例行，不是六个一起
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"routine":"checkin"}' \
+  http://127.0.0.1:8788/admin/welfare
 ```
 
 ```json
 {"data":[{"uid":"demo-uid-0001","ok":true,"earnedCredit":400,
-          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}]}
+          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}],
+ "routines":["checkin"]}
 ```
+
+一轮是固定的顺序——签到、活跃上报、成长任务、猫旅行、buddy 盲盒、连登管家——
+而 `routine` 点名要跑哪几段，写成逗号分隔的列表（`box,butler`）。它是为"某一段
+失败了、其余已经跑过"准备的：这时候重跑整轮，会把每一段之间的间隔都为已经做完的
+工作再付一遍。名字是 `checkin`、`activity`、`growth`、`travel`、`box` 和
+`butler`；不认识的名字会被拒并附上这份列表，而不是退回整轮——打了 `chekin` 的
+调用方要的是签到，悄悄把六个都跑一遍会让它把福利花错地方。
 
 一轮会汇报连签天数、点亮并领取成长任务、跑猫旅行、开 buddy box、问连签管家，然
 后把 `lastCheckin` 和 `lastActivityReport` 写回凭证文件，好让下一轮分得清"已经做

@@ -36,6 +36,100 @@ pub struct WelfareReport {
     pub ok: bool,
 }
 
+/// One routine of the welfare cycle.
+///
+/// The cycle is a fixed sequence, but an operator sometimes wants one step of
+/// it: to see what the check-in alone would do, or to re-run the growth tasks
+/// after a partial failure without waiting for the window. Naming a routine is
+/// therefore part of the request rather than a separate command per routine —
+/// there is one cycle, and a caller says which parts of it to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routine {
+    /// The daily check-in.
+    Checkin,
+    /// The activity report that keeps the streak alive.
+    Activity,
+    /// The growth tasks: accept, light, claim.
+    Growth,
+    /// The cat travel.
+    Travel,
+    /// The buddy blind boxes.
+    Box,
+    /// The streak butler.
+    Butler,
+}
+
+impl Routine {
+    /// Every routine, in the order the cycle runs them.
+    pub const ALL: &'static [Routine] = &[
+        Routine::Checkin,
+        Routine::Activity,
+        Routine::Growth,
+        Routine::Travel,
+        Routine::Box,
+        Routine::Butler,
+    ];
+
+    /// The name a request spells.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Routine::Checkin => "checkin",
+            Routine::Activity => "activity",
+            Routine::Growth => "growth",
+            Routine::Travel => "travel",
+            Routine::Box => "box",
+            Routine::Butler => "butler",
+        }
+    }
+
+    /// Reads one name, case-insensitively.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "checkin" | "check-in" | "signin" => Some(Routine::Checkin),
+            "activity" => Some(Routine::Activity),
+            "growth" | "tasks" => Some(Routine::Growth),
+            "travel" => Some(Routine::Travel),
+            "box" | "buddybox" => Some(Routine::Box),
+            "butler" | "streak" => Some(Routine::Butler),
+            _ => None,
+        }
+    }
+
+    /// Every name, for an error that has to say what is valid.
+    #[must_use]
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.iter().map(Self::name).collect()
+    }
+}
+
+/// What one welfare run should do.
+#[derive(Debug, Clone)]
+pub struct WelfarePlan {
+    /// Whether the rewards may be claimed.
+    pub claim: bool,
+    /// The routines to run, in the order they run.
+    pub routines: Vec<Routine>,
+}
+
+impl WelfarePlan {
+    /// The whole cycle, in its fixed order.
+    #[must_use]
+    pub fn full(claim: bool) -> Self {
+        Self {
+            claim,
+            routines: Routine::ALL.to_vec(),
+        }
+    }
+
+    /// The named routines only.
+    #[must_use]
+    pub fn subset(claim: bool, routines: Vec<Routine>) -> Self {
+        Self { claim, routines }
+    }
+}
+
 /// What one account's cycle produced, for a caller that has to report it.
 ///
 /// The scheduler logs this; the admin route serialises it. Keeping it a plain
@@ -65,10 +159,10 @@ pub async fn run_account(
     pool: &crate::pool::AccountPool,
     runner: &WelfareRunner,
     mut account: Account,
-    claim: bool,
+    plan: &WelfarePlan,
 ) -> WelfareOutcome {
     let uid = account.uid.clone();
-    match runner.run(&mut account, claim).await {
+    match runner.run(&mut account, plan).await {
         Ok(report) => {
             if let Err(err) = pool.update(&uid, |stored| {
                 stored.last_checkin.clone_from(&account.last_checkin);
@@ -80,14 +174,13 @@ pub async fn run_account(
             }
             // The cycle is logged here rather than by the caller, so a cycle the
             // operator triggered by hand leaves the same record as one the
-            // scheduler triggered — which is what makes the log a feed.
-            if report.ok {
-                for line in &report.logs {
-                    tracing::info!("[{uid}] {line}");
-                }
-            } else {
-                tracing::warn!("[{uid}] the welfare cycle finished with failures");
-                for line in &report.logs {
+            // scheduler triggered — which is what makes the log a feed. A line
+            // that starts with `!` is a routine's own failure report, and those
+            // are the ones worth a warn.
+            for line in &report.logs {
+                if line.starts_with('!') {
+                    tracing::warn!("[{uid}] {line}");
+                } else {
                     tracing::info!("[{uid}] {line}");
                 }
             }
@@ -152,7 +245,7 @@ impl WelfareRunner {
     ///
     /// Returns an error only when a routine fails in a way that should abort the
     /// cycle; a routine that simply had nothing to do reports it in the log.
-    pub async fn run(&self, account: &mut Account, claim: bool) -> Result<WelfareReport> {
+    pub async fn run(&self, account: &mut Account, plan: &WelfarePlan) -> Result<WelfareReport> {
         let mut report = WelfareReport {
             ok: true,
             ..WelfareReport::default()
@@ -173,30 +266,53 @@ impl WelfareRunner {
             return Ok(report);
         }
 
-        // 1. Check-in and the activity report.
+        for routine in &plan.routines {
+            match routine {
+                Routine::Checkin => self.checkin(account, &mut report).await,
+                Routine::Activity => self.activity(account, &mut report).await,
+                Routine::Growth => self.growth(account, plan.claim, &mut report).await,
+                Routine::Travel => self.travel(account, &mut report).await,
+                Routine::Box => self.buddy_box(account, &mut report).await,
+                Routine::Butler => self.butler(account, &mut report).await,
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// The daily check-in.
+    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) {
         let checkin = Checkin::new(self.client.clone());
         match checkin.run(account).await {
             Ok(outcome) => report.logs.push(outcome.message),
             Err(err) => report.logs.push(format!("! 签到失败: {err}")),
         }
         self.pause().await;
+    }
 
-        let activity = ActivityReport::new(self.client.clone());
-        if account.can_report_activity() {
-            match activity.run(account, &self.growth).await {
-                Ok(outcome) => report.logs.push(outcome.message),
-                Err(err) => report.logs.push(format!("! 活跃上报失败: {err}")),
-            }
-            self.pause().await;
+    /// The activity report, when the account is due for one.
+    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) {
+        if !account.can_report_activity() {
+            return;
         }
+        let activity = ActivityReport::new(self.client.clone());
+        match activity.run(account, &self.growth).await {
+            Ok(outcome) => report.logs.push(outcome.message),
+            Err(err) => report.logs.push(format!("! 活跃上报失败: {err}")),
+        }
+        self.pause().await;
+    }
 
-        // 2. The growth tasks.
-        match self.growth_tasks(account, claim, &mut report).await {
+    /// The growth tasks: accept, light, claim.
+    async fn growth(&self, account: &mut Account, claim: bool, report: &mut WelfareReport) {
+        match self.growth_tasks(account, claim, report).await {
             Ok(earned) => report.earned_credit += earned,
             Err(err) => report.logs.push(format!("! 成长任务失败: {err}")),
         }
+    }
 
-        // 3. The cat travel and the buddy box.
+    /// The cat travel.
+    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) {
         let travel = CatTravel::new(self.client.clone());
         match travel.run(account).await {
             Ok(outcome) => {
@@ -206,22 +322,25 @@ impl WelfareRunner {
             Err(err) => report.logs.push(format!("! 猫猫旅行失败: {err}")),
         }
         self.pause().await;
+    }
 
+    /// The buddy blind boxes.
+    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) {
         let box_routine = BuddyBox::new(self.client.clone());
         match box_routine.run(account).await {
             Ok(outcome) => report.logs.push(format!("Buddy 盲盒: {}", outcome.message)),
             Err(err) => report.logs.push(format!("! Buddy 盲盒失败: {err}")),
         }
         self.pause().await;
+    }
 
-        // 4. The streak butler.
+    /// The streak butler.
+    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) {
         let butler = StreakButler::new(self.client.clone());
         match butler.run(account).await {
             Ok(outcome) => report.logs.push(format!("连登管家: {}", outcome.message)),
             Err(err) => report.logs.push(format!("! 连登管家失败: {err}")),
         }
-
-        Ok(report)
     }
 
     /// Lights and claims the growth tasks.
@@ -505,11 +624,55 @@ mod tests {
         let mut account = Account::from_json(&serde_json::json!({
             "uid": "u1", "realm": "intl", "accessToken": "t",
         }));
-        let report = match runner.run(&mut account, true).await {
+        let report = match runner.run(&mut account, &WelfarePlan::full(true)).await {
             Ok(report) => report,
             Err(err) => panic!("{err}"),
         };
         assert!(report.logs.iter().any(|line| line.contains("国际版")));
         assert_eq!(report.earned_credit, 0);
+    }
+
+    #[test]
+    fn a_routine_name_round_trips() {
+        for routine in Routine::ALL {
+            assert_eq!(Routine::parse(routine.name()), Some(*routine));
+        }
+    }
+
+    #[test]
+    fn a_routine_name_is_case_and_space_insensitive() {
+        assert_eq!(Routine::parse(" CheckIn "), Some(Routine::Checkin));
+        assert_eq!(Routine::parse("GROWTH"), Some(Routine::Growth));
+    }
+
+    #[test]
+    fn an_unknown_routine_name_is_refused_rather_than_guessed() {
+        assert!(Routine::parse("everything").is_none());
+        assert!(Routine::parse("").is_none());
+    }
+
+    #[test]
+    fn every_routine_has_a_distinct_name() {
+        let mut names = Routine::names();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "two routines share a name");
+    }
+
+    #[test]
+    fn a_full_plan_runs_every_routine_in_order() {
+        let plan = WelfarePlan::full(true);
+        assert_eq!(plan.routines.len(), Routine::ALL.len());
+        assert!(plan.claim);
+        assert_eq!(plan.routines[0], Routine::Checkin);
+        assert_eq!(plan.routines[Routine::ALL.len() - 1], Routine::Butler);
+    }
+
+    #[test]
+    fn a_subset_plan_runs_only_what_was_named() {
+        let plan = WelfarePlan::subset(false, vec![Routine::Checkin]);
+        assert!(!plan.claim);
+        assert_eq!(plan.routines, vec![Routine::Checkin]);
     }
 }

@@ -1472,3 +1472,81 @@ async fn the_log_stream_needs_admin_credentials() {
     let (status, _) = get(app, "/admin/logs/stream", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+// ---------------------------------------------------------------------------
+// The welfare routine parameter: one step of the cycle, not the whole of it.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unknown_routine_name_is_refused_with_the_valid_ones() {
+    let (status, body) = send(
+        admin_app("welfare-typo"),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "seeded-1", "routine": "chekin"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("unknown welfare routine"), "{body}");
+    // The answer has to say what is valid, or the caller is guessing.
+    for name in ["checkin", "activity", "growth", "travel", "box", "butler"] {
+        assert!(body.contains(name), "{body} is missing {name}");
+    }
+    // A refused plan must not have run anything.
+    assert!(!body.contains("\"logs\""), "{body}");
+}
+
+#[tokio::test]
+async fn a_named_routine_runs_only_what_was_asked_for() {
+    let (status, body) = send(
+        admin_app("welfare-one"),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "seeded-1", "routine": "checkin"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"routines\":[\"checkin\"]"), "{body}");
+    // The check-in runs against a stub that answers 401, so its own failure line
+    // is the proof it ran; the other routines' lines are the proof they did not.
+    assert!(body.contains("签到失败"), "{body}");
+    assert!(!body.contains("猫猫日常"), "{body}");
+    assert!(!body.contains("连登管家"), "{body}");
+    assert!(!body.contains("Buddy 盲盒"), "{body}");
+}
+
+#[tokio::test]
+async fn several_routines_may_be_named_at_once() {
+    let (status, body) = send(
+        admin_app("welfare-two"),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "seeded-1", "routine": "box,butler"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"routines\":[\"box\",\"butler\"]"), "{body}");
+    assert!(!body.contains("签到失败"), "{body}");
+}
+
+#[tokio::test]
+async fn a_body_without_a_routine_runs_the_whole_cycle() {
+    let (status, body) = send(
+        admin_app("welfare-all"),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "seeded-1"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains(
+            "\"routines\":[\"checkin\",\"activity\",\"growth\",\"travel\",\"box\",\"butler\"]"
+        ),
+        "{body}"
+    );
+}

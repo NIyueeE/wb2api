@@ -115,7 +115,13 @@ impl Scheduler {
             let claim = run_checkin;
             // The cycle logs its own outcome, which is what keeps a manually
             // triggered run and a scheduled one indistinguishable in the log.
-            let _ = crate::welfare::run_account(&self.pool, &runner, account, claim).await;
+            let _ = crate::welfare::run_account(
+                &self.pool,
+                &runner,
+                account,
+                &crate::welfare::WelfarePlan::full(claim),
+            )
+            .await;
         }
         Ok(())
     }

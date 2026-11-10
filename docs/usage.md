@@ -689,12 +689,28 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"claim":false}' \
   http://127.0.0.1:8788/admin/welfare
+
+# one routine of the cycle, not all six
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"routine":"checkin"}' \
+  http://127.0.0.1:8788/admin/welfare
 ```
 
 ```json
 {"data":[{"uid":"demo-uid-0001","ok":true,"earnedCredit":400,
-          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}]}
+          "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}],
+ "routines":["checkin"]}
 ```
+
+The cycle is a fixed sequence — check-in, activity report, growth tasks, cat
+travel, buddy boxes, streak butler — and `routine` names the parts to run, as a
+comma-separated list (`box,butler`). It exists for the case where one routine
+failed and the rest already ran: re-running the whole cycle would re-spend the
+gap between every call for work that is done. The names are `checkin`,
+`activity`, `growth`, `travel`, `box` and `butler`; an unknown one is refused
+with that list rather than falling back to the whole cycle, because a caller
+that typed `chekin` wants the check-in and silently running all six would spend
+its welfare on the wrong thing.
 
 One cycle reports the streak, lights and claims the growth tasks, walks the cat
 travel, opens the buddy boxes and asks the streak butler, then writes

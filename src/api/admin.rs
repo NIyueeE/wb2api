@@ -61,6 +61,39 @@ pub struct WelfareRequest {
     pub uid: Option<String>,
     /// Whether to claim the rewards; defaults to `true`.
     pub claim: Option<bool>,
+    /// The routines to run, comma-separated; defaults to the whole cycle.
+    pub routine: Option<String>,
+}
+
+impl WelfareRequest {
+    /// The plan this body asks for.
+    ///
+    /// An unknown routine name is an error rather than a fallback to the whole
+    /// cycle: a caller that typed `chekin` wants the check-in, and silently
+    /// running all six routines would spend its welfare on the wrong thing.
+    fn plan(&self) -> Result<crate::welfare::WelfarePlan> {
+        let claim = self.claim.unwrap_or(true);
+        let Some(text) = self.routine.as_deref() else {
+            return Ok(crate::welfare::WelfarePlan::full(claim));
+        };
+        let mut routines = Vec::new();
+        for name in text.split(',') {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let Some(routine) = crate::welfare::Routine::parse(name) else {
+                return Err(crate::error::Error::BadRequest(format!(
+                    "unknown welfare routine {:?}: expected one of {}",
+                    name.trim(),
+                    crate::welfare::Routine::names().join(", ")
+                )));
+            };
+            if !routines.contains(&routine) {
+                routines.push(routine);
+            }
+        }
+        Ok(crate::welfare::WelfarePlan::subset(claim, routines))
+    }
 }
 
 /// The body of `POST /admin/session`.
@@ -362,7 +395,9 @@ pub async fn login_cancel(
 ///
 /// With no `uid` this walks every task-enabled China account, staggered, exactly
 /// as the background scheduler does — including the part where each routine
-/// swallows its own errors.
+/// swallows its own errors. `routine` narrows the cycle to the named routines,
+/// which is how an operator re-runs the check-in alone after a partial failure
+/// instead of the whole sequence.
 pub async fn welfare(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -371,7 +406,12 @@ pub async fn welfare(
     if !authorized(&headers, &state) {
         return deny();
     }
-    let claim = body.claim.unwrap_or(true);
+    let plan = match body.plan() {
+        Ok(plan) => plan,
+        Err(err) => {
+            return Json(serde_json::json!({"error": err.to_string()})).into_response();
+        }
+    };
     let targets: Vec<Account> = match body.uid.as_deref() {
         Some(uid) => match find(&state.pool, uid) {
             Some(account) => vec![account],
@@ -398,9 +438,17 @@ pub async fn welfare(
 
     let mut results = Vec::with_capacity(targets.len());
     for account in targets {
-        results.push(run_one(&state.pool, &state.welfare, account, claim).await);
+        results.push(run_one(&state.pool, &state.welfare, account, &plan).await);
     }
-    Json(serde_json::json!({"data": results})).into_response()
+    Json(serde_json::json!({
+        "data": results,
+        "routines": plan
+            .routines
+            .iter()
+            .map(crate::welfare::Routine::name)
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Runs one account's cycle through the shared path and shapes the answer.
@@ -408,9 +456,9 @@ async fn run_one(
     pool: &AccountPool,
     runner: &WelfareRunner,
     account: Account,
-    claim: bool,
+    plan: &crate::welfare::WelfarePlan,
 ) -> serde_json::Value {
-    let outcome = crate::welfare::run_account(pool, runner, account, claim).await;
+    let outcome = crate::welfare::run_account(pool, runner, account, plan).await;
     let mut body = serde_json::json!({
         "uid": outcome.uid,
         "ok": outcome.ok,

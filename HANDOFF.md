@@ -204,8 +204,7 @@ something the next session needs to know.
 - **No per-routine welfare trigger.** `POST /admin/welfare` takes `uid` and
   `claim`, so a panel can run one account's whole cycle but cannot ask for the
   check-in alone. The routines are already separate functions; the missing piece
-  is a `routine` parameter and the matching argument on the runner.
-- **`/v1/responses` and `/v1/completions` are not routed.** The translation
+  is a `routine` parameter and the matching argument on the runner.- **`/v1/responses` and `/v1/completions` are not routed.** The translation
   exists for Messages only.
 
 ## Verification commands

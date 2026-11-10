@@ -133,6 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worked example per route family, the queue's round-robin / failover / cooldown
   rules, the welfare windows, and a troubleshooting table keyed on the errors the
   gateway actually emits.
+- `POST /admin/welfare` accepts `routine`, a comma-separated list of the parts of
+  a cycle to run: `checkin`, `activity`, `growth`, `travel`, `box`, `butler`.
+  The cycle is one fixed sequence, and a caller sometimes wants one step of it —
+  to re-run the check-in alone after a partial failure instead of paying the
+  inter-call gap for work that is already done. An unknown name is refused with
+  the list of valid ones rather than falling back to the whole cycle: a caller
+  that typed `chekin` wants the check-in, and silently running all six routines
+  would spend its welfare on the wrong thing. The runner is now a dispatch over
+  [`welfare::Routine`], so the sequence is data the caller names rather than a
+  body of code only the scheduler can walk.
 - `observe`: the gateway's own log as an HTTP resource. A `tracing` layer copies
   every event that passes the `RUST_LOG` filter into a bounded ring, so
   `GET /admin/logs?since=N` answers with the lines a reader has not seen —
