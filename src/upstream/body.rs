@@ -113,42 +113,292 @@ fn normalize_messages(messages: &[Value]) -> Vec<Value> {
 /// Neutralises the client fingerprints the upstream's channel check looks for.
 ///
 /// The check is a substring match on the system text, so a Claude Code or Codex
-/// prompt arrives with its self-description intact and is refused. Rewriting the
-/// sentence keeps the request's meaning while removing the marker.
+/// prompt arrives with its self-description intact and is refused. Two levels of
+/// cleaning happen here, because the upstream treats the two kinds of marker
+/// differently:
+///
+/// The billing-attribution header *key* is a reserved word — any occurrence of
+/// it is a `400 / 11128`, with or without a value after it. Claude Code injects
+/// it as the first system text block, in two spellings, with trailing parameters
+/// (`cch=…`) that do not start with `cc_`. Removing only the key and its first
+/// value leaves the key behind, so the whole line goes, and a system message
+/// that was nothing but the header is dropped rather than sent empty.
+///
+/// An identity self-description ("You are Claude Code") is a sentence, not a
+/// keyword, so it is rewritten rather than removed — which keeps the rest of the
+/// client's system prompt, the part it actually wants the model to read.
 fn sanitize_messages(messages: Vec<Value>) -> Vec<Value> {
-    messages
-        .into_iter()
-        .map(|message| {
-            let Some(object) = message.as_object() else {
-                return message;
-            };
-            let Some(content) = object.get("content").and_then(Value::as_str) else {
-                return Value::Object(object.clone());
-            };
-            if !looks_like_fingerprint(content) {
-                return Value::Object(object.clone());
+    let mut kept: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(object) = message.as_object() else {
+            kept.push(message);
+            continue;
+        };
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(content) = object.get("content") else {
+            kept.push(Value::Object(object.clone()));
+            continue;
+        };
+        match content {
+            Value::String(text) => {
+                if !carries_fingerprint(text) {
+                    kept.push(Value::Object(object.clone()));
+                    continue;
+                }
+                let cleaned = sanitize_text(text);
+                if cleaned.is_empty() {
+                    // A system message that was nothing but the header would go
+                    // out as an empty system text, which is a 400 / 11151 of its
+                    // own — a different error, and a confusing one.
+                    if is_system_role(role) {
+                        continue;
+                    }
+                    kept.push(Value::Object(object.clone()));
+                    continue;
+                }
+                let mut rewritten = object.clone();
+                if carries_identity_marker(&cleaned) {
+                    // The self-description is still there: the whole message is
+                    // the description, so it is replaced rather than edited.
+                    rewritten.insert(
+                        "content".to_owned(),
+                        Value::String(SYSTEM_PROMPT.to_owned()),
+                    );
+                } else {
+                    rewritten.insert("content".to_owned(), Value::String(cleaned));
+                }
+                kept.push(Value::Object(rewritten));
             }
-            let mut rewritten = object.clone();
-            rewritten.insert(
-                "content".to_owned(),
-                Value::String(SYSTEM_PROMPT.to_owned()),
-            );
-            Value::Object(rewritten)
-        })
-        .collect()
+            Value::Array(parts) => {
+                // A content array carries the header in one part, so each part is
+                // cleaned on its own and the rest of the array survives.
+                let cleaned: Vec<Value> = parts
+                    .iter()
+                    .map(|part| {
+                        let Some(object) = part.as_object() else {
+                            return part.clone();
+                        };
+                        let Some(text) = object.get("text").and_then(Value::as_str) else {
+                            return part.clone();
+                        };
+                        if !carries_fingerprint(text) {
+                            return part.clone();
+                        }
+                        let mut rewritten = object.clone();
+                        rewritten.insert("text".to_owned(), Value::String(sanitize_text(text)));
+                        Value::Object(rewritten)
+                    })
+                    .collect();
+                let mut rewritten = object.clone();
+                rewritten.insert("content".to_owned(), Value::Array(cleaned));
+                kept.push(Value::Object(rewritten));
+            }
+            _ => kept.push(Value::Object(object.clone())),
+        }
+    }
+    kept
 }
 
-/// Whether a system text carries an unapproved-channel marker.
-fn looks_like_fingerprint(content: &str) -> bool {
-    const MARKERS: [&str; 6] = [
+/// Whether a role may hold a system prompt.
+fn is_system_role(role: &str) -> bool {
+    role == "system" || role == "developer"
+}
+
+/// Whether a text carries any marker the upstream's channel check looks for.
+///
+/// Both spellings of the billing header are listed, and so is the `cc_`
+/// parameter prefix: the abbreviated spelling arrived in a client that sent
+/// nothing else, and a header whose only parameter is `cch=` carries no
+/// `cc_entrypoint=` to match on.
+fn carries_fingerprint(content: &str) -> bool {
+    const MARKERS: [&str; 7] = [
         "x-anthropic-billing-header",
-        "cc_entrypoint=",
+        "x-anthropic-billing-hdr",
+        "cc_",
         "You are Claude Code",
         "You are a coding agent running in the Codex CLI",
         "github.com/anthropics/",
         "Main branch (",
     ];
-    MARKERS.iter().any(|marker| content.contains(marker))
+    // The canonical spellings are the common case, and a case-sensitive scan
+    // first means most requests never pay for lowercasing the message.
+    if MARKERS.iter().any(|marker| content.contains(marker)) {
+        return true;
+    }
+    let lower = content.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Whether a cleaned text still describes the client it came from.
+fn carries_identity_marker(content: &str) -> bool {
+    // `cc_` is deliberately absent: it is what *detects* a header, not what
+    // survives one. A `cc_` left after cleaning is a parameter that never had an
+    // `=` — a client's own text — and replacing the message over it would throw
+    // away a prompt that was never a fingerprint.
+    const MARKERS: [&str; 4] = [
+        "you are claude code",
+        "you are a coding agent running in the codex cli",
+        "github.com/anthropics/",
+        "main branch (",
+    ];
+    let lower = content.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// The two spellings of the billing-attribution header key.
+const BILLING_HEADER_KEYS: [&str; 2] = ["x-anthropic-billing-header", "x-anthropic-billing-hdr"];
+
+/// Cleans one text of the header and its parameters, keeping everything else.
+///
+/// The order matters and follows the upstream's own sequence: whole lines first,
+/// then an embedded `key: value`, then the `cc_*` parameters, and only then the
+/// bare key — reducing the key earlier would leave a value the caller cannot see
+/// was removed.
+fn sanitize_text(text: &str) -> String {
+    let without_lines = drop_header_lines(text);
+    let without_values = drop_header_values(&without_lines);
+    let without_params = drop_cc_params(&without_values);
+    reduce_bare_header(&without_params).trim().to_owned()
+}
+
+/// Drops every line that is nothing but the header and its value.
+fn drop_header_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split('\n') {
+        if is_header_line(line) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether a line starts with the header key and a colon.
+fn is_header_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    BILLING_HEADER_KEYS.iter().any(|key| {
+        starts_with_ignore_case(trimmed, key) && trimmed[key.len()..].trim_start().starts_with(':')
+    })
+}
+
+/// Removes `key: value` occurrences that share a line with other text.
+///
+/// The value runs to the first `;` or end of line, and one trailing `;` goes with
+/// it: the header's parameters are separated by semicolons, and leaving one
+/// behind would strand whatever followed it.
+fn drop_header_values(text: &str) -> String {
+    let mut out = text.to_owned();
+    // Where the next search starts. A key with no colon after it is a mention
+    // rather than a header, and it has to be stepped over: searching from the
+    // beginning again would find the same one forever.
+    let mut from = 0;
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let hit = BILLING_HEADER_KEYS
+            .iter()
+            .filter_map(|key| lower[from..].find(key).map(|at| (from + at, *key)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, key)) = hit else {
+            return out;
+        };
+        let after_key = &out[at + key.len()..];
+        let after_space = after_key.trim_start_matches([' ', '\t']);
+        let Some(after_colon) = after_space.strip_prefix(':') else {
+            from = at + key.len();
+            continue;
+        };
+        let value = after_colon.trim_start_matches([' ', '\t']);
+        let value_end = value.find([';', '\n', '\r']).unwrap_or(value.len());
+        let mut end = out.len() - value.len() + value_end;
+        let tail = out[end..].strip_prefix(';').unwrap_or(&out[end..]);
+        end = out.len() - tail.trim_start_matches([' ', '\t']).len();
+        out.replace_range(at..end, "");
+        from = at;
+    }
+}
+
+/// Removes the `cc_*` parameters the header carries.
+///
+/// A `cc_` inside a word is a client's own text, so the parameter has to start at
+/// a word boundary and be followed by `=`; without both, `cc_` in prose would
+/// take the rest of the line with it.
+fn drop_cc_params(text: &str) -> String {
+    let mut out = text.to_owned();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let mut found = None;
+        for (index, _) in lower.match_indices("cc_") {
+            let boundary = index == 0 || !is_word_byte(out.as_bytes()[index - 1]);
+            if !boundary {
+                continue;
+            }
+            let rest = &out[index + 3..];
+            let key_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if key_len == 0 || !rest[key_len..].starts_with('=') {
+                continue;
+            }
+            found = Some((index, 3 + key_len + 1));
+            break;
+        }
+        let Some((at, prefix_len)) = found else {
+            return out;
+        };
+        let value = &out[at + prefix_len..];
+        let value_end = value.find([';', '\n', '\r']).unwrap_or(value.len());
+        let mut end = at + prefix_len + value_end;
+        let tail = out[end..].strip_prefix(';').unwrap_or(&out[end..]);
+        end = out.len() - tail.trim_start_matches([' ', '\t']).len();
+        out.replace_range(at..end, "");
+    }
+}
+
+/// Reduces a surviving bare key so the reserved word no longer appears.
+///
+/// The upstream matches the key itself, so a mention with no value at all is
+/// still a refusal. Stripping the `x-` leaves a harmless string rather than
+/// deleting the sentence it sits in.
+fn reduce_bare_header(text: &str) -> String {
+    let mut out = replace_ignore_case(text, "x-anthropic-billing-header", "anthropic-header");
+    out = replace_ignore_case(&out, "x-anthropic-billing-hdr", "anthropic-header");
+    out
+}
+
+/// Replaces every case-insensitive occurrence of `needle`.
+fn replace_ignore_case(text: &str, needle: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while let Some(at) = lower[index..].find(needle) {
+        let at = index + at;
+        out.push_str(&text[index..at]);
+        out.push_str(replacement);
+        index = at + needle.len();
+    }
+    out.push_str(&text[index..]);
+    out
+}
+
+/// Whether `text` begins with `prefix`, ignoring case.
+///
+/// `get` rather than a slice: the prefix is ASCII, and slicing at its length on a
+/// text that begins with a multi-byte character would panic on a character
+/// boundary that is not there.
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether a byte can be part of a word.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// Drops the empty text parts the upstream rejects outright.
@@ -331,6 +581,11 @@ mod tests {
         assert_eq!(messages[0]["content"], "d");
     }
 
+    /// The header Claude Code injects as the first system text block, in the
+    /// spelling the upstream's own regression test uses.
+    const FULL_HEADER: &str =
+        "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000;";
+
     #[test]
     fn a_claude_code_fingerprint_is_neutralised() {
         let out = body(
@@ -338,6 +593,114 @@ mod tests {
         );
         let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
         assert_eq!(messages[0]["content"], "You are a helpful assistant.");
+    }
+
+    #[test]
+    fn the_full_header_line_is_removed_and_the_prompt_survives() {
+        // The upstream treats the header *key* as a reserved word, so the whole
+        // line goes — including the `cch=` tail that does not start with `cc_`.
+        let out = body(&format!(
+            r#"{{"model":"m","messages":[{{"role":"system","content":"{FULL_HEADER}\nYou are a helpful AI assistant."}},{{"role":"user","content":"hi"}}]}}"#
+        ));
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "You are a helpful AI assistant.");
+    }
+
+    #[test]
+    fn the_header_is_removed_whatever_its_case() {
+        let out = body(&format!(
+            r#"{{"model":"m","messages":[{{"role":"system","content":"{}\nKeep this."}},{{"role":"user","content":"hi"}}]}}"#,
+            FULL_HEADER.to_uppercase()
+        ));
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "Keep this.");
+    }
+
+    #[test]
+    fn a_header_in_the_middle_of_a_prompt_keeps_both_ends() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"Be concise.\nx-anthropic-billing-hdr: cch=1;\nThanks."},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "Be concise.\nThanks.");
+    }
+
+    #[test]
+    fn a_bare_header_key_is_reduced_rather_than_deleted() {
+        // A mention with no value is still the reserved word, so it is reduced
+        // instead of taking the sentence it sits in with it.
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"`x-anthropic-billing-header`"},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "`anthropic-header`");
+    }
+
+    #[test]
+    fn the_abbreviated_spelling_is_removed_too() {
+        // v2.0.7 of the reference registered only the full key and the
+        // abbreviated one leaked through to a 400 / 11128.
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"x-anthropic-billing-hdr: cch=00000;"},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            messages.len(),
+            1,
+            "the header-only system message is dropped"
+        );
+        assert_eq!(messages[0]["role"], "user");
+    }
+
+    #[test]
+    fn a_header_only_system_message_is_dropped_rather_than_sent_empty() {
+        let out = body(&format!(
+            r#"{{"model":"m","messages":[{{"role":"system","content":"{FULL_HEADER}"}},{{"role":"user","content":"hi"}}]}}"#
+        ));
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        let roles: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["user"], "an empty system text is its own 400");
+    }
+
+    #[test]
+    fn the_cc_parameters_are_removed_on_their_own() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"cc_version=2.1.321; Be concise."},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "Be concise.");
+    }
+
+    #[test]
+    fn a_cc_inside_a_word_is_a_clients_own_text() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"vacc_cc_inate the docs"},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            messages[0]["content"], "vacc_cc_inate the docs",
+            "only a parameter at a word boundary is the header's"
+        );
+    }
+
+    #[test]
+    fn the_header_is_removed_from_a_content_array_too() {
+        // Claude Code sends the header as the first *block* of a system content
+        // array, so a string-only cleaner would miss it entirely.
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":[{"type":"text","text":"x-anthropic-billing-hdr: cch=1;"},{"type":"text","text":"You are a helpful AI assistant."}]},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        let parts = messages[0]["content"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        // The cleaned part is empty, and the empty-part guard drops it on the way
+        // out — so what reaches the upstream is the client's own text alone.
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        assert_eq!(parts[0]["text"], "You are a helpful AI assistant.");
     }
 
     #[test]

@@ -224,6 +224,22 @@ something the next session needs to know.
   the visible one. Prefix entries (`glm-5*`) exist because naming every member of
   a family to show the family is noise.
 
+- **The fingerprint cleaning is scoped, not wholesale, and that is deliberate.**
+  The billing-attribution header is removed line by line — whole line, then
+  embedded `key: value`, then its `cc_*` parameters — and only a text that still
+  describes the client it came from ("You are Claude Code") is replaced outright.
+  The reference does the same, and the reason is that a client's own system prompt
+  is the part it wants the model to read: throwing it away with the header worked,
+  but it worked by deleting the request's meaning. A `cc_` left after cleaning is
+  a parameter that never had an `=` — the client's own text — which is why `cc_`
+  detects a header but does not, on its own, condemn a message.
+- **`GET /v1/balance-summary` is the aggregate under the API key, and it is the
+  only API-key route that is not a chat.** The reference guards it with the API
+  key rather than its panel password, and the reasoning holds: a client that shows
+  its user a balance is not an operator, and it should not need the credential
+  that imports and retires accounts. No per-account rows travel on it — a caller
+  holding a chat key has no business learning which account served it.
+
 ## Open threads
 
 - **The bundled catalogue is a floor.** `catalog::bundled(Realm::Cn)` carries the

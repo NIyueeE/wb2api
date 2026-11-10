@@ -1904,3 +1904,29 @@ async fn a_quiet_registry_lists_nothing_and_clears_nothing() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"lifted\":0"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// The API-facing balance: the same numbers, behind the chat key.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_balance_summary_needs_an_api_key() {
+    let (status, _) = get(app(), "/v1/balance-summary", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = get(app(), "/v1/balance-summary", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_balance_summary_names_no_account() {
+    // A caller holding a chat key has no business learning which account served
+    // it, so the aggregate travels alone.
+    let (status, body) = get(app(), "/v1/balance-summary", Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["unit"], "credit");
+    assert_eq!(parsed["realm"], "cn");
+    assert!(parsed.get("accounts").is_none(), "{body}");
+    assert!(parsed.get("rows").is_none(), "{body}");
+    assert!(!body.contains("seeded"), "{body}");
+}

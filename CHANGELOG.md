@@ -281,12 +281,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   imported, updated, retired or refreshed, a credit sweep — are logged too,
   because a record nobody wrote to is not a record of anything.
 
+### Added
+
+- `GET /v1/balance-summary`: the pool's credit aggregate under the *API* key, so a
+  client that shows its user a balance does not need the credential that imports
+  and retires accounts. The aggregate only — no per-account rows — because a
+  caller holding a chat key has no business learning which account served it.
+  Reads the snapshots already stored and sends nothing upstream, exactly like the
+  admin route it mirrors.
+
 ### Fixed
 
 - `GET /admin/accounts` answers from the account summary, never from the
   credential itself: a listing has to be safe to log and to hand to a browser.
 - The admin routes answer `401` on a bad credential instead of a `200` carrying
   an error body.
+- **The billing-attribution header leaked through in two of its spellings.** The
+  upstream treats `x-anthropic-billing-header` as a reserved word and answers
+  `400 / 11128` for any occurrence of it, and Claude Code injects it as the first
+  system text block — in the full spelling *and* the abbreviated
+  `x-anthropic-billing-hdr`, with trailing parameters (`cch=…`) that do not start
+  with `cc_`. Only the full spelling was registered, so the abbreviated one went
+  out verbatim. The header is now removed as a whole line, then as an embedded
+  `key: value`, then its `cc_*` parameters, and a surviving bare key is reduced to
+  a harmless string; a system message that was nothing but the header is dropped
+  rather than sent empty, which is a `400 / 11151` of its own. This is the
+  reference's v2.0.8 fix (#853 / #854), ported with its regression cases.
+- **A system prompt that carried a header lost the rest of its text.** The
+  fingerprint check replaced the whole message with a generic prompt, so a
+  client's own system prompt was thrown away along with the header. Cleaning is
+  now scoped to the offending line and its parameters, and only a text that
+  still describes the client it came from is replaced outright.
 - **A gzipped chat body went out without its `Content-Encoding` header.** The
   header was pushed onto the list *after* the loop that applied the list to the
   request, so a CLI or VSCode identity sent bytes the upstream was never told

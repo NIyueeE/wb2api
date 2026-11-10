@@ -51,6 +51,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::admin` | 运维路由：登录、账号、刷新、福利 |
 | `api::responses` | `OpenAI` Responses 路由及其翻译 |
 | `api::credits` | 积分路由：池余额与单个账号的资源包 |
+| `api::credits` | 另有 `GET /v1/balance-summary`，API 密钥下的同一份汇总 |
 | `api::logs` | 日志路由：一段有界尾行，以及它的实时流 |
 | `api::stats` | 计数器中间件与统计路由 |
 | `api::models` | 运维视角的目录：来源与倍率 |

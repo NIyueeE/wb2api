@@ -722,6 +722,22 @@ billing request per account. An account whose snapshot has never been taken
 stays unknown — `balance: null` with `accountsWithCreditData: 0` — rather than
 being reported as a zero balance.
 
+An API client can read the same aggregate under its own key, on
+`/v1/balance-summary`:
+
+```bash
+curl -s -H 'Authorization: Bearer key-one' localhost:8788/v1/balance-summary
+```
+
+```json
+{"balance":320.5,"unit":"credit","realm":"cn","accountsEnabled":1,
+ "accountsWithCreditData":1,"updatedAt":1794244477}
+```
+
+The aggregate only: a caller holding a chat key has no business learning which
+account served it, so no per-account rows travel on that route. Refresh it the
+same way, with `POST /admin/credits`.
+
 To take or renew the snapshots:
 
 ```bash

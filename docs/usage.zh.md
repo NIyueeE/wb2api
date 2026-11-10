@@ -650,6 +650,20 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 次刷新都要在每个账号上花掉一次计费请求。从没抓过快照的账号保持"未知"——
 `balance: null` 且 `accountsWithCreditData: 0`——而不是被报成余额为 0。
 
+API 客户端可以用自己的密钥读同一份汇总，走 `/v1/balance-summary`：
+
+```bash
+curl -s -H 'Authorization: Bearer key-one' localhost:8788/v1/balance-summary
+```
+
+```json
+{"balance":320.5,"unit":"credit","realm":"cn","accountsEnabled":1,
+ "accountsWithCreditData":1,"updatedAt":1794244477}
+```
+
+只有汇总：拿着聊天密钥的调用方没理由知道是哪个账号服务了它，所以这条路由不带
+按账号的行。刷新方式一样，用 `POST /admin/credits`。
+
 抓取或更新快照：
 
 ```bash

@@ -61,6 +61,40 @@ pub async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Respo
     Json(credits::summary(&accounts)).into_response()
 }
 
+/// `GET /v1/balance-summary`: the pool's balance, for an API client.
+///
+/// The same numbers as `GET /admin/credits`, behind the API key rather than the
+/// admin credential: a client that shows its user a balance is not an operator,
+/// and it should not need the credential that imports and retires accounts. The
+/// answer is the aggregate only — no per-account rows — because a caller holding
+/// a chat key has no business learning which account served it.
+pub async fn balance_summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !super::authorized(&headers, &state.settings) {
+        return super::ApiError::openai(crate::error::Error::TokenExpired(
+            "missing or invalid API key".to_owned(),
+        ))
+        .into_response();
+    }
+    let accounts = match list(&state.pool) {
+        Ok(accounts) => accounts,
+        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+    };
+    let summary = credits::summary(&accounts);
+    // The aggregate, and nothing that names an account.
+    Json(serde_json::json!({
+        "balance": summary.get("balance").cloned().unwrap_or(serde_json::Value::Null),
+        "unit": summary.get("unit").cloned().unwrap_or(serde_json::Value::Null),
+        "realm": crate::realm::Realm::default().as_str(),
+        "accountsEnabled": summary.get("accounts").cloned().unwrap_or(serde_json::Value::from(0)),
+        "accountsWithCreditData": summary
+            .get("accountsWithCreditData")
+            .cloned()
+            .unwrap_or(serde_json::Value::from(0)),
+        "updatedAt": summary.get("updatedAt").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+    .into_response()
+}
+
 /// `POST /admin/credits`: refresh every account's snapshot.
 ///
 /// The pause between accounts is the upstream's anti-bot floor, the same one the

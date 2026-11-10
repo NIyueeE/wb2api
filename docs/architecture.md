@@ -54,6 +54,7 @@ into what the client asked for.
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
 | `api::responses` | the `OpenAI` Responses routes and their translation |
 | `api::credits` | the credit routes: the pool balance and one account's packages |
+| `api::credits` | also `GET /v1/balance-summary`, the aggregate under the API key |
 | `api::logs` | the log routes: a bounded tail and a live stream of it |
 | `api::stats` | the counter middleware and the stats route |
 | `api::models` | the operator's catalogue view: provenance and rates |

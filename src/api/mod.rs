@@ -283,6 +283,7 @@ pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(openai::models))
+        .route("/v1/balance-summary", get(credits::balance_summary))
         .route("/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/chat/completions", post(openai::chat_completions))
