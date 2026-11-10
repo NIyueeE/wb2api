@@ -17,6 +17,7 @@
 //! | [`store`] | the on-disk account store |
 //! | [`pool`] | account selection, cooldowns and in-flight slots |
 //! | [`http`] | the shared HTTP client and JSON helpers |
+//! | [`observe`] | the gateway's own log, kept in a ring and served over HTTP |
 //! | [`auth`] | device-code OAuth login and token refresh |
 //! | [`password`] | the operator password: digest, verification, change |
 //! | [`session`] | the admin sessions a password login mints |
@@ -49,6 +50,7 @@ pub mod credits;
 pub mod error;
 pub mod http;
 pub mod identity;
+pub mod observe;
 pub mod password;
 pub mod pool;
 pub mod realm;

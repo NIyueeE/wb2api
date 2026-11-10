@@ -44,6 +44,40 @@ API 密钥永远开不了管理路由，管理密钥也永远开不了聊天：�
 `Ctrl-C` 会干净地关停：HTTP 服务排空，福利循环取消，进程打印
 `wb2api: stopped`。
 
+## 让浏览器页面调得动网关
+
+控制面板几乎注定和网关不同源——开发服务器、静态托管，有时候还是一个
+`file://` 页面——而浏览器不会让这样的页面读取跨源响应，除非网关明确说可以。
+允许哪些页面，是一项配置：
+
+```bash
+WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
+```
+
+条目按整个 `scheme://host[:port]` 比较，忽略大小写和结尾的斜杠——这正是浏览器
+发出来的形式，也是运维从地址栏复制出来的形式。`*` 覆盖任意来源。没列进来的来源
+一个策略头都拿不到，浏览器自己就会拒掉响应：
+
+```bash
+# 浏览器在真正请求之前发的预检
+curl -i -X OPTIONS -H 'Origin: http://localhost:5173' \
+  http://127.0.0.1:8788/admin/accounts
+```
+
+```
+HTTP/1.1 204 No Content
+access-control-allow-origin: http://localhost:5173
+access-control-allow-methods: GET, POST, PATCH, DELETE, OPTIONS
+access-control-allow-headers: Authorization, Content-Type
+access-control-max-age: 600
+vary: Origin
+```
+
+什么都不配时，网关的行为和以前完全一样：只许同源，这样全新安装不会悄悄变成
+一个跨源 API。会话令牌走 `Authorization` 头而不是 cookie，所以放开一个来源只是
+让那个来源的页面**发送**它已经持有的令牌——和从那台机器上 `curl` 一遍的权力
+相同。这里刻意没有 `Allow-Credentials`。
+
 ## 登录
 
 全新安装既没有密钥也没有密码，所以第一次启动会生成一个：
@@ -605,6 +639,45 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 每日签到只存在于国内区域，而且它跑在计费主机上而不是对话主机上，这就是唯一没办
 法指向桩上游的例行。
 
+## 读日志
+
+网关记下的每一件事——运维动作、一轮福利、一次失败的刷新、一个够不着的目录上游
+——都留在一个有界环里，并且能通过 HTTP 读，于是面板可以显示你不在的时候发生了
+什么，不需要宿主机的 shell。
+
+```bash
+# 你还没看过的行，旧的在前
+curl -s -H 'Authorization: Bearer <token>' \
+  'http://127.0.0.1:8788/admin/logs?since=14&limit=20'
+```
+
+```json
+{"seq":18,"lines":[{"seq":15,"at":1794276925006,"iso":"10:15:25.006",
+                    "level":"INFO","target":"wb2api::api::admin",
+                    "message":"an operator imported the account demo-uid-0001"}]}
+```
+
+`seq` 就是续读位置：把见过的最后一个作为 `since` 传进去，拿到的就只有新的。环里
+只留最近 500 行，所以离开一小时的读者会看到最近 500 行、漏掉中间那段——每隔几秒
+轮询的面板永远察觉不到。
+
+实时尾行，给 shell 用，或者给一个不想轮询的活动流用：
+
+```bash
+curl -N -H 'Authorization: Bearer <token>' \
+  http://127.0.0.1:8788/admin/logs/stream
+```
+
+```
+event: log
+data: 10:15:44.102 INFO wb2api::welfare: [demo-uid-0001] 签到成功，连签 5 天
+```
+
+两个路由都要管理凭证。`RUST_LOG` 决定什么进环，和决定什么打到终端完全一样：默认
+只留 `info` 及以上，调到 `debug` 才会多出那些上游失败——正是它们解释了模型列表
+为什么是空的、积分扫描为什么一个都没刷新到。网关从不记录凭证——没有任何一条日志
+会写出访问令牌或刷新令牌——所以只要调用方已认证，这条尾行可以交给浏览器。
+
 ## 把客户端接上来
 
 OpenAI 形状的客户端：
@@ -659,3 +732,6 @@ podman run -d --rm -p 8788:8788 \
 | 导入后 `/admin/accounts` 是空的 | 导入被拒绝了 | 答案里写了原因；没有 uid 的凭证会被拒 |
 | `503` 里带 `check this machine's network` | 到上游主机没有路由 | 修网络；账号不会被停 |
 | 容器里 `500 io error: Permission denied` | 挂载的 accounts 目录不可写 | `--userns=keep-id`，或者把目录拷进去 |
+| 浏览器页面拿不到回答，控制台点名 `CORS` | 页面的来源不在 `WB_CORS_ORIGINS` 里 | 加上 `scheme://host[:port]` 再重启；没列进来的来源一个策略头都没有 |
+| 面板跑一会儿后每个 `/admin/*` 都 `401` | 会话过期了（默认 12 小时） | 重新登录；要更久就调 `WB_ADMIN_SESSION_TTL_SECS` |
+| `/admin/logs` 停在一行更旧的地方 | 环里只留了最近 500 行 | 带 `since=` 轮询，或者改看 `/admin/logs/stream` |

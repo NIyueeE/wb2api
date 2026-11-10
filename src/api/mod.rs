@@ -9,7 +9,9 @@
 
 pub mod admin;
 pub mod claude;
+pub mod cors;
 pub mod credits;
+pub mod logs;
 pub mod openai;
 pub mod responses;
 pub mod session;
@@ -52,6 +54,8 @@ pub struct AppState {
     pub sessions: Arc<Sessions>,
     /// The rolling budget of failed password logins.
     pub login_limiter: Arc<LoginLimiter>,
+    /// The gateway's own log, readable over HTTP.
+    pub logs: crate::observe::LogRing,
 }
 
 impl AppState {
@@ -94,6 +98,16 @@ impl AppState {
         self
     }
 
+    /// Replaces the log ring this state serves.
+    ///
+    /// `serve` installs the tracing layer over the same ring it puts in the
+    /// state, so what a reader sees over HTTP is what the terminal shows.
+    #[must_use]
+    pub fn with_logs(mut self, ring: crate::observe::LogRing) -> Self {
+        self.logs = ring;
+        self
+    }
+
     /// Builds the shared pieces every constructor needs.
     fn assemble(
         settings: Arc<Settings>,
@@ -121,6 +135,7 @@ impl AppState {
             password: Arc::new(std::sync::Mutex::new(password)),
             sessions,
             login_limiter: Arc::new(LoginLimiter::default()),
+            logs: crate::observe::LogRing::new(),
         }
     }
 }
@@ -207,7 +222,7 @@ impl IntoResponse for ApiError {
 
 /// Builds the router.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(openai::models))
         .route("/models", get(openai::models))
@@ -242,7 +257,11 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/credits", get(credits::summary))
         .route("/admin/credits", post(credits::refresh))
         .route("/admin/credits/{uid}", get(credits::detail))
-        .with_state(state)
+        .route("/admin/logs", get(logs::recent))
+        .route("/admin/logs/stream", get(logs::stream));
+    // The browser policy wraps every route, so a preflight for any path above
+    // is answered before that route's own method set is consulted.
+    cors::layer(router, &state.settings).with_state(state)
 }
 
 /// A liveness probe that needs no credentials.

@@ -50,6 +50,43 @@ is what the next section is about.
 `Ctrl-C` shuts down cleanly: the HTTP server drains, the welfare loop is
 cancelled, and the process prints `wb2api: stopped`.
 
+## Let a browser page call the gateway
+
+A control panel is a separate origin from the gateway almost by definition — a
+dev server, a static host, sometimes a `file://` page — and a browser refuses to
+let such a page read a cross-origin answer unless the gateway says it may. The
+list of pages that may is configured:
+
+```bash
+WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
+```
+
+An entry is compared on the whole `scheme://host[:port]`, lowercased, with a
+trailing slash ignored — that is what a browser sends and what an operator
+copies out of the address bar. `*` covers any origin. An origin that is not
+listed gets no policy header at all, so the browser refuses the response itself:
+
+```bash
+# the preflight a browser sends before the real request
+curl -i -X OPTIONS -H 'Origin: http://localhost:5173' \
+  http://127.0.0.1:8788/admin/accounts
+```
+
+```
+HTTP/1.1 204 No Content
+access-control-allow-origin: http://localhost:5173
+access-control-allow-methods: GET, POST, PATCH, DELETE, OPTIONS
+access-control-allow-headers: Authorization, Content-Type
+access-control-max-age: 600
+vary: Origin
+```
+
+With nothing configured the gateway answers exactly as it did before: same-origin
+only, so a fresh install is not quietly turned into a cross-origin API. The
+session token travels in the `Authorization` header rather than a cookie, so
+allowing an origin lets a page *send* a token it already holds — the same power
+a `curl` from that machine has. There is deliberately no `Allow-Credentials`.
+
 ## Sign in
 
 A fresh install has no keys and no password, so the first start mints one:
@@ -670,6 +707,49 @@ The daily check-in exists only in the China region, and it runs against the
 billing host rather than the conversation host, which is why it is the one
 routine that cannot be pointed at a stub.
 
+## Read the log
+
+Everything the gateway records — an operator action, a welfare cycle, a failed
+refresh, a catalogue that could not be reached — is kept in a bounded ring and
+served over HTTP, so a panel can show what happened while you were away without
+shell access to the host.
+
+```bash
+# the lines you have not seen yet, oldest first
+curl -s -H 'Authorization: Bearer <token>' \
+  'http://127.0.0.1:8788/admin/logs?since=14&limit=20'
+```
+
+```json
+{"seq":18,"lines":[{"seq":15,"at":1794276925006,"iso":"10:15:25.006",
+                    "level":"INFO","target":"wb2api::api::admin",
+                    "message":"an operator imported the account demo-uid-0001"}]}
+```
+
+`seq` is where to resume from: pass the last one you saw as `since` and you get
+only what is new. The ring holds the last 500 lines, so a reader that was away
+for an hour sees the most recent 500 and misses the middle — a panel that polls
+every few seconds never notices.
+
+A live tail, for a shell or for an activity feed that does not want to poll:
+
+```bash
+curl -N -H 'Authorization: Bearer <token>' \
+  http://127.0.0.1:8788/admin/logs/stream
+```
+
+```
+event: log
+data: 10:15:44.102 INFO wb2api::welfare: [demo-uid-0001] 签到成功，连签 5 天
+```
+
+Both routes need the admin credential. `RUST_LOG` decides what lands in the ring
+exactly as it decides what reaches the terminal: the default keeps `info` and
+above, and raising it to `debug` adds the upstream failures that explain an
+empty model list or a credit sweep that refreshed nothing. The gateway never
+logs a credential — no log statement names an access or refresh token — so the
+tail is safe to hand to a browser once the caller is authenticated.
+
 ## Point a client at the gateway
 
 OpenAI-shaped clients:
@@ -728,3 +808,6 @@ in instead of mounting it.
 | `/admin/accounts` is empty after an import | the import was refused | the answer says why; a credential with no uid is rejected |
 | `check this machine's network` in a `503` | no route to the upstream host | fix the network; the account is not parked |
 | `500 io error: Permission denied` in a container | the bind-mounted accounts directory is not writable | `--userns=keep-id`, or copy the directory in |
+| a browser page gets no answer, and the console names `CORS` | the page's origin is not in `WB_CORS_ORIGINS` | add `scheme://host[:port]` and restart; an unlisted origin gets no policy header |
+| the panel sees `401` on every `/admin/*` call after a while | the session expired (12h by default) | sign in again; raise `WB_ADMIN_SESSION_TTL_SECS` for a longer one |
+| `/admin/logs` stops at an older line | the ring kept only the last 500 lines | poll with `since=`, or watch `/admin/logs/stream` instead |

@@ -167,6 +167,23 @@ something the next session needs to know.
   docs-only gate path is the one shortcut left, and it is sound: it skips only
   fmt / machete / clippy, keeps the secret scan and the docs gate, and refuses
   to claim the shortcut on an empty change set.
+- **The log is one log, and the HTTP view is not a second source.**
+  `observe::RingLayer` sits in the same `tracing` registry as the terminal
+  formatter and copies every event that passes the `RUST_LOG` filter, so
+  `/admin/logs` can never disagree with what the process printed. Feeding the
+  ring from call sites instead would have meant two places deciding what counts
+  as an event, and a `debug!` raised for the terminal would silently not reach
+  the panel. The trade-off is that a welfare cycle, an operator action or a
+  credit sweep is only visible if it is logged — so those were moved to the
+  place where they happen (`welfare::run_account`, the admin handlers) rather
+  than left to the scheduler, which was the only caller that logged them.
+- **CORS is a configured allowlist, and the default is "off".** A gateway with
+  no panel configured answers cross-origin requests exactly as it did before the
+  policy existed, so adding the layer cannot widen a deployment's surface on its
+  own. `*` is supported but echoes the caller's own origin rather than the
+  literal star, because some clients reject a wildcard. There is no
+  `Allow-Credentials` and no cookie session: the token is in the
+  `Authorization` header, which is what lets the policy stay this small.
 
 ## Open threads
 
@@ -181,7 +198,13 @@ something the next session needs to know.
   identity headers send `X-API-Key` when the token has that prefix, but there is
   no import path for one and the credits endpoints are not wired.
 - **No usage ledger.** Nothing records tokens or credits per request; the
-  reference's `usage.jsonl` is not ported.
+  reference's `usage.jsonl` is not ported. The log ring records what happened,
+  not how much each request cost — a per-request accounting would need its own
+  bounded store and is the next obvious panel feature.
+- **No per-routine welfare trigger.** `POST /admin/welfare` takes `uid` and
+  `claim`, so a panel can run one account's whole cycle but cannot ask for the
+  check-in alone. The routines are already separate functions; the missing piece
+  is a `routine` parameter and the matching argument on the runner.
 - **`/v1/responses` and `/v1/completions` are not routed.** The translation
   exists for Messages only.
 

@@ -93,6 +93,7 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "accountsDir": settings.accounts_dir.display().to_string(),
         "apiKeys": settings.api_keys.len(),
         "adminKeys": settings.admin_keys.len(),
+        "corsOrigins": settings.cors_origins.clone(),
         "maxConcurrentChat": settings.max_concurrent_chat,
         "accountSlotWaitSecs": settings.account_slot_wait.as_secs(),
         "modelsCacheTtlSecs": settings.models_cache_ttl.as_secs(),
@@ -154,6 +155,7 @@ pub async fn import_account(
         Ok(()) => {
             let stored =
                 find(&state.pool, &uid).map_or(serde_json::Value::Null, |entry| summary(&entry));
+            tracing::info!("an operator imported the account {uid}");
             (StatusCode::CREATED, Json(stored)).into_response()
         }
         Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
@@ -183,13 +185,15 @@ pub async fn patch_account(
     });
     match outcome {
         Ok(()) => match find(&state.pool, &uid) {
-            Some(account) => Json(summary(&account)).into_response(),
+            Some(account) => {
+                tracing::info!("an operator updated the account {uid}");
+                Json(summary(&account)).into_response()
+            }
             None => Json(serde_json::json!({"error": "the account vanished"})).into_response(),
         },
         Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
     }
 }
-
 /// `DELETE /admin/accounts/{uid}`: retire one account and delete its file.
 pub async fn delete_account(
     State(state): State<AppState>,
@@ -200,7 +204,10 @@ pub async fn delete_account(
         return deny();
     }
     match state.pool.remove(&uid) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            tracing::info!("an operator retired the account {uid}");
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
     }
 }
@@ -223,6 +230,7 @@ pub async fn refresh_account(
             let _ = state.pool.update(&uid, |stored| {
                 *stored = account.clone();
             });
+            tracing::info!("an operator refreshed the token of {uid}");
             Json(serde_json::json!({
                 "ok": true,
                 "uid": uid,
@@ -238,6 +246,7 @@ pub async fn refresh_account(
             let _ = state.pool.update(&uid, |stored| {
                 stored.token_expired = expired;
             });
+            tracing::warn!("the token refresh of {uid} failed: {err}");
             Json(serde_json::json!({
                 "ok": false,
                 "uid": uid,
@@ -490,6 +499,9 @@ pub async fn session_start(
     }
     state.login_limiter.clear();
     let token = state.sessions.issue();
+    // A sign-in is the one event an operator wants in the record even when
+    // nothing else happens: it says who held the keys and when.
+    tracing::info!("an admin session was opened");
     Json(serde_json::json!({
         "token": token,
         "expiresInSecs": state.settings.session_ttl.as_secs(),

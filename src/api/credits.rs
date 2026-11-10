@@ -110,6 +110,7 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
     body["busy"] = serde_json::Value::Bool(false);
     body["refreshed"] = serde_json::Value::from(refreshed);
     body["failed"] = serde_json::Value::from(failed);
+    tracing::info!("the credit sweep refreshed {refreshed} account(s); {failed} failed");
     Json(body).into_response()
 }
 

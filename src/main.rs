@@ -44,7 +44,12 @@ enum Command {
 }
 
 fn main() {
-    init_tracing();
+    // The ring is built before the subscriber is installed, because the
+    // subscriber's job is to feed it; the same ring is handed to the router
+    // further down, which is what makes the log readable over HTTP. It is not
+    // called `ring` because a crate of that name is already in scope.
+    let log_ring = wb2api::observe::LogRing::new();
+    init_tracing(&log_ring);
     let cli = Cli::parse();
     let mut settings = Settings::from_env();
     settings.accounts_dir = cli.accounts_dir;
@@ -68,7 +73,7 @@ fn main() {
     };
 
     let outcome = match cli.command {
-        Command::Serve { host, port } => runtime.block_on(serve(&settings, host, port)),
+        Command::Serve { host, port } => runtime.block_on(serve(&settings, host, port, &log_ring)),
     };
     if let Err(err) = outcome {
         eprintln!("wb2api: {err}");
@@ -80,14 +85,17 @@ fn main() {
 ///
 /// `RUST_LOG` wins when set; otherwise the gateway logs at `info` and its
 /// dependencies stay quiet, so an operator sees the gateway's own progress
-/// without a wall of connection chatter.
-fn init_tracing() {
+/// without a wall of connection chatter. The same events are copied into the
+/// ring, which is the log the admin routes serve — one log, two readers.
+fn init_tracing(ring: &wb2api::observe::LogRing) {
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::prelude::*;
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wb2api=info,warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(wb2api::observe::RingLayer::new(ring.clone()))
         .try_init();
 }
 
@@ -96,6 +104,7 @@ async fn serve(
     settings: &Settings,
     host: Option<String>,
     port: Option<u16>,
+    log_ring: &wb2api::observe::LogRing,
 ) -> wb2api::error::Result<()> {
     let mut settings = settings.clone();
     if let Some(host) = host {
@@ -130,7 +139,8 @@ async fn serve(
         std::sync::Arc::clone(&pool),
         channel,
     )
-    .with_password(password);
+    .with_password(password)
+    .with_logs(log_ring.clone());
     let still_bootstrap = state
         .password
         .lock()

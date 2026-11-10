@@ -133,6 +133,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worked example per route family, the queue's round-robin / failover / cooldown
   rules, the welfare windows, and a troubleshooting table keyed on the errors the
   gateway actually emits.
+- `observe`: the gateway's own log as an HTTP resource. A `tracing` layer copies
+  every event that passes the `RUST_LOG` filter into a bounded ring, so
+  `GET /admin/logs?since=N` answers with the lines a reader has not seen —
+  numbered, so the next call resumes where the last one stopped — and
+  `GET /admin/logs/stream` holds the connection open and pushes each line as it
+  is written. There is no second code path that "also records" something: one
+  subscriber feeds the terminal and the ring, so what an operator reads is
+  exactly what the process printed. The ring keeps 500 lines and the live
+  channel 16 readers, both bounded so a slow client cannot grow the process — a
+  tail that falls behind loses the lines it missed rather than slowing the
+  request path. The gateway never logs a credential, which is what makes the
+  tail safe to hand to a browser once the caller is authenticated.
+- `api::cors` and `WB_CORS_ORIGINS`: the browser origin policy, because a
+  control panel is a separate origin from the gateway almost by definition. An
+  entry is compared on the whole `scheme://host[:port]`, lowercased, with a
+  trailing slash ignored; `*` covers any origin. The layer answers the preflight
+  itself — the routes declare no `OPTIONS` handler, so a preflight that reached
+  them would be a `405` and the browser would never send the real request — and
+  stamps `Access-Control-Allow-Origin` plus `Vary: Origin` on the answers it
+  allows. With nothing configured it only forwards, so a same-origin deployment
+  behaves exactly as before and a fresh install is not quietly turned into a
+  cross-origin API. The session token travels in the `Authorization` header
+  rather than a cookie, so allowing an origin lets a page send a token it
+  already holds — the same power a `curl` from that machine has — and there is
+  deliberately no `Allow-Credentials`.
 
 ### Changed
 
@@ -164,6 +189,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name — including a stale or wrong one — passed the old check. The matching
   `check-docs` assertion still proves the recipe runs the binary.
 - `Account::note_failure` takes a `Duration` rather than a second count.
+- **A welfare cycle is logged where it runs, not where it was triggered from.**
+  `welfare::run_account` logs the outcome itself, so a cycle the operator
+  triggers by hand leaves the same record as one the scheduler triggers. Before,
+  only the scheduled path logged, and a manual run was invisible in the log the
+  admin routes serve. The operator's own actions — a session opened, an account
+  imported, updated, retired or refreshed, a credit sweep — are logged too,
+  because a record nobody wrote to is not a record of anything.
 
 ### Fixed
 

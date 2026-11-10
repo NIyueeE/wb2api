@@ -54,8 +54,38 @@ into what the client asked for.
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
 | `api::responses` | the `OpenAI` Responses routes and their translation |
 | `api::credits` | the credit routes: the pool balance and one account's packages |
+| `api::logs` | the log routes: a bounded tail and a live stream of it |
+| `api::cors` | the browser origin policy, applied to every route |
+| `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
+
+## The log as a resource
+
+The gateway logs to the terminal and to a bounded ring at the same time, from one
+[`tracing`] subscriber: [`observe::RingLayer`] copies every event that passes the
+`RUST_LOG` filter into the ring, and [`api::logs`] serves it. There is no second
+code path that "also records" something, so what an operator reads over HTTP is
+exactly what the process printed — no more, no less.
+
+Two shapes are served, because a panel and a shell want different things.
+`GET /admin/logs?since=N` answers with the lines a reader has not seen, numbered
+so the next call resumes; `GET /admin/logs/stream` holds the connection open and
+pushes each line as it is written. The ring keeps 500 lines and the live channel
+16 readers, both bounded so a slow client cannot grow the process: a tail that
+falls behind loses the lines it missed rather than slowing the request path.
+
+The gateway never logs a credential. No log statement names an access or
+refresh token, which is what makes the tail safe to hand to a browser once the
+caller is authenticated.
+
+The browser policy is a separate concern and a separate module.
+[`api::cors`] wraps every route with the configured origin list, answers the
+preflight itself (the routes declare no `OPTIONS` handler, so a preflight that
+reached them would be a `405` and the browser would never send the real
+request), and stamps `Access-Control-Allow-Origin` plus `Vary: Origin` on the
+answers it allows. With no origin configured the layer only forwards, which is
+why a same-origin deployment behaves exactly as it did before the policy existed.
 
 ## Extension points
 
@@ -92,6 +122,7 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_ACCOUNTS_DIR` | `accounts` | where credential files live |
 | `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens for the LLM routes; empty means open |
 | `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; a separate set, no fallback |
+| `WB_CORS_ORIGINS` | *(empty)* | comma-separated origins a browser page may call from; empty means same-origin only |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |

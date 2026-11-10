@@ -29,6 +29,9 @@
 | `src/api/admin.rs` | the `/admin/*` routes: login, accounts, refresh, welfare |
 | `src/api/responses.rs` | the `OpenAI` Responses routes and their translation |
 | `src/api/credits.rs` | the credit routes |
+| `src/api/logs.rs` | the log routes: the tail and the live stream |
+| `src/api/cors.rs` | the browser origin policy |
+| `src/observe.rs` | the log ring and the `tracing` layer that feeds it |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and derivation |

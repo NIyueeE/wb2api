@@ -29,6 +29,9 @@
 | `src/api/admin.rs` | `/admin/*` 路由：登录、账号、刷新、福利 |
 | `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
 | `src/api/credits.rs` | 积分路由 |
+| `src/api/logs.rs` | 日志路由：尾行与实时流 |
+| `src/api/cors.rs` | 浏览器来源策略 |
+| `src/observe.rs` | 日志环，以及喂它的 `tracing` layer |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |

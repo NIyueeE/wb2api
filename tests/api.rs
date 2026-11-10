@@ -1260,3 +1260,215 @@ async fn the_refresh_flag_accepts_the_short_forms() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"remain\":30.0"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// The browser policy: which origins a page may call from.
+// ---------------------------------------------------------------------------
+
+/// Sends a request the way a browser does and returns the whole response, so
+/// the policy headers can be read.
+async fn from_origin(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    origin: &str,
+    key: Option<&str>,
+) -> axum::http::Response<axum::body::Body> {
+    let mut request = Request::builder().method(method).uri(path);
+    request = request.header("origin", origin);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    let request = request
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    app.oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"))
+}
+
+/// Builds the router with an origin list, over a seeded directory.
+fn cors_app(tag: &str, origins: &[&str]) -> axum::Router {
+    router(AppState::new(
+        Arc::new(Settings {
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            cors_origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
+            ..Settings::default()
+        }),
+        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ))
+}
+
+#[tokio::test]
+async fn a_listed_origin_gets_the_policy_on_a_preflight() {
+    let response = from_origin(
+        cors_app("preflight", &["http://panel.example"]),
+        "OPTIONS",
+        "/admin/accounts",
+        "http://panel.example",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let headers = response.headers();
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://panel.example")
+    );
+    let methods = headers
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(methods.contains("PATCH"), "{methods}");
+    assert!(methods.contains("DELETE"), "{methods}");
+    // The panel sends a token in this header, so it has to be allowed.
+    let allowed = headers
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(allowed.contains("Authorization"), "{allowed}");
+}
+
+#[tokio::test]
+async fn an_unlisted_origin_is_not_given_the_policy() {
+    let response = from_origin(
+        cors_app("stranger", &["http://panel.example"]),
+        "OPTIONS",
+        "/admin/accounts",
+        "http://evil.example",
+        None,
+    )
+    .await;
+    // The preflight is answered — with no origin on it, so the browser refuses
+    // the real request on its own.
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_real_request_from_a_listed_origin_is_stamped() {
+    let response = from_origin(
+        cors_app("stamped", &["http://panel.example"]),
+        "GET",
+        "/admin/config",
+        "http://panel.example",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://panel.example")
+    );
+    // A shared cache must not serve one origin's answer to another.
+    assert_eq!(
+        response.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+}
+
+#[tokio::test]
+async fn a_gateway_with_no_origin_list_behaves_as_before() {
+    // Nothing configured: the preflight reaches the route, which declares no
+    // OPTIONS handler, and no policy header appears on the answer.
+    let response = from_origin(
+        cors_app("unset", &[]),
+        "OPTIONS",
+        "/admin/accounts",
+        "http://panel.example",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The log routes: the gateway's own record, over HTTP.
+// ---------------------------------------------------------------------------
+
+/// Builds the router over a log ring the test can fill first.
+fn logs_app(tag: &str) -> (axum::Router, wb2api::observe::LogRing) {
+    let ring = wb2api::observe::LogRing::new();
+    let state = AppState::new(
+        Arc::new(Settings {
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        Arc::new(StubChannel),
+    )
+    .with_logs(ring.clone());
+    (router(state), ring)
+}
+
+#[tokio::test]
+async fn the_log_route_needs_admin_credentials() {
+    let (app, _ring) = logs_app("denied");
+    let (status, _) = get(app, "/admin/logs", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_log_route_serves_what_the_ring_holds() {
+    let (app, ring) = logs_app("filled");
+    ring.push(
+        "INFO".to_owned(),
+        "wb2api::test".to_owned(),
+        "the pool is empty".to_owned(),
+    );
+    ring.push(
+        "WARN".to_owned(),
+        "wb2api::test".to_owned(),
+        "an account was cooled down".to_owned(),
+    );
+    let (status, body) = get(app, "/admin/logs", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["seq"], 2);
+    let lines = parsed["lines"].as_array().map_or(&[][..], Vec::as_slice);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["message"], "the pool is empty");
+    assert_eq!(lines[0]["level"], "INFO");
+    assert_eq!(lines[1]["message"], "an account was cooled down");
+    assert!(lines[0]["iso"].is_string(), "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_log_reader_resumes_after_its_own_position() {
+    let (app, ring) = logs_app("resume");
+    ring.push("INFO".to_owned(), "t".to_owned(), "first".to_owned());
+    let (_, body) = get(app.clone(), "/admin/logs", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let seq = parsed["seq"].as_u64().unwrap_or_default();
+    ring.push("INFO".to_owned(), "t".to_owned(), "second".to_owned());
+    let (status, body) = get(app, &format!("/admin/logs?since={seq}"), Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let lines = parsed["lines"].as_array().map_or(&[][..], Vec::as_slice);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["message"], "second");
+}
+
+#[tokio::test]
+async fn the_log_stream_needs_admin_credentials() {
+    let (app, _ring) = logs_app("stream-denied");
+    let (status, _) = get(app, "/admin/logs/stream", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

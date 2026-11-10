@@ -57,9 +57,10 @@ pub struct WelfareOutcome {
 /// Runs one account's cycle and persists what it learned.
 ///
 /// Both the background scheduler and `POST /admin/welfare` go through here, so
-/// there is exactly one place that decides which fields a finished cycle writes
-/// back to the credential file. A persistence failure is logged, not returned:
-/// the cycle itself succeeded, and the next one redoes the work.
+/// this is the one place that decides which fields a finished cycle writes back
+/// to the credential file — and the one place that logs it. A persistence
+/// failure is logged, not returned: the cycle itself succeeded, and the next one
+/// redoes the work.
 pub async fn run_account(
     pool: &crate::pool::AccountPool,
     runner: &WelfareRunner,
@@ -77,6 +78,19 @@ pub async fn run_account(
             }) {
                 tracing::warn!("cannot persist the welfare state of {uid}: {err}");
             }
+            // The cycle is logged here rather than by the caller, so a cycle the
+            // operator triggered by hand leaves the same record as one the
+            // scheduler triggered — which is what makes the log a feed.
+            if report.ok {
+                for line in &report.logs {
+                    tracing::info!("[{uid}] {line}");
+                }
+            } else {
+                tracing::warn!("[{uid}] the welfare cycle finished with failures");
+                for line in &report.logs {
+                    tracing::info!("[{uid}] {line}");
+                }
+            }
             WelfareOutcome {
                 uid,
                 ok: report.ok,
@@ -85,13 +99,16 @@ pub async fn run_account(
                 error: None,
             }
         }
-        Err(err) => WelfareOutcome {
-            uid,
-            ok: false,
-            earned_credit: 0,
-            logs: Vec::new(),
-            error: Some(err.to_string()),
-        },
+        Err(err) => {
+            tracing::warn!("the welfare cycle failed for {uid}: {err}");
+            WelfareOutcome {
+                uid,
+                ok: false,
+                earned_credit: 0,
+                logs: Vec::new(),
+                error: Some(err.to_string()),
+            }
+        }
     }
 }
 

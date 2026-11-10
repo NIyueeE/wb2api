@@ -113,14 +113,9 @@ impl Scheduler {
                 continue;
             }
             let claim = run_checkin;
-            let outcome = crate::welfare::run_account(&self.pool, &runner, account, claim).await;
-            if outcome.ok {
-                for line in &outcome.logs {
-                    tracing::info!("[{}] {line}", outcome.uid);
-                }
-            } else if let Some(reason) = &outcome.error {
-                tracing::warn!("the welfare cycle failed for {}: {reason}", outcome.uid);
-            }
+            // The cycle logs its own outcome, which is what keeps a manually
+            // triggered run and a scheduled one indistinguishable in the log.
+            let _ = crate::welfare::run_account(&self.pool, &runner, account, claim).await;
         }
         Ok(())
     }

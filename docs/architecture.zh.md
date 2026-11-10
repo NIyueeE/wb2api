@@ -51,8 +51,33 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::admin` | 运维路由：登录、账号、刷新、福利 |
 | `api::responses` | `OpenAI` Responses 路由及其翻译 |
 | `api::credits` | 积分路由：池余额与单个账号的资源包 |
+| `api::logs` | 日志路由：一段有界尾行，以及它的实时流 |
+| `api::cors` | 浏览器来源策略，套在每条路由上 |
+| `observe` | 装日志的环，由一个 `tracing` layer 喂 |
 | `welfare` | 每日福利周期及其各例行 |
 | `scheduler` | 驱动 `welfare` 的后台循环 |
+
+## 日志作为一种资源
+
+网关同时把日志写进终端和一个有界环，用的是同一个 [`tracing`] subscriber：
+[`observe::RingLayer`] 把每一个通过 `RUST_LOG` 过滤的事件拷进环里，
+[`api::logs`] 再把它发出去。不存在第二条"顺便也记一下"的代码路径，所以运维通过
+HTTP 读到的就是进程打印出来的那些——不多也不少。
+
+对外有两种形状，因为面板和 shell 要的东西不一样。`GET /admin/logs?since=N` 答出
+读者还没看过的行，带编号，下一次调用接着来；
+`GET /admin/logs/stream` 把连接按住，每写一行就推一行。环里留 500 行，实时通道留
+16 个读者，两者都有界，慢客户端撑不涨进程：跟不上进度的尾行会漏掉错过的那几行，
+而不是拖慢请求路径。
+
+网关从不记录凭证。没有任何一条日志会写出访问令牌或刷新令牌，这正是这条尾行只要
+调用方已认证就能交给浏览器的原因。
+
+浏览器策略是另一件事，也是另一个模块。[`api::cors`] 用配置好的来源列表套住每条
+路由，自己答预检（路由本身没有 `OPTIONS` 处理器，预检要是走到它们那儿就是一个
+`405`，浏览器从此不会再发真正的请求），并在它放行的应答上盖上
+`Access-Control-Allow-Origin` 和 `Vary: Origin`。没有配置任何来源时这一层只转发，
+这就是同源部署的行为和这个策略出现之前完全一样的原因。
 
 ## 扩展点
 
@@ -86,6 +111,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `WB_ACCOUNTS_DIR` | `accounts` | 凭证文件所在目录 |
 | `WB_API_KEYS` | *(空)* | LLM 路由的逗号分隔 bearer 令牌；为空表示不鉴权 |
 | `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；独立的一套，不回退 |
+| `WB_CORS_ORIGINS` | *(空)* | 允许浏览器页面调用的逗号分隔来源；空即只许同源 |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | 国内版对话主机 |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数 |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | 请求等待空闲账号名额的时长 |

@@ -51,6 +51,9 @@ pub struct Settings {
     /// Accepted bearer tokens on the admin routes; empty falls back to
     /// [`Settings::api_keys`].
     pub admin_keys: Vec<String>,
+    /// The origins a browser page may call the gateway from; empty means "same
+    /// origin only", which is what a gateway with no panel is.
+    pub cors_origins: Vec<String>,
     /// How many chat requests may be in flight at once.
     pub max_concurrent_chat: usize,
     /// How long a request waits for a free per-account slot.
@@ -75,6 +78,7 @@ impl Default for Settings {
             accounts_dir: PathBuf::from("accounts"),
             api_keys: Vec::new(),
             admin_keys: Vec::new(),
+            cors_origins: Vec::new(),
             max_concurrent_chat: 8,
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
@@ -162,6 +166,13 @@ impl Settings {
                 .filter(|key| !key.is_empty())
                 .collect();
         }
+        if let Some(value) = env_string("WB_CORS_ORIGINS") {
+            self.cors_origins = value
+                .split(',')
+                .map(|origin| origin.trim().to_owned())
+                .filter(|origin| !origin.is_empty())
+                .collect();
+        }
         if let Some(value) = env_usize("WB_MAX_CONCURRENT_CHAT") {
             self.max_concurrent_chat = value;
         }
@@ -216,6 +227,15 @@ impl Settings {
             "admin_keys" => {
                 if let Some(list) = value.as_array() {
                     self.admin_keys = list
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+            "cors_origins" => {
+                if let Some(list) = value.as_array() {
+                    self.cors_origins = list
                         .iter()
                         .filter_map(serde_json::Value::as_str)
                         .map(str::to_owned)
