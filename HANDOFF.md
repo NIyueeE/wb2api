@@ -197,7 +197,8 @@ something the next session needs to know.
 - **Static API keys (`ck_` / `pt_`) are recognised but not usable.** The
   identity headers send `X-API-Key` when the token has that prefix, but there is
   no import path for one and the credits endpoints are not wired.
-- **No usage ledger.** Nothing records tokens or credits per request; the
+- **No usage ledger.** The counters in [`api::stats`] are since-start and in
+  memory, which answers "is it working?" but not "what did yesterday cost"; the
   reference's `usage.jsonl` is not ported. The log ring records what happened,
   not how much each request cost — a per-request accounting would need its own
   bounded store and is the next obvious panel feature.

@@ -108,12 +108,25 @@ async fn inner(
         Ok(stream) => stream,
         Err(err) => return ApiError::openai(err).into_response(),
     };
+    let uid = stream.account_uid.clone();
+    state.stats.note_account(&uid, false);
 
     if want_stream {
-        return Sse::new(responses_frames(stream, model, translation.meta)).into_response();
+        return Sse::new(responses_frames(
+            stream,
+            model,
+            translation.meta,
+            std::sync::Arc::clone(&state.stats),
+        ))
+        .into_response();
     }
     match stream.aggregate().await {
-        Ok(folded) => Json(chat_to_responses(&folded, &model, &translation.meta)).into_response(),
+        Ok(folded) => {
+            if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
+                state.stats.note_usage(&model, &uid, prompt, completion);
+            }
+            Json(chat_to_responses(&folded, &model, &translation.meta)).into_response()
+        }
         Err(err) => ApiError::openai(err).into_response(),
     }
 }
@@ -123,9 +136,11 @@ fn responses_frames(
     stream: ChatStream,
     model: String,
     meta: super::translate::ResponsesMeta,
+    stats: std::sync::Arc<crate::stats::Stats>,
 ) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
     let (tx, rx) = tokio::sync::mpsc::channel(FRAME_BUFFER);
     tokio::spawn(async move {
+        let uid = stream.account_uid.clone();
         let mut converter = ResponsesStreamConverter::new(&model, meta);
         // The opening envelope goes out before the first delta, so a client can
         // render its item structure while the text is still arriving.
@@ -141,12 +156,14 @@ fn responses_frames(
                 continue;
             };
             for frame in converter.feed(&chunk) {
+                super::stats::note_frame(&stats, &model, &uid, &frame.data);
                 if tx.send(Ok(sse_event(frame))).await.is_err() {
                     return;
                 }
             }
         }
         for frame in converter.finish() {
+            super::stats::note_frame(&stats, &model, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }

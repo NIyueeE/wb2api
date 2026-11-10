@@ -30,8 +30,10 @@
 | `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
 | `src/api/credits.rs` | 积分路由 |
 | `src/api/logs.rs` | 日志路由：尾行与实时流 |
+| `src/api/stats.rs` | 计数器中间件与统计路由 |
 | `src/api/cors.rs` | 浏览器来源策略 |
 | `src/observe.rs` | 日志环，以及喂它的 `tracing` layer |
+| `src/stats.rs` | 自启动以来的计数器及其用量解析 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |

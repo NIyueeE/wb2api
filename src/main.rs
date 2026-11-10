@@ -140,7 +140,8 @@ async fn serve(
         channel,
     )
     .with_password(password)
-    .with_logs(log_ring.clone());
+    .with_logs(log_ring.clone())
+    .with_stats(std::sync::Arc::new(wb2api::stats::Stats::new()));
     let still_bootstrap = state
         .password
         .lock()

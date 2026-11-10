@@ -691,6 +691,39 @@ data: 10:15:44.102 INFO wb2api::welfare: [demo-uid-0001] 签到成功，连签 5
 为什么是空的、积分扫描为什么一个都没刷新到。网关从不记录凭证——没有任何一条日志
 会写出访问令牌或刷新令牌——所以只要调用方已认证，这条尾行可以交给浏览器。
 
+## 看计数器
+
+面板的第一个问题是"它还正常工作吗？"，答案是一组自启动以来的计数器：
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/stats
+```
+
+```json
+{"uptimeSecs":17,"requests":5,"failures":0,"inFlight":1,
+ "routes":{"chat":{"requests":2,"failures":0,"avgMs":21},
+           "admin":{"requests":2,"failures":0,"avgMs":1228}},
+ "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6}},
+ "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18}}}
+```
+
+`inFlight` 是此刻正在发生的事，其余只增不减。`routes` 按族分（`chat`、
+`messages`、`responses`、`models`、`admin`、`health`、`other`），`models` 按客户端
+点名的模型分，`accounts` 按服务过请求的账号分——这是该和池子容量对照的数字，因为
+一个账号同时最多服务两个请求。`avgMs` 是整数毫秒。
+
+这三个数字有三个刻意的性质：
+
+- **它们是自启动以来的，而且只在内存里。** 重启即归零，也不写盘，所以面板问不出
+  "昨天发生了什么"。那是日志的活：更长的记忆在 `/admin/logs`。
+- **模型行只在上游报了用量时才存在。** 什么都没产出的那一轮报的是 `0/0`，而一行
+  零读起来像失败，不像一个空回答。账号行则数每一个到达账号的请求，有没有用量都算。
+- **`5xx` 是失败，`4xx` 不是。** 被拒的请求是客户端错误，网关答得没错；
+  `failures` 数的是网关自己坏掉的时候。
+
+两张表都限制在 256 个键。模型 id 是客户端自己填的，所以一个不设上限的按模型映射
+就是一个名字好听的内存泄漏；到上限后新的键不再收入，而请求仍然计入总数。
+
 ## 把客户端接上来
 
 OpenAI 形状的客户端：

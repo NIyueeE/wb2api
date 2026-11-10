@@ -30,8 +30,10 @@
 | `src/api/responses.rs` | the `OpenAI` Responses routes and their translation |
 | `src/api/credits.rs` | the credit routes |
 | `src/api/logs.rs` | the log routes: the tail and the live stream |
+| `src/api/stats.rs` | the counter middleware and the stats route |
 | `src/api/cors.rs` | the browser origin policy |
 | `src/observe.rs` | the log ring and the `tracing` layer that feeds it |
+| `src/stats.rs` | the since-start counters and their usage parsers |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and derivation |

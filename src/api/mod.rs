@@ -15,6 +15,7 @@ pub mod logs;
 pub mod openai;
 pub mod responses;
 pub mod session;
+pub mod stats;
 pub mod stream;
 pub mod translate;
 
@@ -56,6 +57,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     /// The gateway's own log, readable over HTTP.
     pub logs: crate::observe::LogRing,
+    /// The since-start counters the stats route serves.
+    pub stats: Arc<crate::stats::Stats>,
 }
 
 impl AppState {
@@ -108,6 +111,16 @@ impl AppState {
         self
     }
 
+    /// Replaces the counters this state serves.
+    ///
+    /// `serve` builds one set and hands the same one to the middleware, so a
+    /// request is counted exactly once however many routes it crosses.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<crate::stats::Stats>) -> Self {
+        self.stats = stats;
+        self
+    }
+
     /// Builds the shared pieces every constructor needs.
     fn assemble(
         settings: Arc<Settings>,
@@ -136,6 +149,7 @@ impl AppState {
             sessions,
             login_limiter: Arc::new(LoginLimiter::default()),
             logs: crate::observe::LogRing::new(),
+            stats: Arc::new(crate::stats::Stats::new()),
         }
     }
 }
@@ -258,10 +272,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/credits", post(credits::refresh))
         .route("/admin/credits/{uid}", get(credits::detail))
         .route("/admin/logs", get(logs::recent))
-        .route("/admin/logs/stream", get(logs::stream));
+        .route("/admin/logs/stream", get(logs::stream))
+        .route("/admin/stats", get(stats::snapshot));
     // The browser policy wraps every route, so a preflight for any path above
-    // is answered before that route's own method set is consulted.
-    cors::layer(router, &state.settings).with_state(state)
+    // is answered before that route's own method set is consulted. The counters
+    // wrap it in turn, so a preflight is counted as the request it is.
+    cors::layer(stats::layer(router, &state), &state.settings).with_state(state)
 }
 
 /// A liveness probe that needs no credentials.

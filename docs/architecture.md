@@ -55,8 +55,10 @@ into what the client asked for.
 | `api::responses` | the `OpenAI` Responses routes and their translation |
 | `api::credits` | the credit routes: the pool balance and one account's packages |
 | `api::logs` | the log routes: a bounded tail and a live stream of it |
+| `api::stats` | the counter middleware and the stats route |
 | `api::cors` | the browser origin policy, applied to every route |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
+| `stats` | the since-start request, token and account counters |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
 
@@ -86,6 +88,27 @@ reached them would be a `405` and the browser would never send the real
 request), and stamps `Access-Control-Allow-Origin` plus `Vary: Origin` on the
 answers it allows. With no origin configured the layer only forwards, which is
 why a same-origin deployment behaves exactly as it did before the policy existed.
+
+## The counters
+
+[`api::stats`] is one middleware rather than a `record` call in every handler:
+a handler knows its own work but not the shape of the whole surface, and a
+panel that has to be told about a new route by a new call is a panel that goes
+stale. The middleware classifies the path, times the handler and counts the
+status, which covers every route that exists and every route added later.
+
+Tokens are the exception, and the reason is worth knowing. The upstream reports
+them on a trailing frame, so only the pump that reads the stream ever sees them;
+[`api::stats::note_frame`] is the single line each of the three pumps calls, and
+it looks for a usage object rather than knowing where each family puts one —
+`prompt_tokens` / `completion_tokens` for the `OpenAI` family, `input_tokens` /
+`output_tokens` for Anthropic, nested under `response` for the Responses one.
+Teaching each pump its own spelling would have been three chances to get it
+wrong.
+
+Every table is bounded at 256 keys. A client chooses the model id it sends, so
+an unbounded per-model map is a memory leak with a friendly name; past the bound
+a new key is not admitted and the request is still counted in the totals.
 
 ## Extension points
 

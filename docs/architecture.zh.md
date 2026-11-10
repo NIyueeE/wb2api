@@ -52,8 +52,10 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::responses` | `OpenAI` Responses 路由及其翻译 |
 | `api::credits` | 积分路由：池余额与单个账号的资源包 |
 | `api::logs` | 日志路由：一段有界尾行，以及它的实时流 |
+| `api::stats` | 计数器中间件与统计路由 |
 | `api::cors` | 浏览器来源策略，套在每条路由上 |
 | `observe` | 装日志的环，由一个 `tracing` layer 喂 |
+| `stats` | 自启动以来的请求、令牌与账号计数器 |
 | `welfare` | 每日福利周期及其各例行 |
 | `scheduler` | 驱动 `welfare` 的后台循环 |
 
@@ -78,6 +80,23 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 `405`，浏览器从此不会再发真正的请求），并在它放行的应答上盖上
 `Access-Control-Allow-Origin` 和 `Vary: Origin`。没有配置任何来源时这一层只转发，
 这就是同源部署的行为和这个策略出现之前完全一样的原因。
+
+## 计数器
+
+[`api::stats`] 是一个中间件，而不是每个处理器里的一行 `record`：处理器只知道
+自己的活，不知道整个界面的形状，而一个要靠新增调用才能知道新路由的面板，是一个
+会过时的面板。中间件给路径分类、给处理器计时、给状态码计数，于是现存每一条路由
+和今后新增的每一条路由都自动覆盖。
+
+令牌是例外，原因值得一说：上游把它们报在尾帧上，所以只有读流的那一个 pump 见得
+到。[`api::stats::note_frame`] 是三个 pump 各自调用的同一行，它找的是一个 usage
+对象，而不是知道每一族把它放在哪儿——`OpenAI` 族是
+`prompt_tokens` / `completion_tokens`，Anthropic 族是 `input_tokens` /
+`output_tokens`，Responses 族则嵌在 `response` 底下。让每个 pump 认自己那套拼法，
+就是给三次搞错的机会。
+
+每张表都限制在 256 个键。模型 id 是客户端自己填的，所以一个不设上限的按模型映射
+就是一个名字好听的内存泄漏；到上限后新的键不再收入，而请求仍然计入总数。
 
 ## 扩展点
 

@@ -1550,3 +1550,126 @@ async fn a_body_without_a_routine_runs_the_whole_cycle() {
         "{body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The stats route: since-start counters, counted where they are known.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_stats_route_needs_admin_credentials() {
+    let (status, _) = get(admin_app("stats-denied"), "/admin/stats", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Reads the stats of an app that has already served some traffic.
+async fn stats_of(app: axum::Router) -> Value {
+    let (status, body) = get(app, "/admin/stats", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serde_json::from_str(&body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_chat_request_is_counted_with_its_tokens() {
+    // One app, so the request and the read share a set of counters.
+    let app = admin_app("stats-chat");
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        payload,
+        Some("chat-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["routes"]["chat"]["requests"], 1);
+    assert_eq!(parsed["routes"]["chat"]["failures"], 0);
+    assert!(parsed["uptimeSecs"].is_number(), "{parsed}");
+    // The stub fixture reports 9 prompt and 3 completion tokens.
+    assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
+    assert_eq!(parsed["models"]["logical-model"]["completionTokens"], 3);
+    assert_eq!(parsed["accounts"]["stub"]["requests"], 1);
+}
+
+#[tokio::test]
+async fn a_streaming_chat_request_is_counted_too() {
+    let app = admin_app("stats-stream");
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        payload,
+        Some("chat-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    // The usage rides on the trailing frame, so the streamed path has to find it
+    // there rather than in a folded object.
+    assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
+    assert_eq!(parsed["models"]["logical-model"]["completionTokens"], 3);
+}
+
+#[tokio::test]
+async fn the_anthropic_spelling_is_counted_as_well() {
+    let app = admin_app("stats-messages");
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, _) = post_json(app.clone(), "/v1/messages", payload, Some("chat-key")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["routes"]["messages"]["requests"], 1);
+    assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
+}
+
+#[tokio::test]
+async fn a_refused_request_is_counted_but_not_as_a_failure() {
+    let app = admin_app("stats-failure");
+    // No model: the handler refuses it before the channel is ever called.
+    let payload = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+    let (status, _) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        payload,
+        Some("chat-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["requests"], 1);
+    assert_eq!(parsed["failures"], 0, "a 400 is a refusal, not a failure");
+    assert_eq!(parsed["routes"]["chat"]["requests"], 1);
+    // A request that never reached an account is not counted against one.
+    assert!(
+        parsed["accounts"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "{parsed}"
+    );
+}
+
+#[tokio::test]
+async fn an_admin_call_is_counted_under_its_own_family() {
+    let app = admin_app("stats-admin");
+    let (status, _) = get(app.clone(), "/admin/config", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["routes"]["admin"]["requests"], 1);
+    // A family with no traffic has no row, rather than a row of zeros.
+    assert!(parsed["routes"].get("chat").is_none(), "{parsed}");
+}

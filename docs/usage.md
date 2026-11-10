@@ -766,6 +766,47 @@ empty model list or a credit sweep that refreshed nothing. The gateway never
 logs a credential — no log statement names an access or refresh token — so the
 tail is safe to hand to a browser once the caller is authenticated.
 
+## Watch the counters
+
+A panel's first question is "is it working?", and the answer is a set of
+since-start counters:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/stats
+```
+
+```json
+{"uptimeSecs":17,"requests":5,"failures":0,"inFlight":1,
+ "routes":{"chat":{"requests":2,"failures":0,"avgMs":21},
+           "admin":{"requests":2,"failures":0,"avgMs":1228}},
+ "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6}},
+ "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18}}}
+```
+
+`inFlight` is what is happening right now; the rest only grow. `routes` is per
+family (`chat`, `messages`, `responses`, `models`, `admin`, `health`, `other`),
+`models` is per model a client named, and `accounts` is per account that served
+a request — the number to compare against the pool's capacity, because an
+account serves at most two requests at a time. `avgMs` is whole milliseconds.
+
+Three things are deliberately true of these numbers:
+
+- **They are since-start and in memory.** A restart zeroes them, and nothing is
+  written to disk, so a panel cannot ask what happened yesterday. That is the
+  log's job: `/admin/logs` is where the longer memory lives.
+- **A model row exists only when the upstream reported a usage figure.** A turn
+  that produced nothing reports `0/0`, and a row of zeros would read as a
+  failure rather than as an empty answer. The account row counts every request
+  that reached an account, with or without a usage report.
+- **A `5xx` is a failure and a `4xx` is not.** A refused request is a client
+  error the gateway answered correctly; `failures` is for when the gateway
+  itself broke.
+
+Both tables are bounded at 256 keys. A client chooses the model id it sends, so
+an unbounded per-model map would be a memory leak with a friendly name; past
+the bound a new key is not admitted, and the request is still counted in the
+totals.
+
 ## Point a client at the gateway
 
 OpenAI-shaped clients:

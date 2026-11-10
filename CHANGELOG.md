@@ -133,6 +133,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worked example per route family, the queue's round-robin / failover / cooldown
   rules, the welfare windows, and a troubleshooting table keyed on the errors the
   gateway actually emits.
+- `GET /admin/stats`: the since-start counters, so a panel can answer "is it
+  working?" without reading a log. Requests and failures per route family
+  (`chat`, `messages`, `responses`, `models`, `admin`, `health`, `other`), tokens
+  per model, and requests per account — the number to compare against the pool's
+  capacity, since an account serves at most two requests at a time. Counting
+  lives in one middleware rather than in each handler: a handler knows its own
+  work but not the shape of the whole surface, and a panel that has to be told
+  about a new route by a new `record` call is a panel that goes stale. Tokens
+  are the exception, because the upstream reports them on a trailing frame that
+  only the pump ever sees; `note_frame` is the one line each pump calls, and it
+  looks for a usage object rather than knowing where each family puts one
+  (`prompt_tokens` / `completion_tokens`, `input_tokens` / `output_tokens`, or
+  nested under `response`). Nothing is persisted and nothing is sent upstream: a
+  restart zeroes the counters, which is the honest shape of a since-start
+  counter, and the longer memory stays in the log. Both tables are bounded at
+  256 keys, because a client chooses the model id it sends and an unbounded
+  per-model map would be a memory leak with a friendly name.
 - `POST /admin/welfare` accepts `routine`, a comma-separated list of the parts of
   a cycle to run: `checkin`, `activity`, `growth`, `travel`, `box`, `butler`.
   The cycle is one fixed sequence, and a caller sometimes wants one step of it —

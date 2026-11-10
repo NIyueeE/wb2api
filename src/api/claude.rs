@@ -46,12 +46,22 @@ pub async fn messages(
         Ok(stream) => stream,
         Err(err) => return ApiError::anthropic(err).into_response(),
     };
+    let uid = stream.account_uid.clone();
+    state.stats.note_account(&uid, false);
 
     if want_stream {
-        return Sse::new(anthropic_frames(stream, model)).into_response();
+        return Sse::new(anthropic_frames(
+            stream,
+            model,
+            std::sync::Arc::clone(&state.stats),
+        ))
+        .into_response();
     }
     match stream.aggregate().await {
         Ok(folded) => {
+            if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
+                state.stats.note_usage(&model, &uid, prompt, completion);
+            }
             let message = super::translate::chat_to_messages(&folded);
             Json(message).into_response()
         }
@@ -103,10 +113,12 @@ fn chat_request(headers: &HeaderMap, chat: &serde_json::Value) -> ChatRequest {
 fn anthropic_frames(
     stream: ChatStream,
     model: String,
+    stats: std::sync::Arc<crate::stats::Stats>,
 ) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(FRAME_BUFFER);
     tokio::spawn(async move {
+        let uid = stream.account_uid.clone();
         let mut converter = super::stream::AnthropicStreamConverter::new(&model);
         let mut lines = stream.lines;
         while let Some(line) = lines.next().await {
@@ -115,12 +127,14 @@ fn anthropic_frames(
                 continue;
             };
             for frame in converter.feed(&chunk) {
+                super::stats::note_frame(&stats, &model, &uid, &frame.data);
                 if tx.send(Ok(sse_event(frame))).await.is_err() {
                     return;
                 }
             }
         }
         for frame in converter.finish() {
+            super::stats::note_frame(&stats, &model, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }
