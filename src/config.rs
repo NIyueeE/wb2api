@@ -54,6 +54,11 @@ pub struct Settings {
     /// The origins a browser page may call the gateway from; empty means "same
     /// origin only", which is what a gateway with no panel is.
     pub cors_origins: Vec<String>,
+    /// The models the public route advertises; empty means "all of them".
+    ///
+    /// This is a display list, not an access rule: a model that is not
+    /// advertised still works when a client calls it by id.
+    pub advertised_models: Vec<String>,
     /// How many chat requests may be in flight at once.
     pub max_concurrent_chat: usize,
     /// How long a request waits for a free per-account slot.
@@ -79,6 +84,7 @@ impl Default for Settings {
             api_keys: Vec::new(),
             admin_keys: Vec::new(),
             cors_origins: Vec::new(),
+            advertised_models: Vec::new(),
             max_concurrent_chat: 8,
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
@@ -166,6 +172,13 @@ impl Settings {
                 .filter(|key| !key.is_empty())
                 .collect();
         }
+        if let Some(value) = env_string("WB_MODELS") {
+            self.advertised_models = value
+                .split(',')
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty())
+                .collect();
+        }
         if let Some(value) = env_string("WB_CORS_ORIGINS") {
             self.cors_origins = value
                 .split(',')
@@ -227,6 +240,15 @@ impl Settings {
             "admin_keys" => {
                 if let Some(list) = value.as_array() {
                     self.admin_keys = list
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+            "advertised_models" => {
+                if let Some(list) = value.as_array() {
+                    self.advertised_models = list
                         .iter()
                         .filter_map(serde_json::Value::as_str)
                         .map(str::to_owned)

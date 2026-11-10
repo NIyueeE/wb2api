@@ -57,9 +57,12 @@ into what the client asked for.
 | `api::logs` | the log routes: a bounded tail and a live stream of it |
 | `api::stats` | the counter middleware and the stats route |
 | `api::models` | the operator's catalogue view: provenance and rates |
+| `api::models_config` | the advertised-model list the public route reads |
+| `api::throttles` | the live model cooldowns, and the way to lift them |
 | `api::cors` | the browser origin policy, applied to every route |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `stats` | the since-start request, token and account counters |
+| `throttle` | the per-account, per-model cooldowns a rate limit creates |
 | `welfare` | the daily cycle and its routines |
 | `scheduler` | the background loop that drives `welfare` |
 
@@ -134,6 +137,49 @@ that model costs. The bundled snapshot carries no rates at all, so a gateway
 answering from it reports every model as unpriced — the honest answer, rather
 than a table of invented numbers.
 
+## A rate limit is about a model, not an account
+
+The upstream refuses one model on one account while every other model on that
+same account keeps working. So a `429` is recorded as exactly that — a per-account,
+per-model cooldown in [`throttle`] — and *not* as an account failure, which is what
+a generic failure cooldown would make it. Parking the whole account takes a healthy
+credential out of the rotation for models that were never limited, and it does so
+only after a request has already been spent to discover the limit.
+
+The registry is consulted before an account is leased, which is the part that
+makes the difference. [`pool::AccountPool::lease_where`] takes a predicate, so the
+channel steps over an account that is already cooling this model rather than
+trying it and rotating afterwards. When every account of the realm is cooling the
+same model, the channel answers a `429` with a `Retry-After` immediately: four
+requests that each come back refused would only tell the client what it could have
+been told for free.
+
+The window is the upstream's own `Retry-After` when it sends one and 60 seconds
+when it does not, clamped to an hour so a header that is really a date cannot park
+a model for a day. A success through the same account and model lifts it at once,
+because that is the upstream saying the limit is gone. Nothing is persisted: a
+window is minutes long, so a restart losing it costs one wasted request at worst,
+and writing a file on every rate limit would spend a disk write on information
+that expires on its own.
+
+The registry is shared between the channel that writes it and
+[`api::throttles`] that reads it, so a panel shows what dispatch is acting on
+rather than a copy of it — and an operator can lift a window without a restart.
+
+## The advertised-model list
+
+[`catalog::advertised`] narrows what `/v1/models` lists, and
+[`api::models_config`] is where an operator sets it. It is a *display* filter and
+is documented as one everywhere it appears: a model that is not advertised still
+answers a request that names it, so hiding one from a picker cannot break a client
+that already knows its id. A filter that quietly refused requests would be an
+access control nobody configured.
+
+Two details are deliberate. An entry may be a prefix ending in `*`, because
+naming every member of a family to show the family is noise. And a list that
+matches nothing advertises nothing, so a typo shows an empty picker rather than
+silently showing everything — the failure mode has to be the visible one.
+
 ## Extension points
 
 Four seams carry most future work:
@@ -170,6 +216,7 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens for the LLM routes; empty means open |
 | `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; a separate set, no fallback |
 | `WB_CORS_ORIGINS` | *(empty)* | comma-separated origins a browser page may call from; empty means same-origin only |
+| `WB_MODELS` | *(empty)* | comma-separated models `/v1/models` advertises; empty means all of them |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |

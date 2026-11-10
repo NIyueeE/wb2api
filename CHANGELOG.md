@@ -208,6 +208,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already holds — the same power a `curl` from that machine has — and there is
   deliberately no `Allow-Credentials`.
 
+- **A rate limit is now about a model, not an account, and it is answered
+  proactively.** The upstream refuses one model on one account while every other
+  model on that same account keeps working, so parking the whole account — which
+  is what a generic failure cooldown does — took a healthy credential out of the
+  rotation for models that were never limited, and did so only after a request
+  had already been spent to discover the limit. A `429` now records a
+  per-account, per-model cooldown in `throttle`, scoped to exactly what it was
+  about: the account keeps serving every other model, and this one is not retried
+  until the window lapses. The window is the upstream's own `Retry-After` when it
+  sends one and 60 seconds when it does not, clamped to an hour so a header that
+  is really a date cannot park a model for a day. A success through the same
+  account and model lifts it immediately, because that is the upstream saying the
+  limit is gone.
+- The dispatcher consults the registry *before* it leases an account, which is
+  the part that makes the difference. `AccountPool::lease_where` takes a
+  predicate, so an account already cooling this model is skipped rather than
+  tried, and the request goes to an account that can serve it. When every account
+  of the region is cooling the same model, nothing can serve it and the answer is
+  a `429` with a `Retry-After` straight away — four requests that each come back
+  refused would only tell the client what it could have been told for free.
+- `GET /admin/throttles` and `DELETE /admin/throttles`: the live model cooldowns,
+  and the way to lift them without a restart. The registry is shared between the
+  channel that writes it and the route that reads it, so a panel shows what
+  dispatch is acting on rather than a copy of it. Nothing is persisted: a window
+  is minutes long, so a restart losing it costs one wasted request at worst.
+- `GET`, `POST` and `DELETE /admin/models-config`: the list of models `/v1/models`
+  advertises. An entry is an exact model id or a prefix ending in `*`, so `glm-5*`
+  covers the family without naming every member; `WB_MODELS` sets it from the
+  environment and `config.json`'s `advertised_models` keeps it across a restart.
+  It is a *display* filter, and it is documented as one everywhere it appears: a
+  model that is not advertised still answers a request that names it, so hiding
+  one from a picker cannot break a client that already knows its id. A list that
+  matches nothing advertises nothing, so a typo shows an empty picker rather than
+  silently showing everything — the failure mode has to be the visible one.
+
 ### Changed
 
 - **The binary has one subcommand, `serve`.** The `login`, `accounts`,
@@ -252,3 +287,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credential itself: a listing has to be safe to log and to hand to a browser.
 - The admin routes answer `401` on a bad credential instead of a `200` carrying
   an error body.
+- **A gzipped chat body went out without its `Content-Encoding` header.** The
+  header was pushed onto the list *after* the loop that applied the list to the
+  request, so a CLI or VSCode identity sent bytes the upstream was never told
+  were compressed. The reference's note that the header has to match the bytes
+  actually sent is the whole point, and an upstream that reads the body as plain
+  JSON gets garbage. The header is now pushed before the headers are applied.

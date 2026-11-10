@@ -35,6 +35,9 @@
 | `src/api/cors.rs` | the browser origin policy |
 | `src/observe.rs` | the log ring and the `tracing` layer that feeds it |
 | `src/stats.rs` | the since-start counters and their usage parsers |
+| `src/throttle.rs` | the per-account, per-model cooldowns and their windows |
+| `src/api/throttles.rs` | the throttle routes: read and lift |
+| `src/api/models_config.rs` | the advertised-model list: read, set, clear |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and derivation |

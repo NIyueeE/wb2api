@@ -13,11 +13,13 @@ pub mod cors;
 pub mod credits;
 pub mod logs;
 pub mod models;
+pub mod models_config;
 pub mod openai;
 pub mod responses;
 pub mod session;
 pub mod stats;
 pub mod stream;
+pub mod throttles;
 pub mod translate;
 
 use std::sync::Arc;
@@ -62,6 +64,10 @@ pub struct AppState {
     pub stats: Arc<crate::stats::Stats>,
     /// The model catalogue, shared so its cache is worth having.
     pub catalog: Arc<crate::catalog::ModelCatalog>,
+    /// The per-account, per-model cooldowns a rate limit creates.
+    pub throttles: Arc<crate::throttle::Throttles>,
+    /// The models the public route advertises, changeable at runtime.
+    pub model_list: crate::catalog::ModelList,
 }
 
 impl AppState {
@@ -136,6 +142,26 @@ impl AppState {
         self
     }
 
+    /// Replaces the throttle registry this state serves.
+    ///
+    /// `serve` hands the channel the same registry it puts here, so a panel reads
+    /// what dispatch is acting on rather than a copy of it.
+    #[must_use]
+    pub fn with_throttles(mut self, throttles: Arc<crate::throttle::Throttles>) -> Self {
+        self.throttles = throttles;
+        self
+    }
+
+    /// Seeds the advertised-model list from the resolved settings.
+    ///
+    /// The settings are read once at startup, so a preference has to be copied
+    /// into something a handler can rewrite for it to be changeable at runtime.
+    #[must_use]
+    pub fn with_model_list(mut self, entries: Vec<String>) -> Self {
+        self.model_list = crate::catalog::ModelList::new(entries);
+        self
+    }
+
     /// Builds the shared pieces every constructor needs.
     fn assemble(
         settings: Arc<Settings>,
@@ -166,6 +192,8 @@ impl AppState {
             logs: crate::observe::LogRing::new(),
             stats: Arc::new(crate::stats::Stats::new()),
             catalog: Arc::new(crate::catalog::ModelCatalog::default()),
+            throttles: Arc::new(crate::throttle::Throttles::default()),
+            model_list: crate::catalog::ModelList::default(),
         }
     }
 }
@@ -290,7 +318,15 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/logs", get(logs::recent))
         .route("/admin/logs/stream", get(logs::stream))
         .route("/admin/stats", get(stats::snapshot))
-        .route("/admin/models", get(models::models));
+        .route("/admin/models", get(models::models))
+        .route("/admin/models-config", get(models_config::read))
+        .route("/admin/models-config", post(models_config::write))
+        .route(
+            "/admin/models-config",
+            axum::routing::delete(models_config::clear),
+        )
+        .route("/admin/throttles", get(throttles::list))
+        .route("/admin/throttles", axum::routing::delete(throttles::clear));
     // The browser policy wraps every route, so a preflight for any path above
     // is answered before that route's own method set is consulted. The counters
     // wrap it in turn, so a preflight is counted as the request it is.

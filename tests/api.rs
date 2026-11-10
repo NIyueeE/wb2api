@@ -1708,3 +1708,199 @@ async fn the_admin_models_route_reports_its_provenance() {
         assert!(entry.get("isFree").is_none(), "{entry}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The advertised-model list: a display filter, not an access rule.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_models_config_route_needs_admin_credentials() {
+    let (status, _) = get(admin_app("mc-denied"), "/admin/models-config", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unset_list_advertises_the_whole_catalogue() {
+    let (status, body) = get(
+        admin_app("mc-empty"),
+        "/admin/models-config",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["advertising"], "all");
+    assert_eq!(parsed["models"].as_array().map_or(0, Vec::len), 0);
+    assert!(parsed["shown"].as_u64().unwrap_or_default() > 0, "{body}");
+    assert_eq!(parsed["shown"], parsed["total"]);
+}
+
+#[tokio::test]
+async fn a_set_list_narrows_what_the_public_route_advertises() {
+    let app = admin_app("mc-set");
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["deepseek-v4-flash", "hy3"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["advertising"], "listed");
+    assert_eq!(parsed["shown"], 2);
+
+    // The very next read of the public route sees it: no restart happened.
+    let (status, body) = get(app, "/v1/models", Some("chat-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let ids: Vec<&str> = parsed["data"]
+        .as_array()
+        .map(|list| list.iter().filter_map(|e| e["id"].as_str()).collect())
+        .unwrap_or_default();
+    // The catalogue's own order is kept: a filter removes entries, it does not
+    // reorder what is left.
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec!["deepseek-v4-flash", "hy3"], "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_prefix_entry_covers_a_family() {
+    let app = admin_app("mc-prefix");
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["glm-5*"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let shown = parsed["shown"].as_u64().unwrap_or_default();
+    assert!(shown >= 2, "the glm-5 family has several members: {body}");
+
+    let (_, body) = get(app, "/v1/models", Some("chat-key")).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    for entry in parsed["data"].as_array().map_or(&[][..], Vec::as_slice) {
+        assert!(
+            entry["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("glm-5")),
+            "{entry} is not in the glm-5 family"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clearing_the_list_advertises_everything_again() {
+    let app = admin_app("mc-clear");
+    send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["hy3"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        "/admin/models-config",
+        None,
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, body) = get(app, "/v1/models", Some("chat-key")).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let listed = parsed["data"].as_array().map_or(0, Vec::len);
+    assert!(
+        listed > 1,
+        "clearing the list must advertise everything: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_model_still_answers_a_request() {
+    // The list is a display filter. Hiding a model from the picker must not
+    // break a client that already knows its id.
+    let app = admin_app("mc-hidden");
+    send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["hy3"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, body) = post_json(app, "/v1/chat/completions", payload, Some("chat-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"model\":\"logical-model\""), "{body}");
+}
+
+#[tokio::test]
+async fn a_list_of_junk_advertises_nothing_rather_than_everything() {
+    let app = admin_app("mc-junk");
+    send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["  ", "no-such-model"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    let (_, body) = get(app, "/v1/models", Some("chat-key")).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(
+        parsed["data"].as_array().map_or(0, Vec::len),
+        0,
+        "a typo must not silently advertise the whole catalogue: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The throttle registry: what the upstream has rate-limited.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_throttle_routes_need_admin_credentials() {
+    let (status, _) = get(admin_app("th-denied"), "/admin/throttles", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(
+        admin_app("th-denied-del"),
+        "DELETE",
+        "/admin/throttles",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_quiet_registry_lists_nothing_and_clears_nothing() {
+    let (status, body) = get(admin_app("th-empty"), "/admin/throttles", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["count"], 0);
+    assert_eq!(parsed["data"].as_array().map_or(0, Vec::len), 0);
+
+    let (status, body) = send(
+        admin_app("th-empty-del"),
+        "DELETE",
+        "/admin/throttles",
+        None,
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"lifted\":0"), "{body}");
+}

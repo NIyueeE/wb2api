@@ -119,10 +119,16 @@ async fn serve(
     // pools over the same directory would each keep their own selection state and
     // their own view of an account added at runtime.
     let pool = std::sync::Arc::new(AccountPool::new(store));
-    let channel = std::sync::Arc::new(wb2api::upstream::WorkBuddyChannel::new(
-        std::sync::Arc::clone(&pool),
-        settings.account_slot_wait,
-    ));
+    // One throttle registry, shared by the channel that records into it and the
+    // admin routes that read it: a panel shows what dispatch is acting on.
+    let throttles = std::sync::Arc::new(wb2api::throttle::Throttles::default());
+    let channel = std::sync::Arc::new(
+        wb2api::upstream::WorkBuddyChannel::new(
+            std::sync::Arc::clone(&pool),
+            settings.account_slot_wait,
+        )
+        .with_throttles(std::sync::Arc::clone(&throttles)),
+    );
     // The admin password is loaded — or minted, on the very first start — before
     // the router exists, because the router's state holds it.
     let (password, minted) = wb2api::password::PasswordRecord::load_or_bootstrap(
@@ -141,7 +147,9 @@ async fn serve(
     )
     .with_password(password)
     .with_logs(log_ring.clone())
-    .with_stats(std::sync::Arc::new(wb2api::stats::Stats::new()));
+    .with_stats(std::sync::Arc::new(wb2api::stats::Stats::new()))
+    .with_throttles(std::sync::Arc::clone(&throttles))
+    .with_model_list(settings.advertised_models.clone());
     let still_bootstrap = state
         .password
         .lock()

@@ -391,6 +391,36 @@ A rate change takes effect for `/v1/models` within `WB_MODELS_CACHE_TTL_SECS`;
 `/admin/models` fetches immediately and, because the catalogue is shared, leaves
 the fresh answer in the cache the public route reads.
 
+### Choose which models are advertised
+
+`/v1/models` lists whatever the catalogue holds. To advertise a shorter list —
+because a client's picker is easier to read with six entries than with
+twenty-seven — set one:
+
+```bash
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"models":["glm-5.3","deepseek-v4-flash","hy3"]}' \
+  http://127.0.0.1:8788/admin/models-config
+```
+
+```json
+{"models":["glm-5.3","deepseek-v4-flash","hy3"],"advertising":"listed",
+ "shown":3,"total":27}
+```
+
+An entry is an exact model id or a prefix ending in `*`, so `glm-5*` covers the
+family without naming every member. `GET` reads the list back, `DELETE` clears it
+and advertises everything again. The list survives a restart through
+`config.json`'s `advertised_models` key, and `WB_MODELS` sets it from the
+environment — which wins, as the environment always does.
+
+Two things are worth knowing. A list that matches nothing advertises **nothing**,
+so a typo shows an empty picker rather than silently showing everything. And this
+is a *display* filter: a model that is not advertised still answers a request
+that names it, so hiding one from a picker cannot break a client that already
+knows its id.
+
 `/v1/models` has no standard for capabilities, so the flags are emitted under
 every spelling the common clients read (`capabilities`, `abilities`,
 `supports_*`, `input_modalities`, …).
@@ -606,6 +636,55 @@ token once and retries the same account before rotating away. A failed account
 is parked for 60 seconds and the reason recorded on the file, which is what
 `/admin/accounts` then shows. A host with no network path is treated as this
 machine's problem, not the account's, so it does not park anything.
+
+### A rate limit is about a model, not an account
+
+A `429` is the one failure that is *not* recorded as an account failure. The
+upstream refuses one model on one account while every other model on that same
+account keeps working, so parking the whole account would take a healthy
+credential out of the rotation for models that were never limited — and it would
+do so only after a request had already been spent to discover the limit.
+
+Instead a `429` records a **model cooldown**: that account, that model, until the
+window lapses. The window is the upstream's own `Retry-After` when it sends one
+and 60 seconds when it does not, clamped to an hour so a header that is really a
+date cannot park a model for a day. A success through the same account and model
+lifts it immediately, because that is the upstream saying the limit is gone.
+
+The dispatcher consults the registry *before* it leases an account:
+
+- An account already cooling this model is skipped, not tried — the request goes
+  to an account that can serve it instead of failing first and rotating
+  afterwards.
+- When **every** account of the region is cooling the same model, nothing can
+  serve it and the answer is a `429` with a `Retry-After` straight away, without
+  spending a single upstream call. Four requests that each come back refused
+  would only tell the client what it could have been told for free.
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
+```
+
+```json
+{"data":[{"uid":"demo-uid-0001","model":"glm-5.3","secondsLeft":119}],"count":1}
+```
+
+That is the registry the dispatcher is reading, so what the route shows is what
+dispatch is acting on. A window installed from a header the upstream has since
+changed its mind about can be lifted without a restart:
+
+```bash
+curl -s -X DELETE -H 'Authorization: Bearer <token>' \
+  localhost:8788/admin/throttles                        # {"lifted":2}
+```
+
+The cost of lifting is one wasted request per model the next time each is
+called, which is cheaper than a restart and far cheaper than a model that stays
+parked for an hour.
+
+The state is deliberately not persisted: a window is minutes long, so a restart
+losing it costs one wasted request at worst, and writing a file on every rate
+limit would spend a disk write on information that expires on its own.
 
 Requests carry a session key: the `x-session-id` / `x-conversation-id` headers,
 the payload's `session_id` / `conversation_id`, or — when the client sends

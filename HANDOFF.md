@@ -195,6 +195,35 @@ something the next session needs to know.
   `Allow-Credentials` and no cookie session: the token is in the
   `Authorization` header, which is what lets the policy stay this small.
 
+- **A rate limit is about a model on an account, and the gateway now treats it
+  that way.** A `429` records a per-account, per-model cooldown rather than
+  parking the account: the upstream refuses `glm-5.3` for two minutes while
+  `deepseek-v4-flash` keeps working on the same credential, and a generic failure
+  cooldown took the whole account out of the rotation for models that were never
+  limited — after a request had already been spent to find that out. The window is
+  the upstream's `Retry-After` when it sends one, 60s otherwise, clamped to an
+  hour so a header that is really a date cannot park a model for a day. The
+  registry is consulted *before* an account is leased (`AccountPool::lease_where`
+  takes a predicate), so a cooling account is skipped rather than tried, and when
+  every account of the region is cooling the same model the answer is a `429`
+  with a `Retry-After` immediately. Verified live against a stub that rate-limits
+  one model: the first call spends two upstream calls and answers `429` +
+  `Retry-After: 120`; the second spends **zero** and answers `429` +
+  `Retry-After: 119`; a model that is not limited still answers `200` on the same
+  accounts, and `/admin/accounts` shows both as `ready` with no `lastError` —
+  which is the part the old behaviour got wrong. Not ported from the reference:
+  its per-account *product* switching on a 429 (WB → VSC → CLI), which is a
+  different answer to the same problem and would need its own setting.
+- **The advertised-model list is a display filter, and it is the only filter in
+  the gateway.** It decides what `/v1/models` lists, never what a request may
+  call: a model that is not advertised still answers a request that names it, so
+  hiding one from a picker cannot break a client that already knows its id. A
+  filter that refused requests would be an access control nobody configured. A
+  list that matches nothing advertises nothing — a typo shows an empty picker
+  rather than silently showing everything, because the failure mode has to be
+  the visible one. Prefix entries (`glm-5*`) exist because naming every member of
+  a family to show the family is noise.
+
 ## Open threads
 
 - **The bundled catalogue is a floor.** `catalog::bundled(Realm::Cn)` carries the

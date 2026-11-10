@@ -549,8 +549,98 @@ fn text(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// The bundled snapshot, used when the upstream cannot be reached.
+/// The live model list, changeable while the gateway runs.
 ///
+/// The settings are resolved once at startup and shared as an `Arc`, so a value
+/// an operator changes at runtime has to live somewhere the handler can write
+/// and the route can read. This is that somewhere, and it is seeded from the
+/// settings so a restart is not needed for a preference to take effect the first
+/// time. It is `Clone` so it can sit in the cloned [`crate::api::AppState`].
+#[derive(Debug, Clone, Default)]
+pub struct ModelList {
+    /// The configured entries; empty means "advertise everything".
+    entries: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+impl ModelList {
+    /// Builds a list from the configured entries.
+    #[must_use]
+    pub fn new(entries: Vec<String>) -> Self {
+        Self {
+            entries: std::sync::Arc::new(Mutex::new(entries)),
+        }
+    }
+
+    /// The entries as they stand.
+    #[must_use]
+    pub fn current(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+
+    /// Replaces the entries.
+    pub fn replace(&self, entries: Vec<String>) {
+        *self.lock() = entries;
+    }
+
+    /// Locks the entries, recovering from a poisoned lock.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Narrows a catalogue to the models the public route advertises.///
+/// An empty list advertises everything, which is the default and what a gateway
+/// with no preference wants. An entry is an exact model id or a prefix ending in
+/// `*`, so `glm-5*` covers the family without naming every member. Matching is
+/// case-sensitive: model ids are the upstream's own, and a client that sends
+/// `GLM-5.3` is sending a different string.
+///
+/// This is a *display* filter. It decides what `/v1/models` lists, never what a
+/// request may call: a model that is not advertised still works, so hiding one
+/// from a picker cannot break a client that already knows its id.
+#[must_use]
+pub fn advertised(entries: Vec<ModelEntry>, allow: &[String]) -> Vec<ModelEntry> {
+    if allow.is_empty() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| admits(allow, &entry.id))
+        .collect()
+}
+
+/// The JSON form of the same filter, for a route that already holds entries.
+#[must_use]
+pub fn advertised_json(
+    entries: Vec<serde_json::Value>,
+    allow: &[String],
+) -> Vec<serde_json::Value> {
+    if allow.is_empty() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| admits(allow, id))
+        })
+        .collect()
+}
+
+/// Whether one entry is covered by the configured list.
+fn admits(allow: &[String], id: &str) -> bool {
+    allow.iter().any(|entry| {
+        entry
+            .strip_suffix('*')
+            .map_or_else(|| entry == id, |prefix| id.starts_with(prefix))
+    })
+}
+
+/// The bundled snapshot, used when the upstream cannot be reached.///
 /// This is the China region's desktop catalogue, trimmed to the ids a client can
 /// actually call. It is a floor, not a ceiling: a live fetch always wins.
 #[must_use]
@@ -774,6 +864,89 @@ mod tests {
         );
         let (source, _) = catalog.provenance(realm).unwrap_or(("none", 0));
         assert_eq!(source, "bundled");
+    }
+
+    fn entry(id: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: String::new(),
+            vision: false,
+            tool_calls: false,
+            reasoning: false,
+            context_length: None,
+            max_output_tokens: None,
+            credits: None,
+        }
+    }
+
+    #[test]
+    fn an_empty_list_advertises_everything() {
+        let entries = vec![entry("hy3"), entry("glm-5.3")];
+        assert_eq!(advertised(entries.clone(), &[]).len(), 2);
+    }
+
+    #[test]
+    fn a_named_model_is_kept_and_the_rest_are_not() {
+        let entries = vec![entry("hy3"), entry("glm-5.3"), entry("kimi-k3-1")];
+        let kept = advertised(entries, &["glm-5.3".to_owned()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "glm-5.3");
+    }
+
+    #[test]
+    fn a_prefix_covers_a_family() {
+        let entries = vec![
+            entry("glm-5.3"),
+            entry("glm-5.3-flash"),
+            entry("glm-4.6"),
+            entry("hy3"),
+        ];
+        let kept = advertised(entries, &["glm-5*".to_owned()]);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|item| item.id.starts_with("glm-5")));
+    }
+
+    #[test]
+    fn a_star_on_its_own_covers_everything() {
+        let entries = vec![entry("hy3"), entry("glm-5.3")];
+        assert_eq!(advertised(entries, &["*".to_owned()]).len(), 2);
+    }
+
+    #[test]
+    fn matching_is_case_sensitive_like_the_upstream_ids() {
+        let entries = vec![entry("glm-5.3")];
+        assert!(advertised(entries, &["GLM-5.3".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_entry_advertises_nothing_rather_than_everything() {
+        // The failure mode has to be "nothing shown", never "everything shown":
+        // a typo that silently advertised the whole catalogue would be worse
+        // than one that shows an empty picker.
+        let entries = vec![entry("hy3"), entry("glm-5.3")];
+        assert!(advertised(entries, &["glm-5.3x".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn the_json_form_filters_the_same_way() {
+        let entries = vec![
+            serde_json::json!({"id": "hy3"}),
+            serde_json::json!({"id": "glm-5.3"}),
+        ];
+        let kept = advertised_json(entries, &["hy3".to_owned()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["id"], "hy3");
+    }
+
+    #[test]
+    fn a_live_list_round_trips() {
+        let list = ModelList::new(vec!["hy3".to_owned()]);
+        assert_eq!(list.current(), vec!["hy3".to_owned()]);
+        list.replace(vec!["glm-5.3".to_owned(), "glm-5.3".to_owned()]);
+        assert_eq!(list.current().len(), 2, "the list stores what it is given");
+        list.replace(Vec::new());
+        assert_eq!(list.current().len(), 0);
     }
 
     #[test]

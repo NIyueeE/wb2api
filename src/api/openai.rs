@@ -31,6 +31,10 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Ok(data) => data,
         Err(err) => return ApiError::openai(err).into_response(),
     };
+    // The operator's list decides what is advertised, never what may be called:
+    // a hidden model still works, so this is the one place the filter applies.
+    let allow = state.model_list.current();
+    let data = crate::catalog::advertised_json(data, &allow);
     Json(serde_json::json!({"object": "list", "data": data})).into_response()
 }
 

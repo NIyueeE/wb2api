@@ -35,6 +35,9 @@
 | `src/api/cors.rs` | 浏览器来源策略 |
 | `src/observe.rs` | 日志环，以及喂它的 `tracing` layer |
 | `src/stats.rs` | 自启动以来的计数器及其用量解析 |
+| `src/throttle.rs` | 按账号、按模型的冷却及其窗口 |
+| `src/api/throttles.rs` | 冷却路由：读与解除 |
+| `src/api/models_config.rs` | 对外模型列表：读、设、清 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
 | `src/api/session.rs` | 会话键的提取与派生 |
