@@ -174,18 +174,21 @@ impl WorkBuddyChannel {
             ..IdentityRequest::default()
         });
 
-        let mut http = self.client.post(&url);
-        for (name, value) in &headers {
-            http = http.header(name, value);
-        }
         // The desktop client sends compact JSON with no whitespace between
         // tokens; matching it keeps the byte count off the fingerprint list.
         let mut encoded = serde_json::to_vec(&upstream_body).unwrap_or_default();
         // The CLI and the VSCode extension gzip their chat bodies, so the
-        // content-encoding header has to match the bytes actually sent.
+        // content-encoding header has to match the bytes actually sent. It is
+        // pushed before the headers are applied below: appending it afterwards
+        // sent a gzipped body the upstream was never told was gzipped.
         if matches!(account.product_enum(), Product::Cli | Product::Vscode) {
             encoded = gzip(&encoded);
             headers.push(("Content-Encoding".to_owned(), "gzip".to_owned()));
+        }
+
+        let mut http = self.client.post(&url);
+        for (name, value) in &headers {
+            http = http.header(name, value);
         }
         http.timeout(HEADER_TIMEOUT)
             .body(encoded)
