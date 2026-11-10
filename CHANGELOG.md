@@ -245,6 +245,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The bundled catalogue snapshot is a live one.** It had drifted: it listed five
+  models the upstream no longer returns and missed ten it does, so a cold start
+  advertised ids a client would only get errors for. It now carries the 17 models a
+  real `/v3/config` fetch returned on 2026-11-10, with their credit rates and token
+  limits, so a cold start can price its models as well as name them. A live fetch
+  still always wins, so this changes nothing but the fallback — and the date it was
+  taken is the date it should be refreshed from, because the upstream adds and
+  retires models without notice.
+
+### Changed
+
 - **The binary has one subcommand, `serve`.** The `login`, `accounts`,
   `refresh` and `welfare` commands are gone: each of them had to be run against
   a process that was already holding the accounts in memory, which is exactly

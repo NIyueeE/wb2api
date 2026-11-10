@@ -427,8 +427,11 @@ every spelling the common clients read (`capabilities`, `abilities`,
 
 When the upstream cannot be reached — a cold start with no network, or no account
 that can serve the region — the gateway answers from a bundled snapshot of the
-China desktop catalogue (27 ids) instead of an empty list, so a client never
-concludes "this instance has no models" and gives up. A live fetch always wins;
+live catalogue (17 ids, taken on 2026-11-10) instead of an empty list, so a
+client never concludes "this instance has no models" and gives up. The snapshot
+carries the rates and token limits the live fetch returned, so a cold start can
+price its models as well as name them — and the one model the catalogue
+published no rate for is reported as unknown, never as free. A live fetch always wins;
 the snapshot is a floor, not a ceiling.
 
 `GET /admin/config` reports the settings this process resolved, with the keys as

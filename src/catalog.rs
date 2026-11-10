@@ -590,7 +590,8 @@ impl ModelList {
     }
 }
 
-/// Narrows a catalogue to the models the public route advertises.///
+/// Narrows a catalogue to the models the public route advertises.
+///
 /// An empty list advertises everything, which is the default and what a gateway
 /// with no preference wants. An entry is an exact model id or a prefix ending in
 /// `*`, so `glm-5*` covers the family without naming every member. Matching is
@@ -640,82 +641,234 @@ fn admits(allow: &[String], id: &str) -> bool {
     })
 }
 
-/// The bundled snapshot, used when the upstream cannot be reached.///
-/// This is the China region's desktop catalogue, trimmed to the ids a client can
-/// actually call. It is a floor, not a ceiling: a live fetch always wins.
+/// The bundled snapshot, used when the upstream cannot be reached.
+///
+/// This is the China region's catalogue as a live fetch returned it, kept so a
+/// cold start still has something to advertise. It is a floor, not a ceiling: a
+/// live fetch always wins, and the upstream adds and retires models without
+/// notice, so the date it was taken is the date it should be refreshed from.
 #[must_use]
 pub fn bundled(realm: Realm) -> Vec<ModelEntry> {
     match realm {
         Realm::Intl => Vec::new(),
         Realm::Cn => BUNDLED_CN
             .iter()
-            .map(|(id, name, reasoning, vision, tools)| ModelEntry {
-                id: (*id).to_owned(),
-                name: (*name).to_owned(),
+            .map(|row| ModelEntry {
+                id: row.id.to_owned(),
+                name: row.name.to_owned(),
                 description: String::new(),
-                vision: *vision,
-                tool_calls: *tools,
-                reasoning: *reasoning,
-                context_length: None,
-                max_output_tokens: None,
-                // The bundled snapshot is a fallback for a cold start, and it
-                // carries no rates: a model whose rate is unknown is reported as
-                // unknown rather than as free.
-                credits: None,
+                vision: row.vision,
+                tool_calls: row.tool_calls,
+                reasoning: row.reasoning,
+                context_length: Some(row.context_length),
+                max_output_tokens: Some(row.max_output_tokens),
+                // The rate travels with the snapshot: a cold start that can name
+                // its models but not price them is a poor substitute for one that
+                // can do both. A row whose catalogue entry published no rate
+                // reports none, which is not the same as free.
+                credits: CreditRate::parse(row.credits),
             })
             .collect(),
     }
 }
 
-/// The bundled China catalogue.
-const BUNDLED_CN: &[(&str, &str, bool, bool, bool)] = &[
-    ("hy3", "Hy3", false, false, false),
-    ("hy4-preview", "Hy4 preview", false, false, false),
-    ("hy4-preview-f", "Hy4 preview", false, false, false),
-    ("minimax-m2.5", "MiniMax-M2.5", false, false, false),
-    ("glm-5v-turbo", "GLM-5v-Turbo", false, true, false),
-    ("glm-5.3", "GLM-5.3", true, true, true),
-    ("glm-5.3-flash", "GLM-5.3-Flash", false, false, true),
-    ("glm-5.2", "GLM-5.2", true, true, true),
-    ("glm-5.1", "GLM-5.1", true, true, true),
-    ("glm-5.0-turbo", "GLM-5.0-Turbo", true, true, true),
-    ("glm-4.6v", "GLM-4.6V", true, true, true),
-    ("glm-4.6", "GLM-4.6", true, true, true),
-    ("kimi-k3-1", "Kimi-K3", false, false, false),
-    (
-        "kimi-k2.8-preview",
-        "Kimi-K2.8-Preview",
-        false,
-        false,
-        false,
-    ),
-    ("kimi-k2-thinking", "Kimi-K2-Thinking", true, false, false),
-    ("minimax-m3", "MiniMax-M3", false, false, false),
-    ("minimax-m2.7", "MiniMax-M2.7", false, false, false),
-    ("deepseek-v4-flash", "Deepseek-V4-Flash", false, false, true),
-    (
-        "deepseek-v4.1-flash",
-        "Deepseek-V4.1-Flash",
-        false,
-        false,
-        true,
-    ),
-    ("deepseek-v4-pro", "Deepseek-V4-Pro", false, false, true),
-    ("deepseek-v3-2-volc", "DeepSeek-V3.2", false, false, true),
-    ("deepseek-v3-1", "DeepSeek-V3.1", false, false, true),
-    ("deepseek-r1-0528", "deepseek-r1", true, false, false),
-    ("deepseek-v3-0324", "deepseek-v3", false, false, false),
-    ("default-1.2", "Claude-4.0-Sonnet", false, false, false),
-    (
-        "hunyuan-2.0-instruct",
-        "Hunyuan-2.0-Instruct",
-        false,
-        false,
-        false,
-    ),
-    ("hunyuan-chat", "Hunyuan-Turbos", false, false, false),
-];
+/// One row of the bundled snapshot.
+///
+/// A row carries what a live `/v3/config` fetch published for that model on the
+/// day the snapshot was taken, rates and token limits included.
+#[derive(Debug, Clone, Copy)]
+struct SnapshotRow {
+    /// The model id a client sends.
+    id: &'static str,
+    /// The display name.
+    name: &'static str,
+    /// The credit multiplier the catalogue published; empty when it published none.
+    credits: &'static str,
+    /// The context window in tokens.
+    context_length: i64,
+    /// The maximum output tokens.
+    max_output_tokens: i64,
+    /// Whether the model produces a reasoning trace.
+    reasoning: bool,
+    /// Whether the model accepts image input.
+    vision: bool,
+    /// Whether the model accepts tool definitions.
+    tool_calls: bool,
+}
 
+/// The bundled China catalogue, taken from a live fetch on 2026-11-10.
+const BUNDLED_CN: &[SnapshotRow] = &[
+    SnapshotRow {
+        id: "auto",
+        name: "Auto",
+        credits: "",
+        context_length: 256_000,
+        max_output_tokens: 32_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "hy4free",
+        name: "Hy4",
+        credits: "x0.00",
+        context_length: 960_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "hy4std",
+        name: "Hy4",
+        credits: "x0.29",
+        context_length: 960_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "hy3",
+        name: "Hy3",
+        credits: "x0.00",
+        context_length: 192_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "hy3-x",
+        name: "Hy3",
+        credits: "x0.05",
+        context_length: 192_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "deepseek-v4.1-flash",
+        name: "DeepSeek-V4.1-Flash",
+        credits: "x0.11",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "glm-5.3",
+        name: "GLM-5.3",
+        credits: "x0.69",
+        context_length: 1_000_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "glm-5.3-flash",
+        name: "GLM-5.3-Flash",
+        credits: "x0.08",
+        context_length: 1_000_000,
+        max_output_tokens: 131_072,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "glm-5.2",
+        name: "GLM-5.2",
+        credits: "x0.79",
+        context_length: 1_000_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "space-bunny",
+        name: "Space-Bunny",
+        credits: "x0.08",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "minimax-m3.1-flash",
+        name: "MiniMax-M3.1-Flash",
+        credits: "x0.08",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "kimi-k3.1-pro",
+        name: "Kimi-K3.1-Pro",
+        credits: "x0.97",
+        context_length: 1_000_000,
+        max_output_tokens: 32_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "kimi-k3-1",
+        name: "Kimi-K3",
+        credits: "x1.62",
+        context_length: 1_000_000,
+        max_output_tokens: 32_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "kimi-k2.8-preview",
+        name: "Kimi-K2.8-Preview",
+        credits: "x0.77",
+        context_length: 1_000_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "deepseek-v4-pro",
+        name: "DeepSeek-V4-Pro",
+        credits: "x0.51",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "step-5-preview",
+        name: "Step-5-Preview",
+        credits: "x0.33",
+        context_length: 1_000_000,
+        max_output_tokens: 64_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+    SnapshotRow {
+        id: "mimo-v2.6-pro",
+        name: "Xiaomi MiMo-V2.6-Pro",
+        credits: "x0.13",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+    },
+];
 /// Current Unix time in seconds.
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -1003,11 +1156,46 @@ mod tests {
     }
 
     #[test]
-    fn a_bundled_entry_has_no_rate_to_report() {
-        // The bundled snapshot is a cold-start fallback and carries no rates;
-        // a model with an unknown rate must not be reported as free.
+    fn the_bundled_snapshot_publishes_its_rates() {
+        // The snapshot carries the rates a live fetch returned, so a cold start
+        // can price as well as name. The one model the catalogue published no
+        // rate for reports none — which is not the same as free.
+        let entries = bundled(Realm::Cn);
+        let priced = entries
+            .iter()
+            .filter(|entry| entry.credits.is_some())
+            .count();
+        assert_eq!(priced, 16, "every model but `auto` was priced");
+        let auto = entries
+            .iter()
+            .find(|entry| entry.id == "auto")
+            .unwrap_or_else(|| panic!("auto"));
+        assert!(auto.credits.is_none(), "{auto:?}");
+        let hy4free = entries
+            .iter()
+            .find(|entry| entry.id == "hy4free")
+            .unwrap_or_else(|| panic!("hy4free"));
+        assert!(
+            hy4free.credits.as_ref().is_some_and(CreditRate::is_free),
+            "hy4free is the free tier"
+        );
+    }
+
+    #[test]
+    fn the_bundled_snapshot_carries_its_token_limits() {
+        // A cold start that names its models but not their windows is a poor
+        // substitute for one that does both.
         for entry in bundled(Realm::Cn) {
-            assert!(entry.credits.is_none(), "{} has a rate", entry.id);
+            assert!(
+                entry.context_length.is_some_and(|len| len > 0),
+                "{} has no context window",
+                entry.id
+            );
+            assert!(
+                entry.max_output_tokens.is_some_and(|len| len > 0),
+                "{} has no output limit",
+                entry.id
+            );
         }
     }
 
@@ -1057,7 +1245,12 @@ mod tests {
     fn the_bundled_snapshot_covers_the_china_region() {
         let entries = bundled(Realm::Cn);
         assert!(!entries.is_empty());
-        assert!(entries.iter().any(|entry| entry.id == "deepseek-v4-flash"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.id == "deepseek-v4.1-flash"),
+            "the ids are the ones the live catalogue returns"
+        );
         assert!(
             bundled(Realm::Intl).is_empty(),
             "the international snapshot is not bundled"

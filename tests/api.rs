@@ -142,7 +142,10 @@ async fn models_lists_the_catalogue() {
     assert_eq!(parsed["object"], "list");
     let data = parsed["data"].as_array().map_or(&[][..], Vec::as_slice);
     assert!(!data.is_empty(), "the bundled snapshot must be advertised");
-    assert!(data.iter().any(|entry| entry["id"] == "deepseek-v4-flash"));
+    assert!(
+        data.iter()
+            .any(|entry| entry["id"] == "deepseek-v4.1-flash")
+    );
 }
 
 #[tokio::test]
@@ -329,7 +332,7 @@ async fn an_open_gateway_needs_no_key() {
 async fn the_models_route_answers_on_the_bare_path_too() {
     let (status, body) = get(app(), "/models", Some("test-key")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("deepseek-v4-flash"), "{body}");
+    assert!(body.contains("deepseek-v4.1-flash"), "{body}");
 }
 
 /// The stub channel must be usable through the trait object the router holds.
@@ -1699,14 +1702,20 @@ async fn the_admin_models_route_reports_its_provenance() {
     );
     let data = parsed["models"].as_array().map_or(&[][..], Vec::as_slice);
     assert!(!data.is_empty(), "the bundled snapshot must be advertised");
-    // The bundled snapshot carries no rates, and a model with an unknown rate is
-    // reported as unknown — never as free.
-    assert_eq!(parsed["counts"]["priced"], 0);
-    assert_eq!(parsed["counts"]["free"], 0);
-    for entry in data {
-        assert!(entry.get("credits").is_none(), "{entry}");
-        assert!(entry.get("isFree").is_none(), "{entry}");
-    }
+    // The snapshot carries the rates a live fetch returned, so a cold start can
+    // price as well as name — and the one model the catalogue published no rate
+    // for is reported as unknown, never as free.
+    assert!(
+        parsed["counts"]["priced"].as_u64().unwrap_or(0) > 0,
+        "{body}"
+    );
+    assert!(parsed["counts"]["free"].as_u64().unwrap_or(0) > 0, "{body}");
+    let auto = data
+        .iter()
+        .find(|entry| entry["id"] == "auto")
+        .unwrap_or_else(|| panic!("auto"));
+    assert!(auto.get("credits").is_none(), "{auto}");
+    assert!(auto.get("isFree").is_none(), "{auto}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,7 +1751,7 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
         app.clone(),
         "POST",
         "/admin/models-config",
-        Some(serde_json::json!({"models": ["deepseek-v4-flash", "hy3"]})),
+        Some(serde_json::json!({"models": ["deepseek-v4.1-flash", "hy3"]})),
         Some(ADMIN_KEY),
     )
     .await;
@@ -1763,7 +1772,7 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
     // reorder what is left.
     let mut sorted = ids.clone();
     sorted.sort_unstable();
-    assert_eq!(sorted, vec!["deepseek-v4-flash", "hy3"], "{ids:?}");
+    assert_eq!(sorted, vec!["deepseek-v4.1-flash", "hy3"], "{ids:?}");
 }
 
 #[tokio::test]
