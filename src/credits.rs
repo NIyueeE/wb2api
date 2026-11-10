@@ -40,6 +40,16 @@ const RESOURCE_PAID_PATH: &str = "/billing/meter/get-user-resource-paid-packages
 const ENTERPRISE_USAGE_PATH: &str = "/billing/meter/get-enterprise-user-usage";
 /// The enterprise usage endpoint under the versioned prefix.
 const ENTERPRISE_USAGE_V2_PATH: &str = "/v2/billing/meter/get-enterprise-user-usage";
+
+/// Whether a token is a static platform key rather than an OAuth credential.
+///
+/// The same test the identity headers apply: a `ck_` / `pt_` prefix. Such a key
+/// is not a JWT — it cannot be refreshed and carries no expiry — and the billing
+/// service treats it as a different kind of caller.
+#[must_use]
+pub fn is_api_key(token: &str) -> bool {
+    token.starts_with("ck_") || token.starts_with("pt_")
+}
 /// How far ahead a package with no stated expiry is treated as permanent.
 ///
 /// 730 days is the reference implementation's sentinel: a horizon beyond it is
@@ -385,7 +395,12 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
 /// enterprise account permanently inside the "expiring soon" window.
 async fn enterprise(account: &Account, client: &HttpClient) -> Result<Credits> {
     let base = account.realm_enum().billing_upstream();
-    let path = if account.product_enum() == crate::identity::Product::Cli {
+    // The versioned prefix is for a static platform key, not for an identity:
+    // the bare path answers a 401 HTML page from the gateway in front of the
+    // billing service on those, while the OAuth path is the one already running
+    // in production. Keying it on the product instead would send every CLI
+    // identity — OAuth ones included — down a route nobody has exercised.
+    let path = if is_api_key(&account.access_token) {
         ENTERPRISE_USAGE_V2_PATH
     } else {
         ENTERPRISE_USAGE_PATH

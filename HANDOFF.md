@@ -240,6 +240,28 @@ something the next session needs to know.
   that imports and retires accounts. No per-account rows travel on it — a caller
   holding a chat key has no business learning which account served it.
 
+- **The China catalogue publishes its credit multipliers, verified live.** A real
+  sign-in returned 17 models, 16 of them carrying a `credits` string (`x0.00` for
+  the free ones, `x1.62` for kimi-k3-1) and only `auto` without one. The rate column
+  is therefore real data rather than a mostly-empty field, and the "unknown is not
+  free" rule earns its keep on exactly one model. **The bundled snapshot is stale
+  as a result**: it lists `glm-5v-turbo`, `glm-5.0-turbo`, `kimi-k2-thinking`,
+  `hunyuan-*` and `default-1.2`, none of which the live catalogue returns, and it
+  misses ten ids the live one does (`auto`, `hy4free`, `hy4std`, `hy3-x`,
+  `space-bunny`, `minimax-m3.1-flash`, `kimi-k3.1-pro`, `step-5-preview`,
+  `mimo-v2.6-pro`). It is a cold-start floor and a live fetch always wins, so this
+  is cosmetic — but refreshing it from a live catalogue is a data-only change worth
+  doing before a release.
+- **A live sign-in exercised the whole non-conversation surface.** Device-code
+  login, the catalogue, token rotation, the credit sweep and its package detail,
+  the API-key balance, the throttle registry and the model-list endpoints all ran
+  against the real upstream. No chat, no welfare cycle: the operator's account had
+  already done its daily work, and a conversation was the one thing not worth the
+  risk. The package detail came back with nine exhausted packages (0/0 each), the
+  `daysLeft` arithmetic landing 16–30 days out and the 2035 package reading `null`
+  through the 730-day sentinel — which is the field working on real data rather
+  than a fixture.
+
 ## Open threads
 
 - **The bundled catalogue is a floor.** `catalog::bundled(Realm::Cn)` carries the

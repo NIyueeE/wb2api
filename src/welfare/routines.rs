@@ -35,26 +35,35 @@ impl CheckinState {
 
 /// Classifies a check-in answer.
 ///
-/// The wording matters more than the code: `10001` is not a success-only code,
-/// and a `code = 0` answer can still say the day's quota is not met. The failure
-/// hint is checked first because "已签到" appears inside "签到失败，已签到天数不足
-/// 7 天" — the substring would otherwise read as a success.
+/// The order is the reference's, and each step is there for a reason. A pending
+/// answer is checked first: "处理中，请勿重复操作" is not a failure, and treating
+/// it as one would abandon a check-in the upstream is still working on. The
+/// failure hint is only consulted for `code = 0`, because it is the one hard
+/// word — "签到成功，距离 7 天奖励还不足" contains "不足" and would otherwise read
+/// as a failure. `10001` is the "already" code, and only then does "已签到"
+/// count: inside "签到失败，已签到天数不足 7 天" the substring would otherwise
+/// turn a failure into a success.
 #[must_use]
 pub fn checkin_state(code: i64, message: &str) -> CheckinState {
     const PENDING: [&str; 4] = ["处理中", "请勿重复操作", "系统繁忙", "稍后再试"];
     const ALREADY: [&str; 1] = ["已签到"];
     const FAILURE: [&str; 1] = ["失败"];
-    if FAILURE.iter().any(|hint| message.contains(hint)) {
-        return CheckinState::Failed;
-    }
     if PENDING.iter().any(|hint| message.contains(hint)) {
         return CheckinState::Pending;
     }
-    if ALREADY.iter().any(|hint| message.contains(hint)) {
-        return CheckinState::Already;
+    if code == 0 {
+        return if FAILURE.iter().any(|hint| message.contains(hint)) {
+            CheckinState::Failed
+        } else {
+            CheckinState::Checked
+        };
     }
-    if code == 0 || code == 10001 {
-        return CheckinState::Checked;
+    if code == 10001 {
+        return if ALREADY.iter().any(|hint| message.contains(hint)) {
+            CheckinState::Already
+        } else {
+            CheckinState::Failed
+        };
     }
     CheckinState::Failed
 }
@@ -618,19 +627,31 @@ mod tests {
     #[test]
     fn a_clean_success_is_checked() {
         assert_eq!(checkin_state(0, "ok"), CheckinState::Checked);
-        assert_eq!(checkin_state(10001, "ok"), CheckinState::Checked);
     }
 
     #[test]
-    fn an_already_marker_wins_over_the_code() {
-        assert_eq!(checkin_state(0, "今天已签到"), CheckinState::Already);
+    fn the_already_code_without_its_marker_is_a_failure() {
+        // `10001` is the "already" code, but only together with the wording: a
+        // bare `10001` says nothing about the day's state, and calling it a
+        // success would write `last_checkin` for a check-in that did not happen.
+        assert_eq!(checkin_state(10001, "ok"), CheckinState::Failed);
+        assert!(!checkin_state(10001, "ok").counts());
+    }
+
+    #[test]
+    fn the_already_marker_is_only_read_on_its_own_code() {
+        assert_eq!(checkin_state(10001, "今天已签到"), CheckinState::Already);
+        assert!(checkin_state(10001, "今天已签到").counts());
+        // On `code = 0` the same wording is an ordinary success, which is what
+        // the reference reports — and both write `last_checkin` either way.
+        assert_eq!(checkin_state(0, "今天已签到"), CheckinState::Checked);
         assert!(checkin_state(0, "今天已签到").counts());
     }
 
     #[test]
     fn a_failure_containing_the_already_marker_is_still_a_failure() {
-        // "已签到" is a substring of "已签到天数不足", so the failure hint has to
-        // be checked first or this reads as a success.
+        // "已签到" is a substring of "已签到天数不足", so on `code = 0` the
+        // failure hint has to win or this reads as a success.
         assert_eq!(
             checkin_state(0, "签到失败，已签到天数不足 7 天"),
             CheckinState::Failed

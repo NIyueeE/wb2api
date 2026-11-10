@@ -501,7 +501,7 @@ fn append_shared_headers(request: &IdentityRequest<'_>, out: &mut Vec<(String, S
     // A static platform key (`ck_` / `pt_`) authenticates through either header;
     // the CLI sends both, and the catalogue endpoint returns four fewer models
     // when only `Authorization` is present.
-    if request.token.starts_with("ck_") || request.token.starts_with("pt_") {
+    if crate::credits::is_api_key(request.token) {
         writer.set("X-API-Key", request.token.to_owned());
     }
     if !request.enterprise_id.is_empty() {

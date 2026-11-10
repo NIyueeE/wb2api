@@ -292,6 +292,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The enterprise usage endpoint was chosen by product identity instead of by
+  credential kind.** The reference sends the `/v2`-prefixed path only for a static
+  platform key (`ck_` / `pt_`), because the bare path answers a 401 HTML page from
+  the gateway in front of the billing service on those; the OAuth path is the one
+  already running in production. We keyed it on `Product::Cli`, which would have
+  sent every CLI identity — OAuth ones included — down a route nobody has
+  exercised. The predicate is now the credential's prefix, shared with the
+  identity headers that apply the same test.
+- **The check-in state machine diverged from the reference in two places.** A bare
+  `10001` was read as a success, and `今天已签到` on `code = 0` was read as
+  "already"; the reference reads `10001` as "already" only together with the
+  wording, and treats a `code = 0` answer as an ordinary success. The failure hint
+  is now consulted only on `code = 0`, and the pending hint first of all, which is
+  the reference's order and the reason for each step is in the doc comment. Both
+  states write `last_checkin`, so persistence is unchanged — only what the operator
+  is told differs.
+
+### Fixed
+
 - `GET /admin/accounts` answers from the account summary, never from the
   credential itself: a listing has to be safe to log and to hand to a browser.
 - The admin routes answer `401` on a bad credential instead of a `200` carrying
