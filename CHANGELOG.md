@@ -47,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already answered `429` when every candidate was full; with a mixed pool it
   could still lease an account whose own window was full and spend a request
   finding out.
+- **The dependency policy runs clean again.** `serde_json` and `serde` were
+  updated to releases with fixes for the new RustSec advisories, `url` and
+  `form_urlencoded` to the patched release, and the yanked `pin-project-lite`
+  to its current release. `chrono`'s unmaintained notice (RUSTSEC-2026-0543) is
+  waived in `deny.toml` with a removal condition: it has no fixed release, and
+  replacing a date-formatting dependency is a separate change.
 
 ### Added
 

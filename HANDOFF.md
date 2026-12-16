@@ -417,6 +417,10 @@ The three features were each driven end to end against a local stub upstream:
   error and missing-`[DONE]` propagation, cumulative-reasoning normalization,
   string `tool_choice`, a one-cycle-per-day welfare scheduler, millisecond
   `expiresAt` normalization and the quota-window lease predicate.
+- **The dependency gate is honest again.** `cargo audit` has no vulnerabilities;
+  `cargo deny check` passes with the `chrono` unmaintained advisory waived in
+  `deny.toml` (no fixed release exists). Updated `serde_json`/`serde`, `url`/
+  `form_urlencoded` and `pin-project-lite`.
 - **No new live upstream request was made in this pass.** The previous live
   sign-in evidence still stands only for what it recorded; chat and welfare
   remain verified against stubs, and real-account validation is still the next

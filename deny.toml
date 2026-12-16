@@ -40,6 +40,10 @@ wildcards = "deny"
 [advisories]
 version = 2
 yanked = "deny"
+# RUSTSEC-2026-0543: chrono is unmaintained and has no fixed release. It is used
+# only for local dates/time formatting; replacing it with `time` or `jiff` is a
+# separate change. Remove this waiver when that replacement lands.
+ignore = ["RUSTSEC-2026-0543"]
 
 [sources]
 unknown-registry = "deny"
