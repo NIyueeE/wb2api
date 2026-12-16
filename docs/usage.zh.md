@@ -18,9 +18,13 @@ wb2api serve --host 0.0.0.0 --port 9000
 
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
-wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
-wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys
+wb2api: API is open — no API key is configured; create one in the control panel or set WB_API_KEYS
+wb2api: no admin key configured — the panel signs in with the admin password; set WB_ADMIN_KEYS for automation keys
 ```
+
+全新启动不需要配置文件，也不需要环境变量。下面打印出的管理口令就是首启登录凭据；
+之后管理 API（控制面板的后端）就是添加账号、创建 API Key、修改面板偏好的首选入口。
+监听地址、CORS 来源这类部署覆盖仍归环境变量/配置；详见[面板契约](panel.zh.md)。
 
 `--host` 和 `--port`（或 `WB_HOST` / `WB_PORT`）决定监听位置；默认是回环地址，
 单机部署正需要这样，而对外暴露则必须是刻意为之的改动。
@@ -29,17 +33,16 @@ wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS 
 
 | 变量 | 守什么 |
 |------|--------|
-| `WB_API_KEYS` | LLM 路由（`/v1/*`） |
-| `WB_ADMIN_KEYS` | 运维路由（`/admin/*`），给没法跑登录的自动化用 |
+| `WB_API_KEYS` | 静态 LLM 密钥（`/v1/*`）；与面板里创建的 Key 叠加 |
+| `WB_ADMIN_KEYS` | `/admin/*` 自动化密钥，给没法用会话登录的调用方 |
 
 ```bash
 WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 ```
 
 API 密钥永远开不了管理路由，管理密钥也永远开不了聊天：两半的爆炸半径不同——
-一半花的是一次对话，另一半能导入和退役账号。两套都不设时，LLM 路由是敞开的
-（回环绑定没问题，公网绑定绝对不行），而管理路由是关着的——这正是下一节要讲的
-事。
+一半花的是一次对话，另一半能导入和退役账号。没有任何静态或面板托管的 API Key 时，LLM 路由是敞开的（回环绑定没问题，公网
+绑定绝对不行）；管理路由在口令会话打开之前是关着的——这正是下一节要讲的事。
 
 `Ctrl-C` 会干净地关停：HTTP 服务排空，福利循环取消，进程打印
 `wb2api: stopped`。
@@ -104,7 +107,10 @@ curl -s -X POST localhost:8788/admin/session \
 {"token":"f2cd407ca5a94115…","expiresInSecs":43200,"mustChange":true}
 ```
 
-令牌只放在之后每次管理调用的 `Authorization` 头里，别的地方都不收。会话放进查
+令牌只放在之后每次管理调用的 `Authorization` 头里，别的地方都不收。重新加载的
+面板可以调 `GET /admin/session` 检查它，应答为
+`{"valid":true,"expiresInSecs":…,"mustChange":true|false}`；`mustChange` 为
+true 时，先让运维走 `POST /admin/password`，再使用面板其余部分。会话放进查
 询串会从浏览器历史、`Referer` 头和链路上每一个代理的访问日志里漏出去，所以没
 有一条路由接受那种形式。
 
@@ -151,6 +157,38 @@ curl -s -X POST localhost:8788/admin/password \
 的当前密码不对会回 `401` 并说明原因；所有 `/admin/*` 应答都带
 `Cache-Control: no-store`。
 
+## 创建和管理 API Key
+
+API 路由接受 `WB_API_KEYS` / `config.json` 的静态 Key，也接受任何通过面板创建的
+Key。首启两者都没有，回环上是开放的；创建第一把托管 Key 之后 API 就要求带 Key。
+托管 Key 存在 `accounts/panel/settings.json`（权限 `0600`），列表只显示短预览，
+按 id 撤销；完整密钥只在创建应答里出现一次。
+
+```bash
+# 列表（管理会话或管理密钥）
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/api-keys
+
+# 创建；完整 key 只返回一次
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"name":"laptop"}' \
+  localhost:8788/admin/api-keys
+
+# 按 id 撤销
+curl -s -X DELETE -H 'Authorization: Bearer <token>' \
+  localhost:8788/admin/api-keys/<id>
+```
+
+```json
+{"id":"key_…","name":"laptop","key":"wb_…","preview":"wb_abc…9f2c",
+ "createdAt":1797444000}
+```
+
+列表应答 `{"data":[{"id","name","preview","createdAt"}],"managed":N,
+"static":N,"open":false}`。只有没有任何静态 Key、且面板从未接管 Key 管理时
+`open` 才为 true。撤销最后一个托管 Key 会让 API 保持关闭（创建新 Key，或加一个
+静态 Key），不会悄悄重新开放。静态 Key 和 `WB_ADMIN_KEYS` 属于部署配置，不在这里
+列出或撤销。
+
 ## 登录账号
 
 ```bash
@@ -186,6 +224,10 @@ curl -s -H 'Authorization: Bearer <token>' \
 （`"product": "workbuddy"`）。决定出站身份的是凭证自己的 `product` 字段，所以
 把凭证改成 `cli` 或 `vscode`，就会按那个客户端派发——请求头、对话主机和请求体
 压缩都跟着变。
+
+重新加载的面板可以用 `GET /admin/login` 找回已发起的登录：它列出待处理的
+`state`、`authUrl`、`realm`、`platform` 和 `ageSecs`，再按上面的方式轮询
+`GET /admin/login/{state}`。
 
 ## 不重启地加账号
 
@@ -265,6 +307,35 @@ POST /v2/chat/completions  X-User-Id: demo-uid-0001
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204，文件一并删除
 ```
+
+## 修改面板设置
+
+`GET /admin/settings` 读取面板拥有的三个偏好；`PATCH /admin/settings` 一次原子保存
+其中任意子集：
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/settings
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"models":["hy3","glm-5*"],"poolMode":"manual","welfareEnabled":false}' \
+  localhost:8788/admin/settings
+```
+
+```json
+{"models":["hy3","glm-5*"],"poolMode":"manual","welfareEnabled":false}
+```
+
+- `models` 的条目规则和 `/admin/models-config` 相同（精确 id 或 `前缀*`，最多
+  200 条）；空列表即全部显示。
+- `poolMode` 为 `manual` 或 `auto`；切换它会清空对话绑定并重置轮询游标，和
+  `PATCH /admin/pool` 完全一致。
+- `welfareEnabled` 立即开关每日福利例程。
+
+面板保存的值存在 `accounts/panel/settings.json`，同一个字段重启后会盖过
+`WB_MODELS` / `WB_POOL_MODE` / `WB_WELFARE_ENABLED` 和 `config.json` 的种子。
+专用的 `/admin/models-config` 和 `/admin/pool` 写的是同一份存储，仍保留用于目录
+预览、池诊断、清亲和和风控波次解除。
 
 ## 刷新令牌
 
@@ -392,9 +463,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 ```
 
 条目是一个精确的模型 id，或者一个以 `*` 结尾的前缀，所以 `glm-5*` 覆盖整个家族，
-不必逐个点名。`GET` 读回这份列表，`DELETE` 清空它、重新显示全部。这个路由只改
-当前进程；重启后会重新读取 `config.json` 的 `models` 或 `WB_MODELS`。
-启动时环境变量优先。
+不必逐个点名。`GET` 读回这份列表，`DELETE` 清空它、重新显示全部。这份列表会存
+进面板设置文件，并盖过 `config.json`/`WB_MODELS`——后者只给新部署做种子；重启
+后保留的是面板值。
 
 两件事值得知道。一个什么都没匹配上的列表会显示**空**，所以打错字表现出来的是空的
 选择器，而不是悄悄显示全部。而且这是一个*显示*过滤器：没被显示的模型仍然答得出
@@ -403,9 +474,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 `GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 
 ```json
-{"bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
- "apiKeys":1,"adminKeys":1,"corsOrigins":[],"maxConcurrentChat":8,
- "poolMode":"auto","welfareEnabled":true}
+{"version":"0.1.0","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+ "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
+ "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
+ "welfareEnabled":true}
 ```
 
 内部节奏、上限和福利窗口刻意不出现：它们不是旋钮，这个接口也不把它们包装成旋钮。
@@ -662,9 +734,9 @@ curl -s -X PATCH -H 'Authorization: Bearer <token>' \
 切换模式会清空所有对话绑定（免得新策略被旧的热对话稀释）并重置轮询游标；应答会
 报 `changed`、`affinityCleared`、`restrictionHoldCleared`，以及剩余的
 `sessionBindings`/`restrictionHoldSecs`。`clearRestrictionHold` 是 30 分钟风控
-暂停的运维逃生口；它不会清掉按账号落盘的 `restrictedUntil`。运行时模式切换不写
-盘：下次启动仍用 `WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）或
-`config.json` 的 `pool_mode`。
+暂停的运维逃生口；它不会清掉按账号落盘的 `restrictedUntil`。模式切换会存进面板
+设置文件并跨重启保留；`WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）和
+`config.json` 的 `pool_mode` 只在面板保存值之前给部署做种子。
 
 手动优先级按账号设置：
 
@@ -888,8 +960,10 @@ curl -s -H 'Authorization: Bearer <token>' \
 行时段因此就是重试位。任何命中的窗口也会顺手刷新临期令牌，保活窗口则不管账号有没
 有开任务都会覆盖；每账号的周期记忆只在进程里，同一窗口内重启可能让一个成功的例程
 再跑一次。账号之间错开两秒，调用之间隔固定的一秒反爬节奏。
-`WB_WELFARE_ENABLED=false` 只关福利例程，不碰 API；自动模式的积分扫描仍跟随
-`WB_POOL_MODE`。这些小时是内部产品行为，不是设置；需要窗口外跑就手动触发一轮。
+`WB_WELFARE_ENABLED=false` 或
+`PATCH /admin/settings {"welfareEnabled":false}` 会立即关掉福利例程，不碰 API；
+面板会保存这个选择。自动模式的积分扫描仍跟随 `WB_POOL_MODE`。这些小时是内部
+产品行为，不是设置；需要窗口外跑就手动触发一轮。
 
 `tasksEnabled` 决定哪些账号参与福利，`enabled` 只管 API 派发；所以被移出派发的
 账号只要任务开关还开着，照样会跑每日福利。企业号和静态 API Key 没有个人福利体
@@ -1092,13 +1166,15 @@ podman run -d --rm -p 8788:8788 \
 | 账号上出现 `restricted by upstream for Ns` | 上游对这个凭证回了 `403 / 11140` | 等窗口过去；不要把同一个请求换号重试 |
 | `upstream account restriction in effect; dispatch is paused for Ns` | 15 分钟内两个账号被限制，池子主动暂停 | 等暂停结束；重启只清掉内存里的暂停，不会清账号级限制 |
 | `empty upstream stream` 或 `empty_reasoning_only` | 上游没给出可用的输出 | 重试这一轮；如果总是把预算花在思考上，检查模型的思考档位 |
-| `401` 带 `missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
+| `401` 带 `missing or invalid API key` | 客户端密钥既不是静态 Key 也不是面板托管的 Key | 用 `/admin/api-keys` 里的 Key（或 `WB_API_KEYS`）；面板一旦接管 Key 管理，API 就保持关闭 |
 | `401` 带 `missing or invalid admin credential` | 没有会话，且密钥不在 `WB_ADMIN_KEYS` 里 | 用 `POST /admin/session` 登录，或者发管理密钥 |
 | `429` 带 `too many login attempts` | 一分钟内错了五次 | 等 `Retry-After` 那么久再试 |
 | `402` 带 `insufficient_quota` | 尝试过的账号都报积分不足 | 看 `/admin/credits` 并刷新快照；加有余额的账号，或者接受空账号被使用才切 `manual` |
 | 自动模式没有优先选最近到期的账号 | 快照缺失/过期、池子处于 `manual`，或所有候选都同级/为空 | 跑 `POST /admin/credits`，看 `/admin/pool` 的 `mode` 和 `fundingTier`；切回 `auto` 会恢复扫描 |
 | 空账号明明闲着仍回 `503` 忙 | 自动模式在有非空候选时不会溢出到已知空账号 | 等有余额账号空位、加容量，或者改用 `manual` |
-| 重启后 `PATCH /admin/pool` 的切换没了 | 运行时切换按设计不落盘 | 设 `WB_POOL_MODE` 或 `config.json` 的 `pool_mode` |
+| 重启后 `PATCH /admin/pool` 的切换没了 | 面板状态文件写不进去，或那次 PATCH 没成功 | 看日志；`PATCH /admin/pool` 会保存到 `accounts/panel/settings.json` |
+| 改了 `WB_MODELS`/`WB_POOL_MODE`/`WB_WELFARE_ENABLED` 没生效 | 面板保存过的值盖过环境变量/配置种子 | 在面板里改，或者删除 `accounts/panel/settings.json` 里对应的块 |
+| 撤销最后一个托管 Key 后 API 仍然拒绝 | 按设计，撤销所有托管 Key 会让 API 保持关闭 | 创建新 Key，或加一个静态 `WB_API_KEYS` Key |
 | 改密码时 `401` 带 `the current password is wrong` | 当前密码字段不对 | 发当前真正能登录的那个密码 |
 | `400` 带 `invalid JSON body` | 请求体不是合法 JSON | 检查请求体；错误里写了解析失败的位置 |
 | 启动时说生成了密码但你没看到 | 一次性打印滚过去了 | 删掉 `accounts/auth.json` 再重启，会生成新的 |

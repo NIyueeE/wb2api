@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The admin API is ready for a panel-first installation.** A fresh start
+  needs no config file: the panel can sign in, change the bootstrap password,
+  add/import accounts, create/list/revoke managed API keys, and read or update
+  `models`, `poolMode` and `welfareEnabled` through `GET/PATCH /admin/settings`
+  (persisted in `accounts/panel/settings.json`, mode `0600`, atomic; saved
+  values win over env/config seeds, while deployment settings stay env/config).
+  New routes are `/admin/settings`, `/admin/api-keys` (GET/POST),
+  `/admin/api-keys/{id}` (DELETE) and `/admin/login` (pending device logins);
+  `GET /admin/session` reports `mustChange`; `/admin/config` reports the version
+  and `apiKeys: {open, static, managed}`. Managed keys are additive with static
+  keys, appear masked after creation, and revoking the last one closes the API
+  instead of silently reopening it. Existing pool/model routes persist through
+  the same state, welfare can be toggled live, admin errors now use proper
+  `400/404/429/500/502` statuses, and the pending-login list plus version in
+  `/health` are available. No frontend code is included.
 - **The exposed configuration is now only operator policy.** The operator-facing
   environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
   `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,

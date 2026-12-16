@@ -22,6 +22,7 @@
 //! | [`throttle`] | the per-account, per-model cooldowns a rate limit creates |
 //! | [`auth`] | device-code OAuth login and token refresh |
 //! | [`password`] | the operator password: digest, verification, change |
+//! | [`panel`] | panel-managed settings and API keys |
 //! | [`session`] | the admin sessions a password login mints |
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
@@ -53,6 +54,7 @@ pub mod error;
 pub mod http;
 pub mod identity;
 pub mod observe;
+pub mod panel;
 pub mod password;
 pub mod pool;
 pub mod realm;

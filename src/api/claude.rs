@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::session;
-use crate::api::{ApiError, ApiJson, AppState, authorized};
+use crate::api::{ApiError, ApiJson, AppState};
 use crate::error::Error;
 use crate::upstream::{ChatRequest, ChatStream};
 
@@ -23,7 +23,7 @@ pub async fn messages(
     headers: HeaderMap,
     ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
-    if !authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return ApiError::anthropic(Error::TokenExpired("missing or invalid API key".to_owned()))
             .into_response();
     }
@@ -97,7 +97,7 @@ pub async fn count_tokens(
     headers: HeaderMap,
     ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
-    if !authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return ApiError::anthropic(Error::TokenExpired("missing or invalid API key".to_owned()))
             .into_response();
     }

@@ -25,7 +25,7 @@ use super::translate::{
     ResponsesMeta, ResponsesRefusal, ResponsesTranslation, chat_to_responses,
     encode_compaction_summary, responses_to_chat, responses_usage_public,
 };
-use crate::api::{ApiError, ApiJson, AppState, authorized};
+use crate::api::{ApiError, ApiJson, AppState};
 use crate::error::Error;
 use crate::upstream::{ChatRequest, ChatStream};
 
@@ -62,7 +62,7 @@ async fn inner(
     payload: serde_json::Value,
     compact_path: bool,
 ) -> Response {
-    if !authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
             .into_response();
     }

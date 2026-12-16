@@ -33,11 +33,12 @@
   历史，以及 Responses 的压缩、自定义工具和 namespace。
 - **账号池模式**：`auto`（默认）按最先到期的积分优先选中新对话，并在后台刷新过期
   的积分快照；`manual` 按运维设置的每个账号优先级排序。两种模式都保持会话粘滞，
-  让上游提示缓存继续命中；`GET`/`PATCH /admin/pool` 可以查看或在线切换模式、清空
-  旧绑定。
-- **运维路由**：`/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
-  号，都不用重启进程；门口是第一次启动生成并只打印一次的那个口令。刷新令牌或
-  重新登录不会覆盖运维人员对账号的启停、优先级、福利开关和风控状态。
+  让上游提示缓存继续命中；`GET`/`PATCH /admin/pool` 可以查看或切换持久化的模式、
+  清空旧绑定。
+- **运维路由**：`/admin/*` 是首要配置入口，首启不需要配置文件。它实时管理池子
+  （导入、列表、启停、退役、刷新），创建和撤销 API Key，并把模型列表、池模式、
+  福利开关等面板偏好持久化；口令在第一次启动时生成并只打印一次。刷新令牌或重新
+  登录不会覆盖运维人员对账号的启停、优先级、福利开关和风控状态。
 - **看得见**：积分余额及其资源包、每个模型的积分倍率、网关自己的日志，以及自启动
   以来的计数器，都能通过 HTTP 读（`/admin/credits`、`/admin/models`、
   `/admin/logs`、`/admin/stats`，还有实时的 `/admin/logs/stream`）；另有来源策
@@ -115,7 +116,8 @@ curl -s -X POST localhost:8788/admin/accounts \
 
 [使用](docs/usage.zh.md) 走完整条运维路径：初始口令和它签发的会话、管理路由、
 守着两半界面的两套密钥、`/v1/models` 怎么在上游各 agent 的模型列表之间挑、每种
-路由家族一个可跑的例子，以及凭证失败时账号队列会怎么做。
+路由家族一个可跑的例子，以及凭证失败时账号队列会怎么做。[面板契约](docs/panel.zh.md)
+是浏览器控制面板的后端契约和待讨论设计问题；控制面板计划作为首要配置入口。
 
 ## 文档
 
@@ -123,6 +125,7 @@ curl -s -X POST localhost:8788/admin/accounts \
 |------|------|
 | [docs/architecture.zh.md](docs/architecture.zh.md) | 模块布局、请求流转、扩展点、配置 |
 | [docs/usage.zh.md](docs/usage.zh.md) | 运维路径：账号、模型、端点、排查 |
+| [docs/panel.zh.md](docs/panel.zh.md) | 控制面板后端契约、首启流程和待讨论的设计问题 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |
 | [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 及其级别、豁免规则 |

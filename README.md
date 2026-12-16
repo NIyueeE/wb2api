@@ -40,12 +40,14 @@ What the crate does:
 - **Pool modes**: `auto` (default) orders new conversations by the soonest
   expiring credits and refreshes stale credit snapshots in the background;
   `manual` follows the operator's per-account priority. Both keep conversation
-  stickiness so the upstream prompt cache stays warm, and `GET`/`PATCH
-  /admin/pool` inspect or switch the running mode and clear stale bindings.
-- **Operator routes**: `/admin/*` manages the pool live: import, list,
-  enable/disable, retire and refresh accounts without restarting the process,
-  behind a password that the first start mints and prints once. Account edits
-  and operator state are preserved across token refreshes and re-login.
+  stickiness so the upstream prompt cache stays warm; `GET`/`PATCH /admin/pool`
+  inspect or switch the persisted mode and clear stale bindings.
+- **Operator routes**: `/admin/*` is the primary configuration entry and needs
+  no config file for a first start. It manages the pool live (import, list,
+  enable/disable, retire, refresh), creates and revokes API keys, and persists
+  panel preferences for models, pool mode and welfare; the password is minted
+  and printed once on first start. Account edits and operator state are
+  preserved across token refreshes and re-login.
 - **Observable**: the credit balance and its packages, each model's credit
   multiplier, the gateway's own log and its since-start counters, all readable
   over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
@@ -136,7 +138,9 @@ curl -s -X POST localhost:8788/admin/accounts \
 the sessions it mints, the admin routes, the two key sets that guard the two
 halves of the surface, how `/v1/models` picks between the upstream's per-agent
 model lists, a worked example per route family, and what the account queue does
-when a credential fails.
+when a credential fails. [Panel contract](docs/panel.md) is the backend contract
+and open design questions for the browser control panel, which is planned as
+the primary configuration entry.
 
 ## Documentation
 
@@ -144,6 +148,7 @@ when a credential fails.
 |----------|---------|
 | [docs/architecture.md](docs/architecture.md) | module layout, request flow, extension points, configuration |
 | [docs/usage.md](docs/usage.md) | the operator path: accounts, models, endpoints, troubleshooting |
+| [docs/panel.md](docs/panel.md) | control-panel backend contract, first-run flow and open design questions |
 | [docs/using-this-template.md](docs/using-this-template.md) | where this project came from, and how to derive further |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |
 | [docs/lint-policy.md](docs/lint-policy.md) | every lint and its level, waiver rules |

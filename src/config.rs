@@ -12,6 +12,8 @@
 //! the file.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::pool::PoolMode;
@@ -87,9 +89,10 @@ pub struct Settings {
     pub credits_refresh: Duration,
     /// Internal: how long an admin session lives after a password login (12h).
     pub session_ttl: Duration,
-    /// Whether the welfare routines run (`WB_WELFARE_ENABLED`). Auto mode's
-    /// credit sweep follows `pool_mode` independently.
-    pub welfare_enabled: bool,
+    /// Shared welfare switch; read with [`Settings::welfare_enabled`] and
+    /// written with [`Settings::set_welfare_enabled`]. Public only because
+    /// `Settings` uses struct-update construction in tests; use the methods.
+    pub welfare_switch: Arc<AtomicBool>,
     /// Internal: the fixed hour windows of the welfare loop.
     pub scheduler: SchedulerSettings,
 }
@@ -112,7 +115,7 @@ impl Default for Settings {
             pool_mode: PoolMode::Auto,
             credits_refresh: Duration::from_hours(12),
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
-            welfare_enabled: true,
+            welfare_switch: Arc::new(AtomicBool::new(true)),
             scheduler: SchedulerSettings::default(),
         }
     }
@@ -142,7 +145,21 @@ impl Settings {
         };
         settings.apply_config_file();
         settings.apply_env();
+        // Panel-saved preferences are the primary configuration entry for the
+        // fields the panel manages; environment/config seeded them first.
+        crate::panel::apply_saved_settings(&mut settings);
         settings
+    }
+
+    /// Whether the daily welfare routines are enabled right now.
+    #[must_use]
+    pub fn welfare_enabled(&self) -> bool {
+        self.welfare_switch.load(Ordering::Relaxed)
+    }
+
+    /// Enables or pauses the daily welfare routines immediately.
+    pub fn set_welfare_enabled(&self, enabled: bool) {
+        self.welfare_switch.store(enabled, Ordering::Relaxed);
     }
 
     /// The socket address the server binds.
@@ -224,7 +241,7 @@ impl Settings {
             }
         }
         if let Some(value) = env_bool("WB_WELFARE_ENABLED") {
-            self.welfare_enabled = value;
+            self.set_welfare_enabled(value);
         }
     }
 
@@ -293,7 +310,7 @@ impl Settings {
             }
             "welfare_enabled" => {
                 if let Some(flag) = value.as_bool() {
-                    self.welfare_enabled = flag;
+                    self.set_welfare_enabled(flag);
                 }
             }
             _ => {}
@@ -335,7 +352,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.bind_address(), "127.0.0.1:8788");
         assert_eq!(settings.accounts_dir, PathBuf::from("accounts"));
-        assert!(settings.welfare_enabled);
+        assert!(settings.welfare_enabled());
         assert_eq!(settings.max_concurrent_chat, 8);
         assert_eq!(settings.pool_mode, PoolMode::Auto);
         assert_eq!(settings.credits_refresh, Duration::from_hours(12));
@@ -359,7 +376,7 @@ mod tests {
         settings.set("max_concurrent_chat", &serde_json::json!(16));
         assert_eq!(settings.port, 9000);
         assert_eq!(settings.host, "0.0.0.0");
-        assert!(!settings.welfare_enabled);
+        assert!(!settings.welfare_enabled());
         assert_eq!(settings.api_keys, vec!["k1".to_owned(), "k2".to_owned()]);
         assert_eq!(
             settings.advertised_models,

@@ -168,31 +168,7 @@ async fn serve(
             )))
         })?;
     tracing::info!("wb2api listening on {}", settings.bind_address());
-    println!(
-        "wb2api: serving {} account(s) from {} on {}",
-        accounts,
-        settings.accounts_dir.display(),
-        settings.bind_address()
-    );
-    if settings.api_keys.is_empty() {
-        println!(
-            "wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it"
-        );
-    }
-    if settings.admin_keys.is_empty() {
-        println!(
-            "wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys"
-        );
-    }
-    if let Some(minted) = minted {
-        println!("wb2api: no admin password was set, so one was generated. It is shown once:");
-        println!("wb2api:   {minted}");
-        println!(
-            "wb2api: sign in with POST /admin/session {{\"password\":\"…\"}}, then change it with POST /admin/password"
-        );
-    } else if still_bootstrap {
-        warn_bootstrap_password(&settings);
-    }
+    print_startup_notices(&settings, accounts, minted.as_deref(), still_bootstrap);
 
     let shutdown = tokio_util::sync::CancellationToken::new();
     let scheduler_shutdown = shutdown.clone();
@@ -214,6 +190,42 @@ async fn serve(
     outcome.map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
     println!("wb2api: stopped");
     Ok(())
+}
+
+/// Prints the one-time start notices: address, open API, missing admin key and
+/// the minted bootstrap password (or the non-loopback warning while it remains).
+fn print_startup_notices(
+    settings: &Settings,
+    accounts: usize,
+    minted: Option<&str>,
+    still_bootstrap: bool,
+) {
+    println!(
+        "wb2api: serving {accounts} account(s) from {} on {}",
+        settings.accounts_dir.display(),
+        settings.bind_address()
+    );
+    let panel = wb2api::panel::PanelStore::open(&settings.accounts_dir);
+    let api_open = settings.api_keys.is_empty() && !panel.api_keys_managed();
+    if api_open {
+        println!(
+            "wb2api: API is open — no API key is configured; create one in the control panel or set WB_API_KEYS"
+        );
+    }
+    if settings.admin_keys.is_empty() {
+        println!(
+            "wb2api: no admin key configured — the panel signs in with the admin password; set WB_ADMIN_KEYS for automation keys"
+        );
+    }
+    if let Some(minted) = minted {
+        println!("wb2api: no admin password was set, so one was generated. It is shown once:");
+        println!("wb2api:   {minted}");
+        println!(
+            "wb2api: sign in with POST /admin/session {{\"password\":\"…\"}}, then change it with POST /admin/password"
+        );
+    } else if still_bootstrap {
+        warn_bootstrap_password(settings);
+    }
 }
 
 /// Warns when the first-start password is still in use.

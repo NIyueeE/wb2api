@@ -30,9 +30,7 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
     // public route reads the cached answer, and this one wants the current one.
     let entries = match state.catalog.entries_fresh(&state.settings, realm).await {
         Ok(entries) => entries,
-        Err(err) => {
-            return Json(serde_json::json!({"error": err.to_string()})).into_response();
-        }
+        Err(err) => return admin::server_error(err.to_string()),
     };
     let (source, fetched_at) = state.catalog.provenance(realm).unwrap_or(("none", 0));
     let data: Vec<serde_json::Value> = entries

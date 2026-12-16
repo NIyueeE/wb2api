@@ -46,6 +46,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `credits` | 积分余额、实时到期判断、快照扫描与到期 |
 | `password` | 运维口令：摘要、校验、修改 |
 | `session` | 口令登录签发的会话，以及登录预算 |
+| `panel` | 面板管理的偏好与 API Key，保存于 `accounts/panel/settings.json` |
 | `catalog` | `GET /v1/models` 背后的模型目录，带 TTL 的缓存 |
 | `upstream` | 对话通道：请求体归一、故障转移、SSE 折叠 |
 | `upstream::sanitize` | 消息、工具描述与工具参数中的客户端指纹清洗 |
@@ -123,9 +124,9 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 `GET /admin/pool` 返回当前模式、绑定数量、剩余风控暂停时长和按当前生效顺序排列的
 可用账号（`fundingTier`、`expiresAt`、`priority`）。`PATCH /admin/pool` 接受
 `{"mode":"manual|auto"}`、`{"clearAffinity":true}` 和/或
-`{"clearRestrictionHold":true}`。切换模式会清空绑定并
-重置轮询游标；运行时切换不落盘，下次启动仍读环境变量或 `config.json`。
-`GET /admin/config` 会报告当前模式和其他面向运维的设置。
+`{"clearRestrictionHold":true}`。切换模式会清空绑定、重置轮询游标，并把模式
+保存进面板状态，因此重启后仍然有效，之后也会盖过环境变量/`config.json` 的种子
+值。`GET /admin/config` 会报告当前模式和其他面向运维的设置。
 
 ## 会话亲和
 
@@ -284,7 +285,8 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 
 暴露给运维的面刻意很小。裸跑 `wb2api serve` 不需要任何配置文件：账号目录下可选的
 `config.json` 先读，环境变量覆盖在它上面，未知键会被忽略，旧文件对新二进制照样
-可用。文件只在启动时读一次，改了要重启。
+可用。环境变量/`config.json` 只在启动时读；三个面板管理的偏好也可以在面板里实时
+修改（见下文）。
 
 ### 运维设置
 
@@ -296,16 +298,49 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 | `WB_API_KEYS` | *(空)* | LLM 路由的逗号分隔 bearer 令牌；为空表示不鉴权 |
 | `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；独立的一套，不回退 |
 | `WB_CORS_ORIGINS` | *(空)* | 允许浏览器页面调用的逗号分隔来源；空即只许同源 |
-| `WB_MODELS` | *(空)* | `/v1/models` 对外显示的逗号分隔模型；空即全部 |
+| `WB_MODELS` | *(空)* | 对外模型列表的种子；空即全部 |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数；`0` 表示不设全局上限 |
-| `WB_POOL_MODE` | `auto` | `manual` 按优先级，`auto` 按将到期积分排序 |
-| `WB_WELFARE_ENABLED` | `true` | 每日福利例程是否运行（自动积分扫描跟随 `WB_POOL_MODE`） |
+| `WB_POOL_MODE` | `auto` | 排序模式种子：`manual` 按优先级，`auto` 按将到期积分 |
+| `WB_WELFARE_ENABLED` | `true` | 福利例程是否运行的种子（自动积分扫描跟随 `WB_POOL_MODE`） |
 
 对应的 `config.json` 键是 `host`、`port`、`api_keys`、`admin_keys`、
 `cors_origins`、`models`、`max_concurrent_chat`、`pool_mode`、`welfare_enabled`；
 `advertised_models` 仍作为 `models` 的别名保留。`--accounts-dir` 与
-`WB_ACCOUNTS_DIR` 同时决定凭证目录和它的 `config.json`。对外模型列表路由和
-`PATCH /admin/pool` 都只改当前进程；启动时的值来自环境变量或 `config.json`。
+`WB_ACCOUNTS_DIR` 同时决定凭证目录和它的 `config.json`。环境变量/`config.json`
+只是面板管理字段的种子；`/admin/settings`、`/admin/models-config` 和
+`PATCH /admin/pool` 会保存面板值并实时应用。
+
+### 面板管理的状态与优先级
+
+控制面板是首要配置入口。它的状态存在 `accounts/panel/settings.json`（权限 `0600`，
+原子写入），包含托管的 API Key，以及 `models`、`pool_mode`、`welfare_enabled`
+的可选保存值。首次启动不需要任何文件：运维在面板里改动这些字段或创建 Key 时，这个
+状态文件才被创建。
+
+三个面板管理偏好的生效顺序是：
+
+1. 内置默认；
+2. `config.json`；
+3. `WB_*` 环境变量（启动种子）；
+4. 面板保存的值（如果该字段已在面板设置过）。
+
+所以环境/配置仍能给新部署做种子，但面板保存的值能跨重启存活并盖过种子。部署级
+设置——监听地址、账号目录、管理密钥、CORS 来源、全局限流和测试接缝——仍只来自
+环境/配置，不是面板字段。
+
+托管 API Key 与 `WB_API_KEYS` / `config.json` 的 `api_keys` 静态 Key 是叠加的：
+两者都能认证 API 路由；静态 Key 只显示数量，因为它们属于部署，不属于面板。托管
+Key 的完整值只在创建应答里出现一次；列表显示 id、名称、预览和创建时间，撤销按
+id。没有任何静态 Key、且面板从未接管 Key 管理时，API 是开放的（零配置首启）；
+一旦存在任何 Key，或面板接管了 Key 管理，API 就必须携带 Key。撤销最后一个托管
+Key 会让 API 保持关闭，不会悄悄重新开放。
+
+`/admin/settings` 是面板对 models、pool mode、welfare 自动化的统一读写入口；
+`/admin/pool` 继续提供模式、生效顺序、绑定和风控波次暂停；`/admin/models-config`
+继续提供模型列表和目录预览。所有写路径都保存到同一份面板状态并更新运行中的进程
+（切换池模式会清空绑定，welfare 开关与调度器共享）。`/admin/api-keys` 负责创建
+Key、掩码列表与撤销。管理认证仍然是口令会话；`WB_ADMIN_KEYS` 依然是环境/配置的
+自动化密钥集，不能从面板编辑。
 
 ### 内部常量，不是设置
 

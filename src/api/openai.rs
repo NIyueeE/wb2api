@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::session;
-use crate::api::{ApiError, ApiJson, AppState, authorized};
+use crate::api::{ApiError, ApiJson, AppState};
 use crate::error::Error;
 use crate::realm::Realm;
 use crate::upstream::{ChatRequest, ChatStream};
@@ -20,7 +20,7 @@ const FRAME_BUFFER: usize = 32;
 
 /// `GET /v1/models`.
 pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
             .into_response();
     }
@@ -44,7 +44,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
-    if !authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
             .into_response();
     }

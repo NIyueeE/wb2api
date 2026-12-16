@@ -195,6 +195,7 @@ async fn health_needs_no_credentials() {
     let (status, body) = get(app(), "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"status\":\"ok\""), "{body}");
+    assert!(body.contains(env!("CARGO_PKG_VERSION")), "{body}");
 }
 
 #[tokio::test]
@@ -582,20 +583,343 @@ async fn send(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Builds the router over a fresh accounts directory with only an admin key.
+fn panel_app(tag: &str) -> (axum::Router, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("wb2api-panel-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = router(AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ));
+    (app, dir)
+}
+
 #[tokio::test]
 async fn the_admin_config_route_reports_the_resolved_settings() {
     let (status, body) = get(admin_app("config"), "/admin/config", Some(ADMIN_KEY)).await;
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(parsed["bind"], "127.0.0.1:8788");
     assert_eq!(parsed["accounts"], 1);
-    assert_eq!(parsed["apiKeys"], 1);
+    assert_eq!(parsed["apiKeys"]["open"], false);
+    assert_eq!(parsed["apiKeys"]["static"], 1);
+    assert_eq!(parsed["apiKeys"]["managed"], 0);
     assert_eq!(parsed["welfareEnabled"], true);
     assert_eq!(parsed["maxConcurrentChat"], 8);
     assert_eq!(parsed["poolMode"], "auto");
     assert!(parsed.get("maxPayloadBytes").is_none());
     assert!(parsed.get("creditsRefreshSecs").is_none());
     assert!(parsed.get("welfare").is_none());
+}
+
+#[tokio::test]
+async fn panel_settings_are_saved_live_and_survive_a_restart() {
+    let (app, dir) = panel_app("settings");
+    let (status, body) = get(app.clone(), "/admin/settings", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["models"], serde_json::json!([]));
+    assert_eq!(parsed["poolMode"], "auto");
+    assert_eq!(parsed["welfareEnabled"], true);
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/settings",
+        Some(serde_json::json!({
+            "models": ["hy3", "glm-5*", "hy3"],
+            "poolMode": "manual",
+            "welfareEnabled": false,
+        })),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["models"], serde_json::json!(["hy3", "glm-5*"]));
+    assert_eq!(parsed["poolMode"], "manual");
+    assert_eq!(parsed["welfareEnabled"], false);
+
+    let (_, body) = get(app.clone(), "/admin/pool", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["mode"], "manual");
+    let (_, body) = get(app.clone(), "/admin/config", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["poolMode"], "manual");
+    assert_eq!(parsed["welfareEnabled"], false);
+
+    let reloaded = Settings::from_env_with_accounts_dir(dir.clone());
+    assert_eq!(reloaded.advertised_models, vec!["hy3", "glm-5*"]);
+    assert_eq!(reloaded.pool_mode.as_str(), "manual");
+    assert!(!reloaded.welfare_enabled());
+
+    // The dedicated advertised-model route persists through the same panel state.
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["glm-5*"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reloaded = Settings::from_env_with_accounts_dir(dir.clone());
+    assert_eq!(reloaded.advertised_models, vec!["glm-5*"]);
+
+    // Validation happens before any write and returns proper client errors.
+    let (status, _) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/settings",
+        Some(serde_json::json!({})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/settings",
+        Some(serde_json::json!({"poolMode": "fast"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many: Vec<String> = (0..201).map(|index| format!("m-{index}")).collect();
+    let (status, _) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/settings",
+        Some(serde_json::json!({"models": many})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": many})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The dedicated pool route persists its mode as well.
+    let (status, _) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"mode": "auto"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reloaded = Settings::from_env_with_accounts_dir(dir.clone());
+    assert_eq!(reloaded.pool_mode.as_str(), "auto");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn managed_api_keys_are_minted_masked_usable_and_stay_closed_after_revoke() {
+    let (app, dir) = panel_app("api-keys");
+    // With no keys at all the API starts open, as on a bare first run.
+    let (status, _) = get(app.clone(), "/v1/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = get(app.clone(), "/admin/api-keys", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = get(app.clone(), "/admin/api-keys", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["open"], true);
+    assert_eq!(parsed["managed"], 0);
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/api-keys",
+        Some(serde_json::json!({"name": "  laptop  "})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let key = created["key"].as_str().unwrap_or_default().to_owned();
+    let id = created["id"].as_str().unwrap_or_default().to_owned();
+    assert!(key.starts_with("wb_"), "{body}");
+    assert_eq!(created["name"], "laptop");
+    assert_ne!(created["preview"], created["key"]);
+
+    let (status, body) = get(app.clone(), "/admin/api-keys", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains(&key),
+        "a listing must not expose the full key"
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["managed"], 1);
+    assert_eq!(parsed["static"], 0);
+    assert_eq!(parsed["open"], false);
+    assert_eq!(parsed["data"][0]["id"], id);
+
+    let (_, body) = get(app.clone(), "/admin/config", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["apiKeys"]["open"], false);
+    assert_eq!(parsed["apiKeys"]["managed"], 1);
+
+    // A managed key authenticates both bearer and x-api-key forms.
+    let (status, _) = get(app.clone(), "/v1/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = get(app.clone(), "/v1/models", Some(&key)).await;
+    assert_eq!(status, StatusCode::OK);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("x-api-key", &key)
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, _) = get(app.clone(), "/v1/models", Some("wrong-key")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/admin/api-keys/{id}"),
+        None,
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["revoked"], true);
+
+    // Revoking the last key closes the API; it does not silently reopen it.
+    let (_, body) = get(app.clone(), "/admin/api-keys", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["managed"], 0);
+    assert_eq!(parsed["open"], false);
+    let (status, _) = get(app.clone(), "/v1/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = get(app.clone(), "/v1/models", Some(&key)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(
+        app,
+        "DELETE",
+        "/admin/api-keys/missing",
+        None,
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The empty managed scope is persisted, so a restart stays closed.
+    assert!(dir.join("panel").join("settings.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn static_and_managed_api_keys_are_additive() {
+    let dir = std::env::temp_dir().join(format!("wb2api-panel-additive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = router(AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            api_keys: vec!["static-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ));
+    let (status, _) = get(app.clone(), "/v1/models", Some("static-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = get(app.clone(), "/v1/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/api-keys",
+        Some(serde_json::json!({"name": "second"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let managed = created["key"].as_str().unwrap_or_default().to_owned();
+
+    let (status, _) = get(app.clone(), "/v1/models", Some("static-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = get(app.clone(), "/v1/models", Some(&managed)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = get(app.clone(), "/admin/config", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["apiKeys"]["open"], false);
+    assert_eq!(parsed["apiKeys"]["static"], 1);
+    assert_eq!(parsed["apiKeys"]["managed"], 1);
+
+    let id = created["id"].as_str().unwrap_or_default();
+    let (status, _) = send(
+        app.clone(),
+        "DELETE",
+        &format!("/admin/api-keys/{id}"),
+        None,
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Revoking the managed key leaves the static key in force.
+    let (status, _) = get(app.clone(), "/v1/models", Some("static-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = get(app, "/v1/models", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invalid_log_query_values_get_an_admin_error() {
+    let (status, body) = get(
+        admin_app("logs-bad-query"),
+        "/admin/logs?since=abc",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        parsed["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("query")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn pending_logins_are_listed_for_recovering_a_reloaded_panel() {
+    let (app, dir) = panel_app("login-list");
+    let (status, _) = get(app.clone(), "/admin/login", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = get(app.clone(), "/admin/login", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["count"], 0);
+    assert_eq!(parsed["data"], serde_json::json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -823,7 +1147,7 @@ async fn an_account_without_a_uid_is_refused() {
         Some(ADMIN_KEY),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("no uid"), "{body}");
 }
 
@@ -885,7 +1209,7 @@ async fn the_welfare_route_reports_an_unknown_account() {
         Some(ADMIN_KEY),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("no account with uid ghost"), "{body}");
 }
 
@@ -899,8 +1223,15 @@ async fn a_login_start_reports_an_unreachable_upstream() {
         Some(ADMIN_KEY),
     )
     .await;
-    // The route answers in the gateway's own vocabulary rather than panicking.
-    assert_eq!(status, StatusCode::OK);
+    // A reachable upstream answers 200 with an authUrl; an unreachable one
+    // answers a gateway error status in the admin error shape.
+    assert!(
+        matches!(
+            status,
+            StatusCode::OK | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{status}: {body}"
+    );
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     assert!(
         parsed.get("error").is_some() || parsed.get("authUrl").is_some(),
@@ -1088,6 +1419,7 @@ async fn a_session_can_be_revoked() {
     let (status, body) = send(app.clone(), "GET", "/admin/session", None, Some(&token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"valid\":true"), "{body}");
+    assert!(body.contains("\"mustChange\":true"), "{body}");
 
     let (status, _) = send(app.clone(), "DELETE", "/admin/session", None, Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
@@ -1570,7 +1902,7 @@ async fn an_unknown_account_is_reported_not_invented() {
         Some(ADMIN_KEY),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(body.contains("no account with uid ghost"), "{body}");
 }
 
@@ -1828,7 +2160,7 @@ async fn an_unknown_routine_name_is_refused_with_the_valid_ones() {
         Some(ADMIN_KEY),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("unknown welfare routine"), "{body}");
     // The answer has to say what is valid, or the caller is guessing.
     for name in ["checkin", "activity", "growth", "travel", "box", "butler"] {

@@ -21,9 +21,15 @@ wb2api serve --host 0.0.0.0 --port 9000
 
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
-wb2api: no API key configured — the gateway is open; set WB_API_KEYS to close it
-wb2api: no admin key configured — /admin/* needs a session; set WB_ADMIN_KEYS to allow keys
+wb2api: API is open — no API key is configured; create one in the control panel or set WB_API_KEYS
+wb2api: no admin key configured — the panel signs in with the admin password; set WB_ADMIN_KEYS for automation keys
 ```
+
+A fresh start needs no configuration file and no environment variables. The
+admin password printed below is the bootstrap login; the admin API (the control
+panel's backend) then becomes the primary place to add accounts, create API
+keys and change the panel preferences. Deployment overrides such as bind
+address and CORS origins stay environment/config; see [the panel contract](panel.md).
 
 `--host` and `--port` (or `WB_HOST` / `WB_PORT`) decide where it listens; the
 default is the loopback interface, which is what a single-machine deployment
@@ -34,8 +40,8 @@ separate:
 
 | Variable | Guards |
 |----------|--------|
-| `WB_API_KEYS` | the LLM routes (`/v1/*`) |
-| `WB_ADMIN_KEYS` | the operator routes (`/admin/*`), for automation that cannot log in |
+| `WB_API_KEYS` | static LLM keys (`/v1/*`); additive with keys created in the panel |
+| `WB_ADMIN_KEYS` | `/admin/*` automation keys, for callers that cannot sign in with a session |
 
 ```bash
 WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
@@ -43,9 +49,10 @@ WB_API_KEYS=key-one WB_ADMIN_KEYS=admin-key wb2api serve
 
 An API key never opens an admin route, and an admin key never opens a chat: the
 two halves have different blast radii — one spends a conversation, the other
-imports and retires accounts. With neither set the LLM routes are open (fine on
-a loopback bind, never on a public one) and the admin routes are closed, which
-is what the next section is about.
+imports and retires accounts. With no static or panel-managed API key the LLM
+routes are open (fine on a loopback bind, never on a public one); the admin
+routes are closed until the password session opens them, which is what the next
+section is about.
 
 `Ctrl-C` shuts down cleanly: the HTTP server drains, the welfare loop is
 cancelled, and the process prints `wb2api: stopped`.
@@ -115,7 +122,10 @@ curl -s -X POST localhost:8788/admin/session \
 ```
 
 The token goes in the `Authorization` header of every later admin call, and
-only there. A session in a query string leaks through browser history, the
+only there. A reloaded panel can check it with `GET /admin/session`, which
+answers `{"valid":true,"expiresInSecs":…,"mustChange":true|false}`; when
+`mustChange` is true, send the operator to `POST /admin/password` before using
+the rest of the panel. A session in a query string leaks through browser history, the
 `Referer` header and every proxy access log in the path, so no route accepts
 one.
 
@@ -171,6 +181,41 @@ other and the gateway keeps serving chats while one is being checked. A wrong
 current password on `POST /admin/password` is `401` with its own message, and
 every `/admin/*` answer carries `Cache-Control: no-store`.
 
+## Create and manage API keys
+
+API routes accept a static key from `WB_API_KEYS` / `config.json` and any key
+created through the panel. A first start has neither and is open on loopback;
+after creating the first managed key the API requires one. Managed keys are
+stored in `accounts/panel/settings.json` (mode `0600`), listed only as a short
+preview, and revoked by id; the complete secret appears once in the creation
+answer.
+
+```bash
+# list (admin session or admin key)
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/api-keys
+
+# create; the complete key is returned once
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"name":"laptop"}' \
+  localhost:8788/admin/api-keys
+
+# revoke by id
+curl -s -X DELETE -H 'Authorization: Bearer <token>' \
+  localhost:8788/admin/api-keys/<id>
+```
+
+```json
+{"id":"key_…","name":"laptop","key":"wb_…","preview":"wb_abc…9f2c",
+ "createdAt":1797444000}
+```
+
+Listings answer `{"data":[{"id","name","preview","createdAt"}],"managed":N,
+"static":N,"open":false}`. `open` is true only when there are no static keys
+and the panel has never managed keys. Revoking the last managed key leaves the
+API closed (create a new key or add a static key), rather than silently
+reopening it. Static keys and `WB_ADMIN_KEYS` are deployment configuration and
+are not listed or revoked here.
+
 ## Sign an account in
 
 ```bash
@@ -207,6 +252,10 @@ pool untouched — and `DELETE /admin/login/{state}` abandons one on purpose.
 desktop one (`"product": "workbuddy"`). What decides the outbound identity is the
 credential's own `product` field, so a credential edited to `cli` or `vscode` is
 dispatched as that client — headers, chat host and body compression included.
+
+A reloaded panel can recover a started login with `GET /admin/login`, which
+lists pending `state`, `authUrl`, `realm`, `platform` and `ageSecs`; poll each
+with `GET /admin/login/{state}` as above.
 
 ## Add an account without a restart
 
@@ -291,6 +340,36 @@ Retire one for good:
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
   http://127.0.0.1:8788/admin/accounts/demo-uid-0002      # 204, file deleted
 ```
+
+## Change panel settings
+
+`GET /admin/settings` reads the three preferences the panel owns;
+`PATCH /admin/settings` accepts any subset in one atomic save:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/settings
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"models":["hy3","glm-5*"],"poolMode":"manual","welfareEnabled":false}' \
+  localhost:8788/admin/settings
+```
+
+```json
+{"models":["hy3","glm-5*"],"poolMode":"manual","welfareEnabled":false}
+```
+
+- `models` uses the same entry rules as `/admin/models-config` (exact id or
+  `prefix*`, at most 200); an empty list advertises everything.
+- `poolMode` is `manual` or `auto`; changing it clears conversation bindings and
+  resets the rotation cursor, exactly as `PATCH /admin/pool` does.
+- `welfareEnabled` toggles the daily welfare routines immediately.
+
+Panel-saved values persist in `accounts/panel/settings.json` and win over
+`WB_MODELS` / `WB_POOL_MODE` / `WB_WELFARE_ENABLED` and `config.json` seeds for
+the same field after a restart. The specialized `/admin/models-config` and
+`/admin/pool` routes write the same store and remain available for catalogue
+preview, pool diagnostics, affinity clearing and the restriction-wave hold.
 
 ## Refresh a token
 
@@ -421,9 +500,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 An entry is an exact model id or a prefix ending in `*`, so `glm-5*` covers the
 family without naming every member. `GET` reads the list back, `DELETE` clears it
-and advertises everything again. This route changes the running process only;
-a restart reloads `models` from `config.json` or `WB_MODELS`. The
-environment value wins at startup.
+and advertises everything again. The list is saved in the panel settings file
+and wins over `config.json`/`WB_MODELS`, which only seed a fresh deployment; a
+restart keeps the panel value.
 
 Two things are worth knowing. A list that matches nothing advertises **nothing**,
 so a typo shows an empty picker rather than silently showing everything. And this
@@ -448,9 +527,10 @@ the snapshot is a floor, not a ceiling.
 with keys shown as counts rather than values:
 
 ```json
-{"bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
- "apiKeys":1,"adminKeys":1,"corsOrigins":[],"maxConcurrentChat":8,
- "poolMode":"auto","welfareEnabled":true}
+{"version":"0.1.0","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+ "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
+ "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
+ "welfareEnabled":true}
 ```
 
 Internal paces, limits and welfare windows are deliberately absent: they are not
@@ -748,9 +828,9 @@ diluted by warm conversations) and resets the rotation cursor; the response
 reports `changed`, `affinityCleared`, `restrictionHoldCleared` and the remaining
 `sessionBindings`/`restrictionHoldSecs`. `clearRestrictionHold` is the operator
 escape hatch for the 30-minute wave hold; it does not clear the per-account
-`restrictedUntil` windows. The running mode switch is not written to disk: the
-next start uses `WB_POOL_MODE` (`manual` or `auto`, default `auto`) or
-`pool_mode` in `config.json`.
+`restrictedUntil` windows. A mode change is saved in the panel settings file
+and survives a restart; `WB_POOL_MODE` (`manual` or `auto`, default `auto`) and
+`pool_mode` in `config.json` only seed a deployment before the panel saves one.
 
 A manual priority is set per account:
 
@@ -1012,10 +1092,11 @@ refreshes an expiring token, and keepalive covers every account even when its
 task switch is off. The per-day memory is process-local: a restart inside the
 same window can repeat a successful routine once. Each account is staggered by
 two seconds and upstream calls are spaced by the fixed one-second anti-bot gap.
-`WB_WELFARE_ENABLED=false` turns the welfare routines off without touching the
-API; auto mode's credit sweep still follows `WB_POOL_MODE`. The hours are
-internal product behaviour, not settings; trigger a cycle by hand if you need it
-outside the windows.
+`WB_WELFARE_ENABLED=false` or `PATCH /admin/settings {"welfareEnabled":false}`
+turns the welfare routines off immediately without touching the API; the panel
+saves that choice. Auto mode's credit sweep still follows `WB_POOL_MODE`. The
+hours are internal product behaviour, not settings; trigger a cycle by hand if
+you need it outside the windows.
 
 `tasksEnabled` selects the accounts the cycle may touch; `enabled` controls API
 dispatch only, so a dispatch-disabled account can still run its daily welfare
@@ -1247,13 +1328,15 @@ Use an account you own, not a primary account.
 | `restricted by upstream for Ns` on an account | the upstream returned `403 / 11140` for that credential | wait for the window; do not rotate the same request across accounts |
 | `upstream account restriction in effect; dispatch is paused for Ns` | two accounts were restricted inside 15 minutes and the pool paused itself | wait out the hold; a restart clears the in-memory hold but not the per-account restriction |
 | `empty upstream stream` or `empty_reasoning_only` | the upstream returned no usable output | retry the turn; check the model's reasoning level if it keeps spending the whole budget on thinking |
-| `401` with `missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
+| `401` with `missing or invalid API key` | the client key is not a static key or a panel-managed key | use a key from `/admin/api-keys` (or `WB_API_KEYS`); if the panel has managed keys the API stays closed |
 | `401` with `missing or invalid admin credential` | no session, and the key is not in `WB_ADMIN_KEYS` | sign in with `POST /admin/session`, or send the admin key |
 | `429` with `too many login attempts` | five wrong passwords inside a minute | wait for the `Retry-After`, then try again |
 | `402` with `insufficient_quota` | every attempted account reported insufficient credits | check `/admin/credits` and refresh snapshots; add a funded account or switch to `manual` only if you accept empty accounts |
 | auto mode does not prefer the soonest-expiring account | snapshots are missing/stale, the pool is in `manual`, or all candidates are the same/empty | run `POST /admin/credits`, check `/admin/pool`'s `mode` and `fundingTier`; switching back to `auto` resumes the sweep |
 | `503` busy while empty accounts appear free | auto mode does not spill to known-empty accounts while any funded candidate exists | wait for a funded slot, add capacity, or use `manual` mode |
-| a `PATCH /admin/pool` mode switch is gone after restart | the runtime switch is not persisted by design | set `WB_POOL_MODE` or `config.json` `pool_mode` |
+| a `PATCH /admin/pool` mode switch is gone after restart | it was saved to an unwritable panel state, or the request was not a successful PATCH | check logs; `PATCH /admin/pool` saves `accounts/panel/settings.json` |
+| an environment change to `WB_MODELS`/`WB_POOL_MODE`/`WB_WELFARE_ENABLED` has no effect | panel-saved state wins over environment/config seeds | change the value in the panel, or remove the block from `accounts/panel/settings.json` |
+| the API stays closed after revoking the last managed key | revoking every managed key closes the API by design | create a new key, or add a static `WB_API_KEYS` key |
 | `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
 | `400` with `invalid JSON body` | the request body was not valid JSON | check the body; the error names the parse failure |
 | the startup says a password was generated and you missed it | the one-time print scrolled past | delete `accounts/auth.json` and restart; a new one is minted |

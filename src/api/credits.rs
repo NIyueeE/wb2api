@@ -55,7 +55,7 @@ pub async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
     let accounts = match list(&state.pool) {
         Ok(accounts) => accounts,
-        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => return super::admin::server_error(err.to_string()),
     };
     Json(credits::summary(&accounts)).into_response()
 }
@@ -68,7 +68,7 @@ pub async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Respo
 /// answer is the aggregate only — no per-account rows — because a caller holding
 /// a chat key has no business learning which account served it.
 pub async fn balance_summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !super::authorized(&headers, &state.settings) {
+    if !state.api_authorized(&headers) {
         return super::ApiError::openai(crate::error::Error::TokenExpired(
             "missing or invalid API key".to_owned(),
         ))
@@ -76,7 +76,7 @@ pub async fn balance_summary(State(state): State<AppState>, headers: HeaderMap) 
     }
     let accounts: Vec<Account> = match list(&state.pool) {
         Ok(accounts) => accounts,
-        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => return super::ApiError::openai(err).into_response(),
     };
     // A disabled account is out of dispatch, so its stale balance is not part of
     // what a caller can spend. The admin view still lists every account.
@@ -200,8 +200,7 @@ pub async fn detail(
         return super::admin::deny();
     }
     let Some(mut account) = find(&state.pool, &uid) else {
-        return Json(serde_json::json!({"error": format!("no account with uid {uid}")}))
-            .into_response();
+        return super::admin::not_found(format!("no account with uid {uid}"));
     };
     let never_refreshed = account.credits.is_none();
     if query.wants_refresh() || never_refreshed {

@@ -49,6 +49,21 @@ These were settled during the 2026-12-16 hardening and live-validation work:
 
 ## Current state (2026-12-17)
 
+- **The admin API is ready to serve as the panel-first configuration entry.**
+  A bare start can sign in, change the bootstrap password, add/import accounts,
+  mint/list/revoke managed API keys (`GET/POST /admin/api-keys`,
+  `DELETE /admin/api-keys/{id}`), and read or update models/pool mode/welfare
+  (`GET/PATCH /admin/settings`). Panel-managed state lives in
+  `accounts/panel/settings.json` (mode `0600`, atomic) and includes managed keys
+  plus saved `models`, `pool_mode` and `welfare_enabled`; saved values survive
+  restarts and win over env/config seeds, while deployment settings stay
+  env/config. Managed keys are additive with static keys and masked in
+  listings; revoking the last one closes the API instead of reopening it.
+  `GET /admin/login` lists pending device logins, `GET /admin/session` reports
+  `mustChange`, `/admin/config` reports version and `apiKeys` state, and admin
+  errors use proper `400/401/404/429/500/502` statuses. **Tests: 465 unit +
+  103 router + 5 CLI.** No frontend code has been started; the design and open
+  questions are in [docs/panel.md](docs/panel.md).
 - **The exposed configuration was trimmed to operator policy.** The only
   operator environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
   `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,
@@ -61,7 +76,8 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   env/config key and no `/admin/config` field. `/admin/config` now reports only
   the operator settings plus account/key counts.
   `/admin/pool` also reports the restriction-wave hold and accepts
-  `clearRestrictionHold` to lift it. **Tests: 461 unit + 98 router + 5 CLI.**
+  `clearRestrictionHold` to lift it. Tests at the end of that pass: 461 unit +
+  98 router + 5 CLI.
 - **The pool-mode pass added manual and auto selection with credit-aware
   routing.** `auto` is now the default: new conversations drain soonest-expiring
   spendable credits first, then unknown, permanent and known-empty accounts;
@@ -70,8 +86,9 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   priority. Both modes let a conversation's warm account win while it is
   eligible and has a free slot; mode switches and `clearAffinity` clear bindings.
   `GET/PATCH /admin/pool` shows the effective order and switches mode or clears
-  bindings at runtime (not persisted), and reports/clears the restriction-wave
-  hold. Auto mode checks each account's snapshot
+  bindings (now persisted in the panel state; see the bullet above), and
+  reports/clears the restriction-wave hold. Auto mode checks each account's
+  snapshot
   against the fixed 12-hour interval, picks up newly added accounts on the next
   tick and retries failed refreshes sooner; expiry is recomputed live from
   `expireTime`. `402` now parks for 60s, rotates and refreshes the snapshot,
@@ -266,6 +283,33 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   accidental misconfiguration; the reference's many knobs were deliberately not
   copied. `config.json` now uses canonical lower-case keys, with
   `advertised_models` retained only as a compatibility alias for `models`.
+- **Panel state is the primary configuration store; env/config seed it.** The
+  panel-first workflow uses `accounts/panel/settings.json` for managed API keys
+  and panel-managed preferences (`models`, `pool_mode`, `welfare_enabled`).
+  Environment and optional `config.json` seed a fresh deployment; a saved panel
+  value wins over those seeds for those three fields and survives restarts.
+  Deployment settings (bind, accounts dir, admin keys, CORS origins, global chat
+  cap, test seams) stay env/config-only. Internal constants remain the fixed
+  values documented in §Configuration. This is why `PATCH /admin/settings` and
+  the existing model/pool routes persist through one store.
+- **Managed API keys are additive and safe by default.** `WB_API_KEYS` /
+  `config.json` keys are deployment credentials (count only, never listed or
+  revoked in the panel); panel-created keys live in the panel file and return
+  their full value only on creation, with listings masked and revocation by
+  stable id. With no static key and no panel-managed key scope the API is open
+  (the zero-config first start); once a managed key exists, or the panel has
+  taken over key management, a key is required, and revoking the last managed
+  key stays closed rather than silently reopening the API. Admin
+  `WB_ADMIN_KEYS` remain env/config-only automation keys; the panel uses a
+  password session and `GET /admin/session` reports `mustChange`.
+- **A first-class admin API uses proper HTTP statuses.** Unknown accounts/keys
+  return 404, invalid settings/routine/mode 400, persistence 500, upstream
+  login failure 502, restriction holds 429 with `Retry-After`; command results
+  such as per-account refresh or a running credit sweep report `ok: false` or
+  `busy: true` in a 200 body only when the command itself succeeded. The
+  panel's design contract and open UI questions (hosting, open-API toggle,
+  admin-key management, key lifecycle) are in [docs/panel.md](docs/panel.md)
+  (Chinese mirror [docs/panel.zh.md](docs/panel.zh.md)).
 - **The credit snapshot lives on the credential; auto mode keeps it fresh.**
   `GET /admin/credits` folds the snapshots already stored; `POST` sweeps the pool
   with the welfare gap and reports `busy` rather than queueing a second sweep.
@@ -485,6 +529,11 @@ Residual differences are listed under Open threads rather than hidden.
   with model/account prefix/timing, not per-request cost — a per-request
   accounting would need its own bounded store and is the next obvious panel
   feature.
+- **The control panel frontend has not been written.** The backend contract is
+  ready and documented in [docs/panel.md](docs/panel.md); the open product/UI
+  questions (same-origin hosting, an explicit open-API switch, admin-key
+  management, key lifecycle, password recovery) are listed there for the next
+  discussion. Do not start frontend code until those are settled.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
 - **Mini-program growth tasks are not implemented.** The live account exposed
@@ -754,4 +803,37 @@ upstream:
   `/admin/pool` reports `restrictionHoldSecs: null` and accepts
   `{"clearRestrictionHold":true}` (answering `restrictionHoldCleared: false`
   when no hold is active). No tag was created.
+
+## Verification record (2026-12-17 panel-ready admin API)
+
+- **The local check chain is green on the panel-ready tree.** Tests: **465
+  unit + 103 router + 5 CLI**, all passing, with the same strict fmt/docs/
+  machete/clippy/audit/deny chain.
+- **A clean temporary accounts directory with no `config.json` verified the
+  panel-first boot without an account or model call.** `/health` returned
+  `version: "0.1.0"`; `/v1/models` was open (`200`, bundled snapshot) with the
+  admin key supplied only for `/admin/*`; `/admin/config` reported
+  `apiKeys: {open: true, static: 0, managed: 0}`, `poolMode: "auto"` and
+  `welfareEnabled: true`; `/admin/settings` returned the defaults.
+- **Managed key and settings flow worked live.** `POST /admin/api-keys`
+  returned `201` with a `wb_` key, a masked preview and an id; `GET
+  /admin/api-keys` returned one managed key with `open: false` and did not
+  contain the full key; `/v1/models` answered `401` without a key and `200`
+  with the key through `x-api-key`; `/admin/config` reflected managed 1/static
+  0/open false. `PATCH /admin/settings {"models":["hy3","glm-5*"],
+  "poolMode":"manual","welfareEnabled":false}` persisted and changed
+  `/admin/config` and `/admin/pool` live; `GET /admin/login` returned zero
+  pending logins; an invalid `since=abc` log query answered `400` in the admin
+  JSON error shape.
+- **Persistence and precedence survived a restart with conflicting env seeds.**
+  Restarting the same directory with `WB_POOL_MODE=auto`,
+  `WB_WELFARE_ENABLED=true` and `WB_MODELS=seed-model` still reported the saved
+  models `["hy3","glm-5*"]`, `manual` mode and `welfareEnabled: false`; the
+  managed key still authenticated (no-key `401`, persisted key `200`). The
+  accounts directory contained only mode-`0600` `auth.json` and the mode-`0600`
+  `panel/settings.json` (no `config.json`). The temporary directory and test
+  key were removed and the server stopped. No model API calls and no welfare
+  routines were used.
+- **No frontend code was written.** The contract and discussion list are in
+  [docs/panel.md](docs/panel.md) / [docs/panel.zh.md](docs/panel.zh.md).
 

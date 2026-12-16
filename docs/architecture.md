@@ -49,6 +49,7 @@ into what the client asked for.
 | `credits` | the credit balance, live expiry, snapshot sweeps and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
+| `panel` | panel-managed preferences and API keys in `accounts/panel/settings.json` |
 | `catalog` | the model catalogue behind `GET /v1/models`, cached with a TTL |
 | `upstream` | the chat channel: body normalisation, failover, SSE folding |
 | `upstream::sanitize` | client-fingerprint cleaning for messages, tool descriptions and tool arguments |
@@ -146,9 +147,10 @@ snapshot in the background.
 restriction hold and the ready accounts in the effective order (`fundingTier`,
 `expiresAt`, `priority`). `PATCH /admin/pool` takes `{"mode":"manual|auto"}`,
 `{"clearAffinity":true}` and/or `{"clearRestrictionHold":true}`. Changing the
-mode clears bindings and resets the rotation cursor; a runtime switch is not
-persisted (the next start uses the environment or `config.json`). `GET /admin/config` reports the running mode plus
-the other operator-facing settings.
+mode clears bindings, resets the rotation cursor and saves the mode to the panel
+state, so it survives a restart and wins over the environment/config seed from
+then on. `GET /admin/config` reports the running mode plus the other
+operator-facing settings.
 
 ## Conversation affinity
 
@@ -349,7 +351,8 @@ Four seams carry most future work:
 The operator surface is deliberately small. A bare `wb2api serve` works with no
 configuration file at all: the environment wins over an optional `config.json`
 inside the accounts directory, and unknown keys are ignored so an older file
-keeps working. The file is read once at startup; a change needs a restart.
+keeps working. Environment/config values are read once at startup; the three
+panel-managed preferences can also be changed live in the panel (see below).
 
 ### Operator settings
 
@@ -361,17 +364,58 @@ keeps working. The file is read once at startup; a change needs a restart.
 | `WB_API_KEYS` | *(empty)* | comma-separated bearer tokens for the LLM routes; empty means open |
 | `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; a separate set, no fallback |
 | `WB_CORS_ORIGINS` | *(empty)* | comma-separated origins a browser page may call from; empty means same-origin only |
-| `WB_MODELS` | *(empty)* | comma-separated models `/v1/models` advertises; empty means all of them |
+| `WB_MODELS` | *(empty)* | seed for the advertised model list; empty means all of them |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight; `0` disables the global cap |
-| `WB_POOL_MODE` | `auto` | `manual` priority ordering or `auto` expiring-credit ordering |
-| `WB_WELFARE_ENABLED` | `true` | whether the daily welfare routines run (auto credit sweep follows `WB_POOL_MODE`) |
+| `WB_POOL_MODE` | `auto` | seed for `manual` priority or `auto` expiring-credit ordering |
+| `WB_WELFARE_ENABLED` | `true` | seed for whether the daily welfare routines run (auto credit sweep follows `WB_POOL_MODE`) |
 
 The corresponding `config.json` keys are `host`, `port`, `api_keys`,
 `admin_keys`, `cors_origins`, `models`, `max_concurrent_chat`, `pool_mode` and
 `welfare_enabled`; `advertised_models` remains an alias for `models`.
 `--accounts-dir` and `WB_ACCOUNTS_DIR` select both the credential store and its
-`config.json`. The advertised-model route and `PATCH /admin/pool` change only the
-running process; their startup values come from the environment or `config.json`.
+`config.json`. Environment/config values seed the panel-managed fields;
+`/admin/settings`, `/admin/models-config` and `PATCH /admin/pool` save the
+panel-saved value and apply it live.
+
+### Panel-managed state and precedence
+
+The control panel is the primary configuration entry. Its state lives in
+`accounts/panel/settings.json` (mode `0600`, written atomically) and holds the
+managed API keys plus optional saved values for `models`, `pool_mode` and
+`welfare_enabled`. A first start needs no file at all: the panel creates this
+state when the operator changes one of those fields or mints a key.
+
+Resolution order for the three panel-managed preferences is:
+
+1. built-in defaults;
+2. `config.json`;
+3. `WB_*` environment variables (the bootstrap seed);
+4. saved panel state, if the panel has set that field.
+
+So the environment/config still seed a fresh deployment, but a value saved in
+the panel survives restarts and wins over those seeds. Deployment settings —
+bind address, accounts directory, admin keys, CORS origins, the global chat cap
+and the test seams — remain environment/config only; they are not panel fields.
+
+Managed API keys are additive with the static keys from `WB_API_KEYS` /
+`config.json`'s `api_keys`: all of them authenticate API routes, and the static
+keys are listed only as a count because they belong to the deployment, not the
+panel. A managed key's complete value appears only in its creation response;
+listings show an id, label, preview and creation time, and revocation is by id.
+With no static keys and no panel-managed key scope the API is open (the
+zero-configuration first start); once any key exists, or the panel has taken
+over key management, the API requires a key. Revoking the last managed key
+closes the API rather than silently reopening it.
+
+`/admin/settings` is the panel's combined read/write view of models, pool mode
+and welfare automation; `/admin/pool` keeps the mode plus effective order,
+bindings and the restriction-wave hold; `/admin/models-config` keeps the model
+list plus its catalogue preview. All write paths persist to the same panel
+state and update the running process (a pool-mode change clears bindings and
+the welfare switch is shared with the scheduler). `/admin/api-keys` owns key
+creation, masked listing and revocation. Admin authentication stays the password
+session; `WB_ADMIN_KEYS` remains an env/config automation key set and is not
+panel-editable.
 
 ### Internal constants, not settings
 

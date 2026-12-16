@@ -74,6 +74,8 @@ pub struct AppState {
     pub quotas: Arc<crate::throttle::Quotas>,
     /// The models the public route advertises, changeable at runtime.
     pub model_list: crate::catalog::ModelList,
+    /// Panel-owned settings and managed API keys.
+    pub panel: Arc<crate::panel::PanelStore>,
     /// The global in-flight chat limit, when one is configured.
     chat_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -197,6 +199,8 @@ impl AppState {
         let (password, _) = PasswordRecord::bootstrap();
         let chat_slots = (settings.max_concurrent_chat > 0)
             .then(|| Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_chat)));
+        let panel = Arc::new(crate::panel::PanelStore::open(&settings.accounts_dir));
+        let initial_models = settings.advertised_models.clone();
         Self {
             settings,
             pool,
@@ -211,7 +215,8 @@ impl AppState {
             catalog: Arc::new(crate::catalog::ModelCatalog::default()),
             throttles: Arc::new(crate::throttle::Throttles::default()),
             quotas: Arc::new(crate::throttle::Quotas::default()),
-            model_list: crate::catalog::ModelList::default(),
+            model_list: crate::catalog::ModelList::new(initial_models),
+            panel,
             chat_slots,
         }
     }
@@ -236,6 +241,28 @@ impl AppState {
                 ))
             }),
         }
+    }
+}
+
+impl AppState {
+    /// Whether an API route may be called with the presented credential.
+    ///
+    /// Static keys from the environment/config and panel-managed keys are
+    /// additive. With neither present the API is open, matching the
+    /// zero-configuration first start.
+    #[must_use]
+    pub fn api_authorized(&self, headers: &axum::http::HeaderMap) -> bool {
+        if self.settings.api_keys.is_empty() && !self.panel.api_keys_managed() {
+            return true;
+        }
+        let Some(supplied) = api_credential(headers) else {
+            return false;
+        };
+        self.settings
+            .api_keys
+            .iter()
+            .any(|key| crate::password::constant_time_eq(supplied.as_bytes(), key.as_bytes()))
+            || self.panel.api_key_valid(supplied)
     }
 }
 
@@ -398,6 +425,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages/count_tokens", post(claude::count_tokens))
         .route("/messages/count_tokens", post(claude::count_tokens))
         .route("/admin/config", get(admin::config))
+        .route("/admin/settings", get(admin::settings_read))
+        .route("/admin/settings", patch(admin::settings_patch))
+        .route("/admin/api-keys", get(admin::api_keys))
+        .route("/admin/api-keys", post(admin::create_api_key))
+        .route("/admin/api-keys/{id}", delete(admin::revoke_api_key))
+        .route("/admin/login", get(admin::login_list))
         .route("/admin/pool", get(admin::pool_status))
         .route("/admin/pool", patch(admin::patch_pool))
         .route("/admin/accounts", get(admin::accounts))
@@ -479,7 +512,7 @@ async fn auth_guard(State(state): State<AppState>, request: Request, next: Next)
     }
     let path = request.uri().path().to_owned();
     if let Some(family) = api_family(&path) {
-        if !authorized(request.headers(), &state.settings) {
+        if !state.api_authorized(request.headers()) {
             let err = Error::TokenExpired("missing or invalid API key".to_owned());
             return match family {
                 Family::OpenAI => ApiError::openai(err),
@@ -513,7 +546,10 @@ fn no_store(mut response: Response) -> Response {
 
 /// A liveness probe that needs no credentials.
 async fn health() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({"status": "ok"}))
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 /// Whether the request carries an accepted key.

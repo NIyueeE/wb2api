@@ -134,6 +134,26 @@ pub struct PasswordChangeRequest {
     pub new: Option<String>,
 }
 
+/// The body of `PATCH /admin/settings`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SettingsPatch {
+    /// Advertised models; an empty list advertises everything.
+    pub models: Option<Vec<String>>,
+    /// `manual` or `auto`.
+    #[serde(rename = "poolMode", alias = "pool_mode", default)]
+    pub pool_mode: Option<String>,
+    /// Whether the daily welfare routines run.
+    #[serde(rename = "welfareEnabled", alias = "welfare_enabled", default)]
+    pub welfare_enabled: Option<bool>,
+}
+
+/// The body of `POST /admin/api-keys`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ApiKeyCreateRequest {
+    /// Operator-facing label; defaults to `API key`.
+    pub name: Option<String>,
+}
+
 /// `GET /admin/config`: the operator-facing settings this process resolved.
 ///
 /// Counts replace key values — an operator needs to know whether the gateway is
@@ -145,16 +165,24 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
         return deny();
     }
     let settings = &state.settings;
+    let static_keys = settings.api_keys.len();
+    let managed_keys = state.panel.managed_key_count();
+    let api_open = static_keys == 0 && !state.panel.api_keys_managed();
     Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "bind": settings.bind_address(),
         "accountsDir": settings.accounts_dir.display().to_string(),
         "accounts": state.pool.list().map_or(0, |list| list.len()),
-        "apiKeys": settings.api_keys.len(),
+        "apiKeys": {
+            "open": api_open,
+            "static": static_keys,
+            "managed": managed_keys,
+        },
         "adminKeys": settings.admin_keys.len(),
         "corsOrigins": settings.cors_origins.clone(),
         "maxConcurrentChat": settings.max_concurrent_chat,
         "poolMode": state.pool.mode().as_str(),
-        "welfareEnabled": settings.welfare_enabled,
+        "welfareEnabled": settings.welfare_enabled(),
     }))
     .into_response()
 }
@@ -166,7 +194,7 @@ pub async fn pool_status(State(state): State<AppState>, headers: HeaderMap) -> R
     }
     let ranking = match state.pool.ranking() {
         Ok(ranking) => ranking,
-        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => return server_error(err.to_string()),
     };
     Json(serde_json::json!({
         "mode": state.pool.mode().as_str(),
@@ -181,12 +209,12 @@ pub async fn pool_status(State(state): State<AppState>, headers: HeaderMap) -> R
     .into_response()
 }
 
-/// `PATCH /admin/pool`: switch selection mode or clear conversation bindings.
+/// `PATCH /admin/pool`: switch selection mode, clear bindings or lift a hold.
 ///
-/// A mode change applies to the running process only; the next start uses
-/// `WB_POOL_MODE` or `config.json`'s `pool_mode`. Switching modes also clears
-/// bindings so the new policy is not diluted by old conversations; an operator
-/// can clear bindings without changing mode with `clearAffinity`.
+/// A mode change is saved to the panel settings file and applies immediately;
+/// it also clears bindings so the new policy is not diluted by old
+/// conversations. `WB_POOL_MODE` and `config.json` seed the mode only until the
+/// panel saves one.
 pub async fn patch_pool(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -198,35 +226,28 @@ pub async fn patch_pool(
     let wants_clear = patch.clear_affinity.unwrap_or(false);
     let wants_clear_hold = patch.clear_restriction_hold.unwrap_or(false);
     if patch.mode.is_none() && !wants_clear && !wants_clear_hold {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "provide mode (manual or auto), clearAffinity or clearRestrictionHold"
-            })),
-        )
-            .into_response();
+        return bad_request("provide mode (manual or auto), clearAffinity or clearRestrictionHold");
     }
     let before = state.pool.affinity_sessions();
     let mut changed = false;
     if let Some(raw) = patch.mode.as_deref() {
         let Some(mode) = PoolMode::parse(raw) else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("unknown pool mode {raw:?}: expected manual or auto")
-                })),
-            )
-                .into_response();
+            return bad_request(format!(
+                "unknown pool mode {raw:?}: expected manual or auto"
+            ));
         };
+        if let Err(err) = state.panel.set_pool_mode(mode) {
+            return server_error(format!("cannot save the pool mode: {err}"));
+        }
         match state.pool.set_mode(mode) {
             Ok(did_change) => changed = did_change,
             Err(err) => {
-                return Json(serde_json::json!({"error": err.to_string()})).into_response();
+                return server_error(format!("the pool mode was saved but did not apply: {err}"));
             }
         }
     }
     if wants_clear && let Err(err) = state.pool.clear_affinity() {
-        return Json(serde_json::json!({"error": err.to_string()})).into_response();
+        return server_error(err.to_string());
     }
     let hold_cleared = wants_clear_hold && state.pool.clear_restriction_hold();
     let cleared = if changed || wants_clear { before } else { 0 };
@@ -264,7 +285,7 @@ pub async fn accounts(State(state): State<AppState>, headers: HeaderMap) -> Resp
             "data": list.iter().map(summary).collect::<Vec<_>>()
         }))
         .into_response(),
-        Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => server_error(err.to_string()),
     }
 }
 
@@ -282,27 +303,20 @@ pub async fn import_account(
         return deny();
     }
     if !payload.is_object() {
-        return Json(serde_json::json!({"error": "body must be a JSON object"})).into_response();
+        return bad_request("body must be a JSON object");
     }
     if payload
         .get("accessToken")
         .and_then(serde_json::Value::as_str)
         .is_some_and(crate::credits::is_api_key)
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "static API keys (ck_/pt_) are not supported; sign in with the device-code flow"
-            })),
-        )
-            .into_response();
+        return bad_request(
+            "static API keys (ck_/pt_) are not supported; sign in with the device-code flow",
+        );
     }
     let account = Account::from_json(&payload);
     if account.uid.is_empty() {
-        return Json(serde_json::json!({
-            "error": "no uid: the credential needs one, or an access token to read it from"
-        }))
-        .into_response();
+        return bad_request("no uid: the credential needs one, or an access token to read it from");
     }
     let uid = account.uid.clone();
     match state.pool.upsert(account) {
@@ -312,7 +326,7 @@ pub async fn import_account(
             tracing::info!("an operator imported the account {uid}");
             (StatusCode::CREATED, Json(stored)).into_response()
         }
-        Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => server_error(err.to_string()),
     }
 }
 
@@ -325,6 +339,9 @@ pub async fn patch_account(
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
+    }
+    if find(&state.pool, &uid).is_none() {
+        return not_found(format!("no account with uid {uid}"));
     }
     let outcome = state.pool.update(&uid, |account| {
         if let Some(enabled) = patch.enabled {
@@ -343,9 +360,9 @@ pub async fn patch_account(
                 tracing::info!("an operator updated the account {uid}");
                 Json(summary(&account)).into_response()
             }
-            None => Json(serde_json::json!({"error": "the account vanished"})).into_response(),
+            None => not_found(format!("no account with uid {uid}")),
         },
-        Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => server_error(err.to_string()),
     }
 }
 /// `DELETE /admin/accounts/{uid}`: retire one account and delete its file.
@@ -357,12 +374,15 @@ pub async fn delete_account(
     if !authorized(&headers, &state) {
         return deny();
     }
+    if find(&state.pool, &uid).is_none() {
+        return not_found(format!("no account with uid {uid}"));
+    }
     match state.pool.remove(&uid) {
         Ok(()) => {
             tracing::info!("an operator retired the account {uid}");
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => server_error(err.to_string()),
     }
 }
 
@@ -376,8 +396,7 @@ pub async fn refresh_account(
         return deny();
     }
     let Some(account) = find(&state.pool, &uid) else {
-        return Json(serde_json::json!({"error": format!("no account with uid {uid}")}))
-            .into_response();
+        return not_found(format!("no account with uid {uid}"));
     };
     match state
         .auth
@@ -457,7 +476,7 @@ pub async fn login_start(
             "platform": login.platform,
         }))
         .into_response(),
-        Err(err) => Json(serde_json::json!({"error": err.to_string()})).into_response(),
+        Err(err) => upstream_error(err.to_string()),
     }
 }
 
@@ -529,28 +548,31 @@ pub async fn welfare(
     }
     let plan = match body.plan() {
         Ok(plan) => plan,
-        Err(err) => {
-            return Json(serde_json::json!({"error": err.to_string()})).into_response();
-        }
+        Err(err) => return bad_request(err.to_string()),
     };
     if let Some(wait) = state.pool.restriction_hold_remaining() {
-        return Json(serde_json::json!({
-            "error": format!(
-                "upstream account restriction hold is active for another {}s; dispatch is paused to avoid a cross-account wave",
-                wait.as_secs().max(1)
-            )
-        }))
-        .into_response();
+        let seconds = wait.as_secs().max(1);
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!(
+                    "upstream account restriction hold is active for another {seconds}s; dispatch is paused to avoid a cross-account wave"
+                ),
+                "retryAfterSecs": seconds,
+            })),
+        )
+            .into_response();
+        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+        return response;
     }
     let targets: Vec<Account> = match body.uid.as_deref() {
         Some(uid) => match find(&state.pool, uid) {
             Some(account) => vec![account],
-            None => {
-                return Json(serde_json::json!({
-                    "error": format!("no account with uid {uid}")
-                }))
-                .into_response();
-            }
+            None => return not_found(format!("no account with uid {uid}")),
         },
         None => list(&state.pool)
             .unwrap_or_default()
@@ -645,6 +667,215 @@ pub fn deny() -> Response {
         .into_response()
 }
 
+/// A 400 in the admin error shape.
+pub(super) fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": message.into()})),
+    )
+        .into_response()
+}
+
+/// A 404 in the admin error shape.
+pub(super) fn not_found(message: impl Into<String>) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": message.into()})),
+    )
+        .into_response()
+}
+
+/// A 500 in the admin error shape.
+pub(super) fn server_error(message: impl Into<String>) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": message.into()})),
+    )
+        .into_response()
+}
+
+/// The admin error shape for a failed upstream call.
+fn upstream_error(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({"error": message.into()})),
+    )
+        .into_response()
+}
+
+/// The settings a panel reads and writes.
+fn settings_view(state: &AppState) -> serde_json::Value {
+    serde_json::json!({
+        "models": state.model_list.current(),
+        "poolMode": state.pool.mode().as_str(),
+        "welfareEnabled": state.settings.welfare_enabled(),
+    })
+}
+
+/// `GET /admin/settings`: the panel-managed preferences in force.
+pub async fn settings_read(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    Json(settings_view(&state)).into_response()
+}
+
+/// `PATCH /admin/settings`: update models, pool mode and/or welfare automation.
+///
+/// All provided fields are validated and persisted in one atomic settings-file
+/// write before the running process changes. Changing the pool mode clears
+/// conversation bindings, matching `PATCH /admin/pool`.
+pub async fn settings_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(patch): ApiJson<SettingsPatch>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    if patch.models.is_none() && patch.pool_mode.is_none() && patch.welfare_enabled.is_none() {
+        return bad_request("provide models, poolMode or welfareEnabled");
+    }
+    let models = match patch.models {
+        Some(raw) => {
+            let normalized = super::models_config::normalize_models(&raw);
+            if normalized.len() > super::models_config::MAX_ENTRIES {
+                return bad_request(format!(
+                    "at most {} models may be listed",
+                    super::models_config::MAX_ENTRIES
+                ));
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    let pool_mode = match patch.pool_mode.as_deref() {
+        Some(raw) => match PoolMode::parse(raw) {
+            Some(mode) => Some(mode),
+            None => {
+                return bad_request(format!(
+                    "unknown pool mode {raw:?}: expected manual or auto"
+                ));
+            }
+        },
+        None => None,
+    };
+    if let Err(err) = state
+        .panel
+        .set_preferences(models.clone(), pool_mode, patch.welfare_enabled)
+    {
+        return server_error(format!("cannot save the panel settings: {err}"));
+    }
+    if let Some(models) = models {
+        state.model_list.replace(models);
+    }
+    if let Some(mode) = pool_mode
+        && let Err(err) = state.pool.set_mode(mode)
+    {
+        return server_error(format!(
+            "settings were saved but the pool mode did not apply: {err}"
+        ));
+    }
+    if let Some(enabled) = patch.welfare_enabled {
+        state.settings.set_welfare_enabled(enabled);
+    }
+    tracing::info!(
+        "an operator updated panel settings: models={} poolMode={} welfareEnabled={}",
+        state.model_list.current().len(),
+        state.pool.mode().as_str(),
+        state.settings.welfare_enabled()
+    );
+    Json(settings_view(&state)).into_response()
+}
+
+/// `GET /admin/api-keys`: managed keys masked, plus static key count/open state.
+pub async fn api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let views = match state.panel.api_key_views() {
+        Ok(views) => views,
+        Err(err) => return server_error(err.to_string()),
+    };
+    let static_count = state.settings.api_keys.len();
+    let managed = views.len();
+    Json(serde_json::json!({
+        "data": views,
+        "managed": managed,
+        "static": static_count,
+        "open": static_count == 0 && !state.panel.api_keys_managed(),
+    }))
+    .into_response()
+}
+
+/// `POST /admin/api-keys`: create one managed key; the full key is shown once.
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ApiKeyCreateRequest>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let key = match state.panel.create_api_key(body.name.as_deref()) {
+        Ok(key) => key,
+        Err(err) => return server_error(format!("cannot create the API key: {err}")),
+    };
+    tracing::info!("an operator created API key {} ({})", key.id, key.name);
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": key.id,
+            "name": key.name,
+            "key": key.key,
+            "preview": key.preview(),
+            "createdAt": key.created_at,
+        })),
+    )
+        .into_response()
+}
+
+/// `DELETE /admin/api-keys/{id}`: revoke one managed API key.
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    match state.panel.revoke_api_key(&id) {
+        Ok(true) => {
+            tracing::info!("an operator revoked API key {id}");
+            Json(serde_json::json!({"revoked": true, "id": id})).into_response()
+        }
+        Ok(false) => not_found(format!("no API key with id {id}")),
+        Err(err) => server_error(format!("cannot revoke the API key: {err}")),
+    }
+}
+
+/// `GET /admin/login`: device-code logins currently pending.
+pub async fn login_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let data: Vec<serde_json::Value> = state
+        .auth
+        .pending()
+        .into_iter()
+        .map(|login| {
+            serde_json::json!({
+                "state": login.state,
+                "authUrl": login.auth_url,
+                "realm": login.realm.as_str(),
+                "platform": login.platform,
+                "ageSecs": login.started_at.elapsed().as_secs(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"count": data.len(), "data": data})).into_response()
+}
+
 /// `POST /admin/session`: exchange the admin password for a session token.
 ///
 /// The token goes in the `Authorization` header of every later admin call,
@@ -673,7 +904,7 @@ pub async fn session_start(
         Ok(ok) => ok,
         Err(err) => {
             tracing::warn!("the password check could not run: {err}");
-            false
+            return server_error("the password check could not run");
         }
     };
     if !ok {
@@ -698,11 +929,18 @@ pub async fn session_status(State(state): State<AppState>, headers: HeaderMap) -
         return deny();
     };
     match state.sessions.expires_in(token) {
-        Some(left) => Json(serde_json::json!({
-            "valid": true,
-            "expiresInSecs": left.as_secs(),
-        }))
-        .into_response(),
+        Some(left) => {
+            let must_change = state
+                .password
+                .lock()
+                .is_ok_and(|record| record.is_bootstrap());
+            Json(serde_json::json!({
+                "valid": true,
+                "expiresInSecs": left.as_secs(),
+                "mustChange": must_change,
+            }))
+            .into_response()
+        }
         None => deny(),
     }
 }

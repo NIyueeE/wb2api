@@ -17,6 +17,7 @@
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |
 | `src/password.rs` | the admin password: PBKDF2 digest, verification, change |
+| `src/panel.rs` | panel-managed settings and API keys in `accounts/panel/settings.json` |
 | `src/credits.rs` | the credit snapshot: parsing, totals, live expiry, sweep lock and refresh |
 | `src/session.rs` | the in-memory sessions and the login rate budget |
 | `src/catalog.rs` | the model catalogue and its bundled fallback |
@@ -28,7 +29,7 @@
 | `src/api/mod.rs` | router, shared state, client-facing error mapping |
 | `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
-| `src/api/admin.rs` | the `/admin/*` routes: login, accounts, pool mode, refresh, welfare |
+| `src/api/admin.rs` | the `/admin/*` routes: login, accounts, settings, API keys, pool, refresh, welfare |
 | `src/api/responses.rs` | the `OpenAI` Responses routes and their translation |
 | `src/api/credits.rs` | the credit routes |
 | `src/api/logs.rs` | the log routes: the tail and the live stream |

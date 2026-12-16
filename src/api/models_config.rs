@@ -25,7 +25,7 @@ use super::admin;
 ///
 /// A list is read by a human and matched against a catalogue of a few dozen
 /// models; past this it is a configuration file wearing a route's clothes.
-const MAX_ENTRIES: usize = 200;
+pub(super) const MAX_ENTRIES: usize = 200;
 
 /// The body of `POST /admin/models-config`.
 #[derive(Debug, Default, Deserialize)]
@@ -37,23 +37,24 @@ pub struct ModelsRequest {
 
 impl ModelsRequest {
     /// The entries this body asks for, cleaned.
-    ///
-    /// Whitespace is trimmed, empties dropped and duplicates removed — the last
-    /// two because a list pasted from a picker arrives with both, and a duplicate
-    /// entry would only make the answer harder to read.
     fn entries(&self) -> Vec<String> {
-        let mut seen = std::collections::HashSet::new();
-        let entries: Vec<String> = self
-            .models
-            .iter()
-            .map(|model| model.trim().to_owned())
-            .filter(|model| !model.is_empty())
-            // Order-preserving: `dedup` only collapses neighbours, and a list
-            // pasted from a picker arrives with the same model in several places.
-            .filter(|model| seen.insert(model.clone()))
-            .collect();
-        entries
+        normalize_models(&self.models)
     }
+}
+
+/// Cleans a list of advertised-model entries.
+///
+/// Whitespace is trimmed, empties dropped and duplicates removed — order
+/// preserving, because a list pasted from a picker arrives with both and a
+/// duplicate would only make the answer harder to read.
+pub(super) fn normalize_models(models: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    models
+        .iter()
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+        .filter(|model| seen.insert(model.clone()))
+        .collect()
 }
 
 /// `GET /admin/models-config`: the list the public route is advertising.
@@ -75,10 +76,10 @@ pub async fn write(
     }
     let entries = body.entries();
     if entries.len() > MAX_ENTRIES {
-        return Json(serde_json::json!({
-            "error": format!("at most {MAX_ENTRIES} models may be listed")
-        }))
-        .into_response();
+        return admin::bad_request(format!("at most {MAX_ENTRIES} models may be listed"));
+    }
+    if let Err(err) = state.panel.set_models(entries.clone()) {
+        return admin::server_error(format!("cannot save the advertised models: {err}"));
     }
     state.model_list.replace(entries.clone());
     tracing::info!("an operator set the advertised models to {entries:?}");
@@ -89,6 +90,9 @@ pub async fn write(
 pub async fn clear(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !admin::authorized(&headers, &state) {
         return admin::deny();
+    }
+    if let Err(err) = state.panel.set_models(Vec::new()) {
+        return admin::server_error(format!("cannot save the advertised models: {err}"));
     }
     state.model_list.replace(Vec::new());
     tracing::info!("an operator cleared the advertised-model list");

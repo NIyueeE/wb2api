@@ -11,6 +11,7 @@
 //! failures, which is operator information rather than public information.
 
 use axum::Json;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -57,11 +58,16 @@ impl LogQuery {
 pub async fn recent(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<LogQuery>,
+    query: Result<Query<LogQuery>, QueryRejection>,
 ) -> Response {
     if !admin::authorized(&headers, &state) {
         return admin::deny();
     }
+    let Ok(Query(query)) = query else {
+        return admin::bad_request(
+            "invalid log query: since and limit must be non-negative integers",
+        );
+    };
     let lines = state.logs.since(query.after(), query.limit());
     Json(serde_json::json!({
         "seq": state.logs.latest(),

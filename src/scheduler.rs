@@ -77,7 +77,7 @@ impl Scheduler {
     ///
     /// Returns an error only when the account store cannot be read at startup.
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        if self.settings.welfare_enabled {
+        if self.settings.welfare_enabled() {
             tracing::info!(
                 "the welfare loop is running; check-in hours {:?}",
                 self.settings.scheduler.checkin_hours
@@ -98,7 +98,7 @@ impl Scheduler {
                 }
                 () = tokio::time::sleep(TICK) => {}
             }
-            if self.settings.welfare_enabled
+            if self.settings.welfare_enabled()
                 && let Err(err) = self.cycle().await
             {
                 tracing::warn!("a welfare cycle failed: {err}");
@@ -429,10 +429,10 @@ mod tests {
             PoolMode::Auto,
         ));
         let settings = Settings {
-            welfare_enabled: false,
             credits_refresh: Duration::from_secs(60),
             ..Settings::default()
         };
+        settings.set_welfare_enabled(false);
         let scheduler = Scheduler::new(std::sync::Arc::new(settings), pool);
         scheduler
             .refresh_credits_if_due()

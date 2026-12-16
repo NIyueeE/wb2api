@@ -17,6 +17,7 @@
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
 | `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
+| `src/panel.rs` | 面板管理的设置与 API Key，保存于 `accounts/panel/settings.json` |
 | `src/credits.rs` | 积分快照：解析、汇总、实时到期、扫描锁与刷新 |
 | `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
@@ -28,7 +29,7 @@
 | `src/api/mod.rs` | 路由、共享状态、面向客户端的错误映射 |
 | `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
-| `src/api/admin.rs` | `/admin/*` 路由：登录、账号、池模式、刷新、福利 |
+| `src/api/admin.rs` | `/admin/*` 路由：登录、账号、设置、API Key、池模式、刷新、福利 |
 | `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
 | `src/api/credits.rs` | 积分路由 |
 | `src/api/logs.rs` | 日志路由：尾行与实时流 |
