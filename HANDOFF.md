@@ -425,7 +425,32 @@ upstream:
   `cargo deny check` passes with the `chrono` unmaintained advisory waived in
   `deny.toml` (no fixed release exists). Updated `serde_json`/`serde`, `url`/
   `form_urlencoded` and `pin-project-lite`.
-- **No new live upstream request was made in this pass.** The previous live
-  sign-in evidence still stands only for what it recorded; chat and welfare
-  remain verified against stubs, and real-account validation is still the next
-  gate.
+- **No new live upstream request was made in that hardening pass.** The live
+  record below followed it; welfare remains verified only against stubs.
+
+## Verification record (2026-12-16 live account)
+
+- **A real China WorkBuddy account completed the device-code login** through
+  `POST /admin/login` and `GET /admin/login/{state}`. The account was stored,
+  showed `ready`, and joined the live pool. No account identity is recorded
+  here.
+- **`GET /v1/models` returned 24 models.** `hy4flash-free` reported
+  `isFree: true`; the catalogue and its flags came from the real upstream.
+- **`POST /admin/credits` refreshed the balance** with one account, one account
+  with credit data, one refresh, zero failures and a balance of `0.0`.
+- **All three API families answered against the real upstream** with
+  `hy4flash-free`:
+  - Chat Completions non-streaming returned `200` with a 16-token cap; the
+    reasoning used the cap and the content was empty. A 512-token call returned
+    `finish_reason: stop`, content `OK` and usage with `credit: 0`.
+  - Chat Completions streaming returned `200`, 50 frames, a valid `[DONE]`, no
+    error frame and `finish_reason: length` on the 96-token cap.
+  - Messages returned `200`, `thinking` plus `text` blocks, text `OK` and
+    `stop_reason: end_turn`.
+  - Responses returned `200`, status `completed`, a `reasoning` item and a
+    `message` item with output text `OK`.
+- The test made five free-model requests in total. Every reported usage carried
+  `credit: 0`. `GET /admin/quotas` held one `hy4flash-free` window at 0 percent,
+  not full; `GET /admin/throttles` was empty.
+- The account and password files were mode `0600`. No welfare or check-in call
+  was made; the gateway was stopped after the checks.
