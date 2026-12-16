@@ -251,8 +251,8 @@ curl -s -X POST http://127.0.0.1:8788/admin/accounts \
 轮服务它的账号）：
 
 ```
-POST /v2/chat/completions  X-User-Id: demo-uid-0001
-POST /v2/chat/completions  X-User-Id: demo-uid-0002
+POST /v1/chat/completions  Conversation-Id: conv-1
+POST /v1/chat/completions  Conversation-Id: conv-2
 ```
 
 既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。静态
@@ -294,12 +294,11 @@ curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
   -d '{"tasksEnabled":false}'
 ```
 
-被禁用的账号下一个请求就退出轮询，差别是看得见的：
+被禁用的账号下一个请求就退出轮询；这次 PATCH 之后的新对话不会再以
+`demo-uid-0002` 为候选：
 
 ```
-POST /v2/chat/completions  X-User-Id: demo-uid-0002   ← 之前
-POST /v2/chat/completions  X-User-Id: demo-uid-0001   ← 之后
-POST /v2/chat/completions  X-User-Id: demo-uid-0001
+POST /v1/chat/completions  Conversation-Id: conv-3
 ```
 
 彻底退役一个：
@@ -716,7 +715,7 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
 ```
 
 `accounts` 列出当前可用账号按当前模式排出的顺序（已知为空的排在最后；只要有非空
-候选，自动模式就会跳过它们）。在线切换模式或清绑定：
+候选，自动模式就会跳过它们）。切换模式（保存到面板状态并实时生效）或清空绑定：
 
 ```bash
 curl -s -X PATCH -H 'Authorization: Bearer <token>' \

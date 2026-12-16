@@ -281,8 +281,8 @@ this import start alternating between the two accounts (one conversation
 prefers the account that served its previous turn):
 
 ```
-POST /v2/chat/completions  X-User-Id: demo-uid-0001
-POST /v2/chat/completions  X-User-Id: demo-uid-0002
+POST /v1/chat/completions  Conversation-Id: conv-1
+POST /v1/chat/completions  Conversation-Id: conv-2
 ```
 
 A credential with no `uid` and no readable access token is refused rather than
@@ -327,13 +327,11 @@ curl -s -X PATCH http://127.0.0.1:8788/admin/accounts/demo-uid-0002 \
   -d '{"tasksEnabled":false}'
 ```
 
-A disabled account drops out of the rotation on the next request, which is the
-observable difference:
+A disabled account drops out of the rotation on the next request. A new
+conversation after this PATCH no longer has `demo-uid-0002` as a candidate:
 
 ```
-POST /v2/chat/completions  X-User-Id: demo-uid-0002   ← before
-POST /v2/chat/completions  X-User-Id: demo-uid-0001   ← after
-POST /v2/chat/completions  X-User-Id: demo-uid-0001
+POST /v1/chat/completions  Conversation-Id: conv-3
 ```
 
 Retire one for good:
@@ -809,7 +807,8 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
 
 `accounts` lists the ready accounts in the order the current mode ranks them
 (known-empty accounts appear at the end; auto skips them while a non-empty
-candidate exists). Switch mode or drop the bindings in the running process with:
+candidate exists). Switch mode (saved to panel state and applied live) or drop
+bindings with:
 
 ```bash
 curl -s -X PATCH -H 'Authorization: Bearer <token>' \

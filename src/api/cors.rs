@@ -1,9 +1,10 @@
 //! The browser policy: which origins may call the gateway from a page.
 //!
-//! A control panel is a separate origin from the gateway almost by
-//! definition — a dev server, a static host, sometimes a `file://` page — and a
-//! browser refuses to let such a page read a cross-origin answer unless the
-//! gateway says it may. This layer is that statement.
+//! A browser panel hosted separately from the gateway — a dev server, a static
+//! host, sometimes a `file://` page — is a cross-origin caller, and a browser
+//! refuses to let it read an answer unless the gateway says it may. This layer
+//! is that statement; a panel served by the gateway on the same origin needs
+//! none of it.
 //!
 //! The list is configured (`WB_CORS_ORIGINS`). With nothing configured the
 //! gateway answers exactly as it did before, so a same-origin deployment is
