@@ -842,14 +842,17 @@ usable balance with zeros.
 
 ## Run the welfare cycle
 
-The background loop runs inside `serve` and works in hour windows, so a bare
-`serve` claims the day's rewards on its own: the check-in and activity report at
-`WB_CHECKIN_HOURS` (0 and 8), the travel and buddy-box routines at
-`WB_TRAVEL_HOURS` (1 and 9), the token refresh at `WB_KEEPALIVE_HOURS` (2), and
-the night-owl task at `WB_CAT_HOURS` (1). Each account is staggered by two
-seconds and the calls are spaced by `WB_WELFARE_GAP_SECS`, the upstream's
-anti-bot floor. `WB_WELFARE_ENABLED=false` turns the loop off without touching
-the API.
+The background loop runs inside `serve`, wakes once a minute and gives each
+account **one** welfare cycle per local day. A matching hour window opens that
+cycle: `WB_CHECKIN_HOURS` (0 and 8), `WB_TRAVEL_HOURS` (1 and 9) and
+`WB_CAT_HOURS` (1); `WB_KEEPALIVE_HOURS` (2) refreshes a token that needs it
+without repeating the routines. The same cycle covers all six routines, so the
+first matching window does the day's work and the rest of the window — and any
+later window that day — is skipped. The date the cycle last ran is remembered in
+memory; a restart in the same window can repeat it once. Each account is
+staggered by two seconds and the calls are spaced by `WB_WELFARE_GAP_SECS`, the
+upstream's anti-bot floor. `WB_WELFARE_ENABLED=false` turns the loop off without
+touching the API.
 
 To drive one cycle by hand — before the window opens, or to check what an
 account would get:
@@ -900,8 +903,8 @@ cycle can tell "already done" from "not yet". Only China accounts with
 task never stops the rest of the cycle.
 
 The daily check-in exists only in the China region, and it runs against the
-billing host rather than the conversation host, which is why it is the one
-routine that cannot be pointed at a stub.
+billing host rather than the conversation host. `WB_CN_BILLING_UPSTREAM` can
+pin that host, so the routine can also be exercised against a local stub.
 
 ## Read the log
 

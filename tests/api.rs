@@ -27,6 +27,13 @@ const UPSTREAM_SSE: &str = concat!(
     "data: [DONE]\n\n",
 );
 
+/// An upstream stream that fails after emitting some content.
+const UPSTREAM_ERROR_SSE: &str = concat!(
+    "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+    "data: {\"error\":{\"message\":\"upstream exploded\"}}\n\n",
+    "data: [DONE]\n\n",
+);
+
 /// A channel that replays a fixed fixture.
 #[derive(Debug)]
 struct StubChannel;
@@ -49,6 +56,28 @@ impl ChatChannel for StubChannel {
     }
 }
 
+/// A channel whose upstream announces an error inside the SSE stream.
+#[derive(Debug)]
+struct ErrorChannel;
+
+impl ChatChannel for ErrorChannel {
+    fn chat<'a>(&'a self, _request: &'a ChatRequest) -> wb2api::upstream::ChannelFuture<'a> {
+        Box::pin(async {
+            let stream = futures_util::stream::iter(
+                UPSTREAM_ERROR_SSE
+                    .split_inclusive('\n')
+                    .map(|line| Ok(bytes::Bytes::copy_from_slice(line.as_bytes()))),
+            );
+            Ok(ChatStream::new(
+                wb2api::upstream::SseLineStream::new(stream),
+                "stub",
+                wb2api::realm::Realm::Cn,
+                "logical-model",
+            ))
+        })
+    }
+}
+
 /// Builds the router over the stub channel.
 fn app() -> axum::Router {
     let settings = Arc::new(Settings {
@@ -58,6 +87,18 @@ fn app() -> axum::Router {
     let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
         .unwrap_or_default();
     let state = AppState::new(settings, store, Arc::new(StubChannel));
+    router(state)
+}
+
+/// Builds the router over a channel that fails inside the stream.
+fn error_app() -> axum::Router {
+    let settings = Arc::new(Settings {
+        api_keys: vec!["test-key".to_owned()],
+        ..Settings::default()
+    });
+    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
+        .unwrap_or_default();
+    let state = AppState::new(settings, store, Arc::new(ErrorChannel));
     router(state)
 }
 
@@ -183,6 +224,43 @@ async fn chat_completions_folds_the_stream() {
     );
     assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
     assert_eq!(parsed["usage"]["total_tokens"], 12);
+}
+
+#[tokio::test]
+async fn an_upstream_stream_error_fails_a_folded_answer() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, body) = post_json(
+        error_app(),
+        "/v1/chat/completions",
+        payload,
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("upstream exploded"), "{body}");
+}
+
+#[tokio::test]
+async fn an_upstream_stream_error_reaches_a_streaming_client() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, body) = post_json(
+        error_app(),
+        "/v1/chat/completions",
+        payload,
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("upstream exploded"), "{body}");
+    assert!(body.contains("upstream_error"), "{body}");
+    assert!(!body.contains("[DONE]"), "{body}");
 }
 
 #[tokio::test]
@@ -482,8 +560,7 @@ async fn an_imported_account_joins_the_pool_without_a_restart() {
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let uids: Vec<&str> = parsed["data"]
         .as_array()
-        .map(|list| list.iter().filter_map(|e| e["uid"].as_str()).collect())
-        .unwrap_or_default();
+        .map_or_default(|list| list.iter().filter_map(|e| e["uid"].as_str()).collect());
     assert!(uids.contains(&"hot-added"), "{uids:?}");
 }
 
@@ -1766,8 +1843,7 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let ids: Vec<&str> = parsed["data"]
         .as_array()
-        .map(|list| list.iter().filter_map(|e| e["id"].as_str()).collect())
-        .unwrap_or_default();
+        .map_or_default(|list| list.iter().filter_map(|e| e["id"].as_str()).collect());
     // The catalogue's own order is kept: a filter removes entries, it does not
     // reorder what is left.
     let mut sorted = ids.clone();

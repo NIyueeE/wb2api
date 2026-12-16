@@ -18,8 +18,17 @@ something the next session needs to know.
   `just deps`.
 - Tests: `just test` (cargo-nextest when installed, otherwise `cargo test`).
 
-## Current state (2026-11-09)
+## Current state (2026-12-16)
 
+- **The latest hardening pass tightened the WorkBuddy core.** Outbound chat
+  attempts now merge the account's browser/CLI header set with the identity
+  headers, the 120-second limit covers response headers instead of the whole
+  stream, stream errors and a missing `[DONE]` reach the client as protocol
+  errors, cumulative reasoning snapshots become deltas, `tool_choice` objects
+  flatten to the upstream's string field, the scheduler runs one welfare cycle
+  per account per day, millisecond `expiresAt` values normalize to seconds, and
+  an account whose own quota window is full is skipped before leasing. The
+  clippy regression introduced after the previous verification record is fixed.
 - **All three target features are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
@@ -283,13 +292,13 @@ something the next session needs to know.
 
 ## Open threads
 
-- **The bundled catalogue is a floor.** `catalog::bundled(Realm::Cn)` carries the
-  desktop catalogue ids; a live `/v3/config` fetch always wins. The international
-  region has no bundled snapshot yet, so a cold `intl` start with no network
-  advertises an empty list.
 - **The `intl` welfare path is minimal.** The daily active-session routine the
   reference runs for international accounts is not implemented; only the shared
   growth endpoints work there.
+- **The API routes always dispatch the default China realm.** `ChatRequest.realm`
+  is not set by the public endpoints and the catalogue routes use
+  `Realm::default()`, so an international account is not routable through
+  `/v1/*` yet. The international catalog also has no bundled cold-start snapshot.
 - **Static API keys (`ck_` / `pt_`) are recognised but not usable.** The
   identity headers send `X-API-Key` when the token has that prefix, but there is
   no import path for one and the credits endpoints are not wired.
@@ -298,11 +307,8 @@ something the next session needs to know.
   reference's `usage.jsonl` is not ported. The log ring records what happened,
   not how much each request cost — a per-request accounting would need its own
   bounded store and is the next obvious panel feature.
-- **No per-routine welfare trigger.** `POST /admin/welfare` takes `uid` and
-  `claim`, so a panel can run one account's whole cycle but cannot ask for the
-  check-in alone. The routines are already separate functions; the missing piece
-  is a `routine` parameter and the matching argument on the runner.- **`/v1/responses` and `/v1/completions` are not routed.** The translation
-  exists for Messages only.
+- **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
+  the legacy completions endpoint does not.
 
 ## Verification commands
 
@@ -314,7 +320,7 @@ just deps           # machete + audit + deny
 just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 ```
 
-## Verification record (2026-11-09)
+## Verification record (2026-11-09, historical)
 
 Every gate in the chain was run on the final commit:
 
@@ -396,5 +402,22 @@ The three features were each driven end to end against a local stub upstream:
 - **Welfare** — one cycle reported the activity streak, lit and claimed
   `first_buddy` (+300) and `chat_5` (+100), skipped `Buddy_App` with its deep
   link, claimed the travel reward (+50) and opened the buddy box ×2. The
-  check-in is the only routine that could not be exercised locally, because the
-  China billing host is not overridable (see the decision above).
+  check-in was the only routine this original pass could not exercise locally;
+  the China billing host can now be pinned with `WB_CN_BILLING_UPSTREAM`.
+
+## Verification record (2026-12-16)
+
+- **The local checks are green on the current tree.** `just check` ran the
+  pre-commit and pre-push chains: `cargo fmt`, secret scan, docs gate, `cargo
+  machete`, strict clippy, `cargo audit`, `cargo deny check` and the test suite.
+  Tests: **362 unit + 85 router + 5 CLI**, all passing.
+- **The WorkBuddy hardening pass borrowed from
+  `hawklithm/workbuddy2api`** (cloned under the git-ignored `reference/`):
+  merged browser/CLI chat headers, response-header-only timeout, in-stream
+  error and missing-`[DONE]` propagation, cumulative-reasoning normalization,
+  string `tool_choice`, a one-cycle-per-day welfare scheduler, millisecond
+  `expiresAt` normalization and the quota-window lease predicate.
+- **No new live upstream request was made in this pass.** The previous live
+  sign-in evidence still stands only for what it recorded; chat and welfare
+  remain verified against stubs, and real-account validation is still the next
+  gate.

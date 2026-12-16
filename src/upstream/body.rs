@@ -42,21 +42,21 @@ pub fn build_upstream_body(payload: &Value) -> Value {
         .unwrap_or_default();
 
     let normalized = normalize_messages(&messages);
-    // The upstream requires the first message to be a system message, so one is
-    // prepended only when the client did not send its own.
-    let mut prepared: Vec<Value> = Vec::with_capacity(normalized.len() + 1);
-    let starts_with_system = normalized
+    let mut prepared = sanitize_messages(normalized);
+    prepared = guard_empty_text_parts(prepared);
+    // The upstream requires the first message to be a system message. The
+    // cleaning above can remove a header-only system turn, so this check runs
+    // after it: prepending earlier would leave a cleaned request with no system
+    // message at all.
+    let starts_with_system = prepared
         .first()
         .and_then(Value::as_object)
         .and_then(|message| message.get("role"))
         .and_then(Value::as_str)
         .is_some_and(|role| role == "system");
     if !starts_with_system {
-        prepared.push(Value::Object(system_message()));
+        prepared.insert(0, Value::Object(system_message()));
     }
-    prepared.extend(normalized);
-    let prepared = sanitize_messages(prepared);
-    let prepared = guard_empty_text_parts(prepared);
 
     body.insert("messages".to_owned(), Value::Array(prepared));
     body.insert("model".to_owned(), Value::String(model.clone()));
@@ -498,7 +498,7 @@ fn strip_noise_fields(body: &mut Map<String, Value>) {
     }
 }
 
-/// Maps an Anthropic `tool_choice` onto the `OpenAI` shape.
+/// Maps a client `tool_choice` onto the string the upstream's Go field takes.
 fn normalize_tool_choice(body: &mut Map<String, Value>) {
     let Some(choice) = body.get("tool_choice").cloned() else {
         return;
@@ -514,22 +514,21 @@ fn normalize_tool_choice(body: &mut Map<String, Value>) {
         }
         Value::Object(object) => {
             let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+            let name = object
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|function| function.get("name"))
+                .or_else(|| object.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty());
             let mapped = match kind {
                 "auto" => Value::String("auto".to_owned()),
                 "any" => Value::String("required".to_owned()),
                 "none" => Value::String("none".to_owned()),
-                "tool" => {
-                    let name = object.get("name").and_then(Value::as_str).unwrap_or("");
-                    Value::Object(Map::from_iter([
-                        ("type".to_owned(), Value::String("function".to_owned())),
-                        (
-                            "function".to_owned(),
-                            Value::Object(Map::from_iter([(
-                                "name".to_owned(),
-                                Value::String(name.to_owned()),
-                            )])),
-                        ),
-                    ]))
+                // The upstream field is a string: an object form reaches its
+                // decoder as `cannot unmarshal object into ... type string`.
+                "tool" | "function" => {
+                    Value::String(name.map_or_else(|| "required".to_owned(), str::to_owned))
                 }
                 _ => return,
             };
@@ -637,23 +636,21 @@ mod tests {
     }
 
     #[test]
-    fn the_abbreviated_spelling_is_removed_too() {
+    fn the_abbreviated_spelling_is_removed_and_a_system_turn_is_restored() {
         // v2.0.7 of the reference registered only the full key and the
         // abbreviated one leaked through to a 400 / 11128.
         let out = body(
             r#"{"model":"m","messages":[{"role":"system","content":"x-anthropic-billing-hdr: cch=00000;"},{"role":"user","content":"hi"}]}"#,
         );
         let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        assert_eq!(
-            messages.len(),
-            1,
-            "the header-only system message is dropped"
-        );
-        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages.len(), 2, "the header-only turn is replaced");
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "You are a helpful assistant.");
+        assert_eq!(messages[1]["role"], "user");
     }
 
     #[test]
-    fn a_header_only_system_message_is_dropped_rather_than_sent_empty() {
+    fn a_header_only_system_message_is_replaced_rather_than_sent_empty() {
         let out = body(&format!(
             r#"{{"model":"m","messages":[{{"role":"system","content":"{FULL_HEADER}"}},{{"role":"user","content":"hi"}}]}}"#
         ));
@@ -662,7 +659,11 @@ mod tests {
             .iter()
             .filter_map(|message| message["role"].as_str())
             .collect();
-        assert_eq!(roles, vec!["user"], "an empty system text is its own 400");
+        assert_eq!(
+            roles,
+            vec!["system", "user"],
+            "the upstream still needs a system turn, but not an empty one"
+        );
     }
 
     #[test]
@@ -808,12 +809,27 @@ mod tests {
     }
 
     #[test]
-    fn a_named_tool_choice_becomes_a_function() {
+    fn a_named_tool_choice_becomes_its_name() {
         let out = body(
             r#"{"model":"m","tool_choice":{"type":"tool","name":"f"},"messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(out["tool_choice"]["type"], "function");
-        assert_eq!(out["tool_choice"]["function"]["name"], "f");
+        assert_eq!(out["tool_choice"], "f");
+    }
+
+    #[test]
+    fn an_openai_function_choice_becomes_its_name() {
+        let out = body(
+            r#"{"model":"m","tool_choice":{"type":"function","function":{"name":"f"}},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["tool_choice"], "f");
+    }
+
+    #[test]
+    fn a_choice_without_a_name_falls_back_to_required() {
+        let out = body(
+            r#"{"model":"m","tool_choice":{"type":"function"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["tool_choice"], "required");
     }
 
     #[test]

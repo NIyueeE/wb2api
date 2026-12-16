@@ -6,7 +6,8 @@
 //! requests from one host is exactly the shape the upstream's anti-bot floor
 //! looks for.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -30,13 +31,23 @@ pub struct Scheduler {
     settings: Arc<Settings>,
     /// The pool the loop reads accounts from.
     pool: Arc<AccountPool>,
+    /// The local date on which each account last ran its welfare cycle.
+    ///
+    /// The loop wakes every minute, and an hour window covers sixty wakes. One
+    /// cycle per account per day is the intended cadence; this memory stops the
+    /// remaining wakes in the same window from repeating every routine.
+    last_cycle: Mutex<HashMap<String, String>>,
 }
 
 impl Scheduler {
     /// Builds a scheduler over a pool.
     #[must_use]
     pub fn new(settings: Arc<Settings>, pool: Arc<AccountPool>) -> Self {
-        Self { settings, pool }
+        Self {
+            settings,
+            pool,
+            last_cycle: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Runs the loop until `shutdown` is cancelled.
@@ -74,7 +85,8 @@ impl Scheduler {
         let run_checkin = windows.checkin_hours.contains(&hour);
         let run_travel = windows.travel_hours.contains(&hour);
         let run_keepalive = windows.keepalive_hours.contains(&hour);
-        if !run_checkin && !run_travel && !run_keepalive {
+        let run_cat = windows.cat_hours.contains(&hour);
+        if !run_checkin && !run_travel && !run_keepalive && !run_cat {
             return Ok(());
         }
 
@@ -92,6 +104,7 @@ impl Scheduler {
 
         let client = HttpClient::new()?;
         let runner = WelfareRunner::with_gap(client, self.settings.welfare_gap);
+        let today = current_date();
         for (index, mut account) in accounts.into_iter().enumerate() {
             if index > 0 {
                 tokio::time::sleep(ACCOUNT_STAGGER).await;
@@ -99,20 +112,34 @@ impl Scheduler {
             if account.realm_enum() != crate::realm::Realm::Cn {
                 continue;
             }
-            // A parked account is skipped, and so is one the upstream has already
-            // restricted: an unattended probe would only confirm the block.
-            if !account.is_ready() {
-                tracing::debug!("skipping {}: {}", account.uid, account.unavailable_reason());
+            if !account.enabled {
                 continue;
             }
             if run_keepalive && account.needs_refresh() {
                 self.refresh(&mut account).await;
             }
-            let should_run = run_checkin || run_travel;
+            // A parked account is skipped, and so is one the upstream has already
+            // restricted: an unattended probe would only confirm the block. The
+            // token refresh above runs first so a time-expired credential gets
+            // its chance to return to the pool.
+            if !account.is_ready() {
+                tracing::debug!("skipping {}: {}", account.uid, account.unavailable_reason());
+                continue;
+            }
+            let should_run = run_checkin || run_travel || run_cat;
             if !should_run {
                 continue;
             }
+            let already_ran = self
+                .last_cycle
+                .lock()
+                .is_ok_and(|runs| runs.get(&account.uid) == Some(&today));
+            if already_ran {
+                tracing::debug!("{} already ran today", account.uid);
+                continue;
+            }
             let claim = run_checkin;
+            let uid = account.uid.clone();
             // The cycle logs its own outcome, which is what keeps a manually
             // triggered run and a scheduled one indistinguishable in the log.
             let _ = crate::welfare::run_account(
@@ -122,6 +149,9 @@ impl Scheduler {
                 &crate::welfare::WelfarePlan::full(claim),
             )
             .await;
+            if let Ok(mut runs) = self.last_cycle.lock() {
+                runs.insert(uid, today.clone());
+            }
         }
         Ok(())
     }
@@ -141,7 +171,19 @@ impl Scheduler {
                     tracing::warn!("cannot persist the refreshed token: {err}");
                 }
             }
-            Err(err) => tracing::warn!("the token refresh failed for {}: {err}", account.uid),
+            Err(err) => {
+                tracing::warn!("the token refresh failed for {}: {err}", account.uid);
+                if account.token_expired
+                    && let Err(err) = self.pool.update(&account.uid, |stored| {
+                        stored.token_expired = true;
+                    })
+                {
+                    tracing::warn!(
+                        "cannot persist the expired token state of {}: {err}",
+                        account.uid
+                    );
+                }
+            }
         }
     }
 }
@@ -153,6 +195,11 @@ fn current_hour() -> u32 {
         .to_string()
         .parse()
         .unwrap_or(0)
+}
+
+/// The local date, the cadence key for the daily welfare cycle.
+fn current_date() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 /// Builds the default hour windows for a fresh install.

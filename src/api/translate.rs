@@ -1846,8 +1846,7 @@ fn collect_tools(
                 .or_else(|| object.get("children"))
                 .or_else(|| object.get("functions"))
                 .and_then(Value::as_array)
-                .map(|list| list.iter().collect::<Vec<_>>())
-                .unwrap_or_default();
+                .map_or_default(|list| list.iter().collect::<Vec<_>>());
             collect_tools(&children, depth + 1, &nested, flat, mapping, seen);
             continue;
         }

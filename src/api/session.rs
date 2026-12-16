@@ -49,10 +49,7 @@ pub fn derive_from_messages(messages: &[Value]) -> String {
     let mut fingerprint = String::new();
     for message in messages.iter().take(4) {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = message
-            .get("content")
-            .map(Value::to_string)
-            .unwrap_or_default();
+        let content = message.get("content").map_or_default(Value::to_string);
         fingerprint.push_str(role);
         fingerprint.push(':');
         fingerprint.push_str(&content);

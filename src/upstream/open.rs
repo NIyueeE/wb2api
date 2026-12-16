@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 
-use crate::account::Account;
+use crate::account::{Account, HeaderPurpose};
 use crate::error::{Error, Result};
 use crate::identity::{self, IdentityRequest, Product};
 use crate::pool::AccountPool;
@@ -78,11 +78,30 @@ impl ChatStream {
         let model = self.logical_model;
         let mut folder = ChunkFolder::default();
         let mut lines = self.lines;
+        let mut saw_done = false;
+        let mut saw_finish = false;
+        let mut reasoning = crate::upstream::sse::ReasoningNormalizer::default();
         while let Some(line) = lines.next().await {
             let line = line?;
-            if let Some(chunk) = crate::upstream::sse::UpstreamChunk::parse(&line) {
+            if crate::upstream::sse::is_done_line(&line) {
+                saw_done = true;
+                break;
+            }
+            if let Some(mut chunk) = crate::upstream::sse::UpstreamChunk::parse(&line) {
+                if let Some(message) = chunk.error_message() {
+                    return Err(Error::UpstreamStream(message));
+                }
+                if chunk.finish_reason().is_some() {
+                    saw_finish = true;
+                }
+                reasoning.normalize(&mut chunk);
                 folder.feed(&chunk);
             }
+        }
+        if !saw_done && !saw_finish {
+            return Err(Error::UpstreamStream(
+                "upstream stream ended without [DONE]".to_owned(),
+            ));
         }
         Ok(folder.finish(&model))
     }
@@ -185,6 +204,7 @@ impl WorkBuddyChannel {
         request: &ChatRequest,
         realm: Realm,
         model: &str,
+        turn_request_id: &str,
     ) -> Result<reqwest::Response> {
         let upstream_body = build_upstream_body(&request.payload);
         let url = format!("{}{CHAT_PATH}", account.chat_base_url());
@@ -196,9 +216,6 @@ impl WorkBuddyChannel {
             _ => upstream_body,
         };
 
-        // One turn's request id is minted outside the retry loop and reused by
-        // every attempt, exactly as the official `CLI` reuses it across retries.
-        let turn_request_id = identity::new_message_id();
         let conversation_id = identity::conversation_id_for(&account.uid, &request.session_key);
         let mut headers = identity::build_identity_headers(&IdentityRequest {
             uid: &account.uid,
@@ -207,12 +224,24 @@ impl WorkBuddyChannel {
             product: account.product_enum(),
             conversation_id: &conversation_id,
             session_key: &request.session_key,
-            turn_request_id: &turn_request_id,
+            turn_request_id,
             model,
             enterprise_id: &account.enterprise_id,
             tenant_id: &account.enterprise_id,
             ..IdentityRequest::default()
         });
+        // The channel builds the identity itself so it can keep the per-turn
+        // ids; the browser-shaped headers the account's other calls already use
+        // still belong on a chat request. Merge only the ones the identity did
+        // not set, so an attempt keeps exactly one value per header.
+        for (name, value) in account.headers(HeaderPurpose::Chat) {
+            if !headers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+            {
+                headers.push((name, value));
+            }
+        }
 
         // The desktop client sends compact JSON with no whitespace between
         // tokens; matching it keeps the byte count off the fingerprint list.
@@ -230,10 +259,14 @@ impl WorkBuddyChannel {
         for (name, value) in &headers {
             http = http.header(name, value);
         }
-        http.timeout(HEADER_TIMEOUT)
-            .body(encoded)
-            .send()
+        tokio::time::timeout(HEADER_TIMEOUT, http.body(encoded).send())
             .await
+            .map_err(|_| {
+                Error::UpstreamStream(format!(
+                    "upstream did not send headers within {}s",
+                    HEADER_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|err| map_send_error(&err))
     }
 
@@ -298,6 +331,9 @@ impl WorkBuddyChannel {
         if let Some(err) = self.already_limited(realm, &model)? {
             return Err(err);
         }
+        // One turn's request id is minted outside the retry loop and reused by
+        // every attempt, exactly as the official `CLI` reuses it across retries.
+        let turn_request_id = identity::new_message_id();
 
         for attempt in 1..=MAX_ATTEMPTS {
             // An account the upstream has already refused for this model is
@@ -306,6 +342,7 @@ impl WorkBuddyChannel {
             // rotation for every other model.
             let lease = match self.pool.lease_where(realm, self.slot_wait, |account| {
                 self.throttles.wait(&account.uid, &model).is_none()
+                    && self.quotas.exhausted(&account.uid, &model).is_none()
             }) {
                 Ok(lease) => lease,
                 Err(err) => match last_error {
@@ -325,7 +362,10 @@ impl WorkBuddyChannel {
                 continue;
             };
 
-            match self.attempt(&account, request, realm, &model).await {
+            match self
+                .attempt(&account, request, realm, &model, &turn_request_id)
+                .await
+            {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if (200..300).contains(&status) {
@@ -349,7 +389,7 @@ impl WorkBuddyChannel {
                     if status == 401
                         && !account.refresh_token.is_empty()
                         && let Some(retry) = self
-                            .refresh_and_retry(&account, request, realm, &model)
+                            .refresh_and_retry(&account, request, realm, &model, &turn_request_id)
                             .await
                     {
                         self.pool.update(&uid, Account::note_success)?;
@@ -410,19 +450,31 @@ impl WorkBuddyChannel {
         request: &ChatRequest,
         realm: Realm,
         model: &str,
+        turn_request_id: &str,
     ) -> Option<reqwest::Response> {
         let mut refreshed = account.clone();
         let client = crate::http::HttpClient::new().ok()?;
-        crate::auth::AuthFlow::new(client)
+        let refreshed_ok = crate::auth::AuthFlow::new(client)
             .refresh(&mut refreshed)
             .await
-            .ok()?;
+            .is_ok();
+        if !refreshed_ok && refreshed.token_expired {
+            let _ = self.pool.update(&refreshed.uid, |stored| {
+                stored.token_expired = true;
+            });
+        }
+        if !refreshed_ok {
+            return None;
+        }
         self.pool
             .update(&refreshed.uid, |stored| {
                 *stored = refreshed.clone();
             })
             .ok()?;
-        let response = self.attempt(&refreshed, request, realm, model).await.ok()?;
+        let response = self
+            .attempt(&refreshed, request, realm, model, turn_request_id)
+            .await
+            .ok()?;
         (200..300)
             .contains(&response.status().as_u16())
             .then_some(response)

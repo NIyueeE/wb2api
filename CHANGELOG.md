@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The scheduler gives each account one welfare cycle per local day.** The loop
+  wakes every minute, so an hour window used to repeat every routine sixty
+  times. A matching window now opens the day's cycle once; the check-in routine
+  also skips an account whose credential already records today's check-in. A
+  token refresh still runs on its own window, and the night-owl window now opens
+  the cycle too. A restart in the same window can repeat the cycle once.
+- **Chat attempts carry the complete browser/CLI header set.** The identity
+  builder and the account's chat headers are merged without duplicates, so
+  `Content-Type`, `Accept`, origin and the browser markers are present on every
+  outbound conversation. The per-turn request id is minted once and reused
+  across retries. The 120-second timeout now bounds only waiting for response
+  headers; the client's 600-second body timeout still bounds a long stream.
+- **The upstream's cumulative reasoning snapshots are converted to deltas.**
+  WorkBuddy sends the whole reasoning prefix it has produced so far; each
+  choice's unseen suffix is now released, so clients no longer receive the trace
+  twice. The older `reasoning` field spelling is accepted too.
+- **The upstream's string-only `tool_choice` field is respected.** Named
+  function/tool choice objects are flattened to the name string instead of
+  sending a nested object the Go decoder rejects. An unnamed function falls back
+  to `required`.
+
+### Fixed
+
+- **Stream failures are reported instead of completed.** An in-stream error
+  event, a broken transport read, or an upstream that ends without `[DONE]` and
+  a finish reason now produces the protocol's error frame; a non-streaming
+  request answers `502`. Previously the client saw a successful empty finish.
+- **A removed header-only system turn no longer leaves the request without a
+  system message.** The default system prompt is restored after cleaning instead
+  of being prepended before a message that cleaning then drops.
+- **Token expiry handles both units.** An `expiresAt` in milliseconds is
+  normalised to Unix seconds when a credential is read, written or refreshed, so
+  an expiry from the login answer cannot read as the far future. A failed refresh
+  that conclusively expired the credential persists that state.
+- **A full quota window now skips the account before leasing it.** The channel
+  already answered `429` when every candidate was full; with a mixed pool it
+  could still lease an account whose own window was full and spend a request
+  finding out.
+
 ### Added
 
 - Project skeleton derived from

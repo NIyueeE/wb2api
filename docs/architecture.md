@@ -170,9 +170,9 @@ rather than a copy of it — and an operator can lift a window without a restart
 ## The quota window the upstream reports for free
 
 Every answer carries a `quota` block naming the share of the window's allowance
-already spent and the instant it comes back. Neither the reference nor this
-gateway read it, which is a shame: it is the one rate-limit signal that costs
-nothing, because it rides along on a response that was happening anyway.
+already spent and the instant it comes back. The reference ignores it; this
+gateway reads it, because it is the one rate-limit signal that costs nothing:
+it rides along on a response that was happening anyway.
 [`throttle::Quotas`] records it per account and model, and dispatch reads it
 before it leases anything.
 
@@ -286,7 +286,9 @@ official desktop client writes:
 
 `realm` is `cn` or `intl`; `product` is `workbuddy`, `vscode` or `cli`. A file
 that cannot be parsed is skipped with a warning rather than stopping the
-gateway, and the directory itself is git-ignored.
+gateway, and the directory itself is git-ignored. `expiresAt` is stored in Unix
+seconds; the login and refresh answers deliver milliseconds, which are converted
+on the way in.
 
 ## Failure policy
 
@@ -297,7 +299,7 @@ gateway, and the directory itself is git-ignored.
 | A `401` | the token is refreshed once and the same account retried, before rotating away |
 | The host has no network path | `503` with a "check this machine's network" message, and the account is **not** parked |
 | Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` |
-| The stream dies mid-body | the client gets a terminal error frame; a stream that emitted nothing is retried once on the same account |
+| The stream carries an error, breaks, or ends without `[DONE]` and a finish reason | the client gets a terminal error frame; a non-streaming request answers `502` |
 
 A failed account is parked for 60 seconds and its reason recorded, so the next
 request skips it and the CLI's `accounts` listing says why.

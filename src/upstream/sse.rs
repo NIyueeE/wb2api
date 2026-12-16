@@ -5,6 +5,7 @@
 //! byte-to-line split and the JSON decode; everything above it works on parsed
 //! chunks.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -107,6 +108,12 @@ pub fn strip_data_prefix(line: &str) -> String {
     payload.to_owned()
 }
 
+/// Whether a wire line is the upstream's end-of-stream marker.
+#[must_use]
+pub fn is_done_line(line: &str) -> bool {
+    strip_data_prefix(line) == "[DONE]"
+}
+
 /// One parsed upstream chunk.
 ///
 /// The upstream sends an OpenAI-shaped stream, so the shape is kept as a
@@ -126,7 +133,8 @@ impl UpstreamChunk {
         if data.is_empty() || data == "[DONE]" {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+        let mut value = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+        normalize_reasoning_alias(&mut value);
         value.is_object().then_some(Self { value })
     }
 
@@ -166,6 +174,116 @@ impl UpstreamChunk {
             reason.as_str()
         } else {
             None
+        }
+    }
+
+    /// The error this chunk carries, when it is an error event.
+    ///
+    /// The upstream announces a broken turn inside the stream as
+    /// `{"error":{...}}` rather than with an HTTP status. Treating that as an
+    /// ordinary choice-less chunk would end the client's stream as if the
+    /// answer had completed.
+    #[must_use]
+    pub fn error_message(&self) -> Option<String> {
+        let error = self.value.get("error")?;
+        if error.is_null() {
+            return None;
+        }
+        Some(
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| error.to_string(), str::to_owned),
+        )
+    }
+}
+
+/// Renames the upstream's older `reasoning` delta field onto the name the
+/// client protocols use.
+fn normalize_reasoning_alias(value: &mut serde_json::Value) {
+    let Some(choices) = value
+        .get_mut("choices")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for choice in choices {
+        let Some(delta) = choice
+            .get_mut("delta")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        if !delta.contains_key("reasoning_content")
+            && let Some(reasoning) = delta.remove("reasoning")
+        {
+            delta.insert("reasoning_content".to_owned(), reasoning);
+        }
+    }
+}
+
+/// Normalises the upstream's cumulative reasoning snapshots into deltas.
+///
+/// `WorkBuddy` sends the whole reasoning prefix it has produced so far rather
+/// than just the new fragment. Forwarding that verbatim duplicates the trace in
+/// every client protocol, so this keeps the last prefix per choice index and
+/// only releases the unseen suffix. Fragments that are not a prefix of the last
+/// snapshot are treated as new output (the reference makes the same distinction)
+/// so genuine deltas still pass through.
+#[derive(Debug, Default)]
+pub struct ReasoningNormalizer {
+    /// The reasoning text already handed to the client, per choice index.
+    sent: HashMap<usize, String>,
+}
+
+impl ReasoningNormalizer {
+    /// Rewrites one chunk in place.
+    pub fn normalize(&mut self, chunk: &mut UpstreamChunk) {
+        let Some(choices) = chunk
+            .value
+            .get_mut("choices")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        for (position, choice) in choices.iter_mut().enumerate() {
+            let index = choice
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(position);
+            let Some(delta) = choice
+                .get_mut("delta")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(fragment) = delta
+                .get("reasoning_content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let sent = self.sent.get(&index).cloned().unwrap_or_default();
+            let added = if fragment.starts_with(&sent) {
+                fragment[sent.len()..].to_owned()
+            } else if sent.starts_with(&fragment) {
+                String::new()
+            } else {
+                fragment
+            };
+            if added.is_empty() {
+                delta.remove("reasoning_content");
+                continue;
+            }
+            delta.insert(
+                "reasoning_content".to_owned(),
+                serde_json::Value::String(added.clone()),
+            );
+            let mut next = sent;
+            next.push_str(&added);
+            self.sent.insert(index, next);
         }
     }
 }
@@ -425,6 +543,65 @@ mod tests {
         let line = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}";
         let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
         assert_eq!(chunk.finish_reason(), None);
+    }
+
+    #[test]
+    fn a_reasoning_alias_is_renamed_to_reasoning_content() {
+        let line = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}";
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        let delta = chunk.delta().unwrap_or_else(|| panic!("a delta"));
+        assert_eq!(
+            delta
+                .get("reasoning_content")
+                .and_then(serde_json::Value::as_str),
+            Some("think")
+        );
+        assert!(delta.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn an_in_stream_error_event_is_exposed() {
+        let line = "data: {\"error\":{\"message\":\"quota exhausted\"}}";
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        assert_eq!(chunk.error_message().as_deref(), Some("quota exhausted"));
+        let ordinary = UpstreamChunk::parse("data: {\"choices\":[]}")
+            .unwrap_or_else(|| panic!("a valid chunk"));
+        assert_eq!(ordinary.error_message(), None);
+    }
+
+    #[test]
+    fn cumulative_reasoning_snapshots_become_deltas_per_choice() {
+        let mut normalizer = ReasoningNormalizer::default();
+        let mut fragments = Vec::new();
+        for snapshot in ["想", "想一想", "想", "继续"] {
+            let line = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{snapshot}\"}}}}]}}"
+            );
+            let mut chunk =
+                UpstreamChunk::parse(&line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+            normalizer.normalize(&mut chunk);
+            if let Some(fragment) = chunk
+                .delta()
+                .and_then(|delta| delta.get("reasoning_content"))
+                .and_then(serde_json::Value::as_str)
+            {
+                fragments.push(fragment.to_owned());
+            }
+        }
+        assert_eq!(fragments, vec!["想", "一想", "继续"]);
+
+        let mut other = UpstreamChunk::parse(
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"reasoning_content\":\"乙\"}}]}",
+        )
+        .unwrap_or_else(|| panic!("a valid chunk"));
+        normalizer.normalize(&mut other);
+        assert_eq!(
+            other
+                .delta()
+                .and_then(|delta| delta.get("reasoning_content"))
+                .and_then(serde_json::Value::as_str),
+            Some("乙")
+        );
     }
 
     #[test]

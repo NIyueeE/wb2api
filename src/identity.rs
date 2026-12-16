@@ -394,7 +394,9 @@ fn desktop_headers(
     writer.set("X-Product", "SaaS".to_owned());
     writer.set("X-Domain", domain.to_owned());
     writer.set("User-Agent", desktop_ua(request.realm));
-    writer.set("X-User-Id", request.uid.to_owned());
+    if !request.uid.is_empty() {
+        writer.set("X-User-Id", request.uid.to_owned());
+    }
     writer.set("Authorization", format!("Bearer {}", request.token));
     writer.set("X-Conversation-ID", conversation_id.to_owned());
     writer.set(
@@ -428,7 +430,9 @@ fn vscode_headers(
     writer.set("X-Product", "SaaS".to_owned());
     writer.set("X-Domain", domain.to_owned());
     writer.set("User-Agent", vscode_ua());
-    writer.set("X-User-Id", request.uid.to_owned());
+    if !request.uid.is_empty() {
+        writer.set("X-User-Id", request.uid.to_owned());
+    }
     writer.set("Authorization", format!("Bearer {}", request.token));
     writer.set("X-Request-Trace-Id", uuid::Uuid::new_v4().to_string());
     writer.set("X-Conversation-ID", conversation_id.to_owned());
@@ -473,7 +477,9 @@ fn cli_headers(
     writer.set("X-Product", "SaaS".to_owned());
     writer.set("X-Domain", domain.to_owned());
     writer.set("User-Agent", cli_ua());
-    writer.set("X-User-Id", request.uid.to_owned());
+    if !request.uid.is_empty() {
+        writer.set("X-User-Id", request.uid.to_owned());
+    }
     writer.set("Authorization", format!("Bearer {}", request.token));
     writer.set("X-Conversation-ID", conversation_id.to_owned());
     writer.set(
@@ -498,13 +504,20 @@ fn cli_headers(
 /// The headers every identity shares.
 fn append_shared_headers(request: &IdentityRequest<'_>, out: &mut Vec<(String, String)>) {
     let mut writer = writer_over(out);
+    if request.uid.is_empty() {
+        writer.set("X-No-User-Id", "1".to_owned());
+    } else {
+        writer.set("X-User-Id", request.uid.to_owned());
+    }
     // A static platform key (`ck_` / `pt_`) authenticates through either header;
     // the CLI sends both, and the catalogue endpoint returns four fewer models
     // when only `Authorization` is present.
     if crate::credits::is_api_key(request.token) {
         writer.set("X-API-Key", request.token.to_owned());
     }
-    if !request.enterprise_id.is_empty() {
+    if request.enterprise_id.is_empty() {
+        writer.set("X-No-Enterprise-Id", "1".to_owned());
+    } else {
         writer.set("X-Enterprise-Id", request.enterprise_id.to_owned());
         let tenant = if request.tenant_id.is_empty() {
             request.enterprise_id
@@ -513,7 +526,9 @@ fn append_shared_headers(request: &IdentityRequest<'_>, out: &mut Vec<(String, S
         };
         writer.set("X-Tenant-Id", tenant.to_owned());
     }
-    if !request.department.is_empty() {
+    if request.department.is_empty() {
+        writer.set("X-No-Department-Info", "1".to_owned());
+    } else {
         writer.set("X-Department-Info", request.department.to_owned());
     }
     if let Some(value) = request
@@ -650,6 +665,8 @@ mod tests {
             Some("Bearer token-abcdef")
         );
         assert_eq!(header(&headers, "X-User-Id"), Some("uid-1234"));
+        assert_eq!(header(&headers, "X-No-Enterprise-Id"), Some("1"));
+        assert_eq!(header(&headers, "X-No-Department-Info"), Some("1"));
         assert!(header(&headers, "X-Conversation-ID").is_some_and(|v| v.len() == 36));
         assert!(header(&headers, "X-Request-ID").is_some_and(|v| v.len() == 32));
         assert_eq!(header(&headers, "X-IDE-Version"), Some("5.8.3"));
@@ -748,6 +765,17 @@ mod tests {
         let headers = build_identity_headers(&request);
         assert_eq!(header(&headers, "X-Enterprise-Id"), Some("ent-1"));
         assert_eq!(header(&headers, "X-Tenant-Id"), Some("ent-1"));
+    }
+
+    #[test]
+    fn an_anonymous_identity_gets_the_no_headers_instead_of_empty_values() {
+        let request = IdentityRequest {
+            uid: "",
+            ..base_request(Product::Desktop)
+        };
+        let headers = build_identity_headers(&request);
+        assert_eq!(header(&headers, "X-User-Id"), None);
+        assert_eq!(header(&headers, "X-No-User-Id"), Some("1"));
     }
 
     #[test]

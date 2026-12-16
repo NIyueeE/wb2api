@@ -755,11 +755,14 @@ curl -s -H 'Authorization: Bearer <token>' \
 
 ## 跑一轮福利
 
-后台循环跑在 `serve` 里面，按小时窗口工作，所以裸跑 `serve` 就会自己把当天的奖
-励领了：签到和活跃上报在 `WB_CHECKIN_HOURS`（0 和 8），旅行和 buddy box 在
-`WB_TRAVEL_HOURS`（1 和 9），令牌续期在 `WB_KEEPALIVE_HOURS`（2），夜猫子任务在
-`WB_CAT_HOURS`（1）。账号之间错开两秒，调用之间隔 `WB_WELFARE_GAP_SECS`，这是
-上游的反爬底线。`WB_WELFARE_ENABLED=false` 只关循环，不碰 API。
+后台循环跑在 `serve` 里面，每分钟醒一次，给每个账号**每个本地日只跑一轮**福利
+周期。命中的小时窗口负责打开这一轮：`WB_CHECKIN_HOURS`（0 和 8）、
+`WB_TRAVEL_HOURS`（1 和 9）和 `WB_CAT_HOURS`（1）；`WB_KEEPALIVE_HOURS`（2）只
+刷新需要续期的令牌，不会重跑例行。一轮包含全部六个例行，所以当天第一个命中的窗口
+就会把活干完，这个窗口剩下的分钟以及当天后面的窗口都会跳过。上一次运行的日期记在
+内存里；进程重启后如果仍在同一窗口，可能再跑一次。账号之间错开两秒，调用之间隔
+`WB_WELFARE_GAP_SECS`，这是上游的反爬底线。`WB_WELFARE_ENABLED=false` 只关循
+环，不碰 API。
 
 想手动跑一轮——在窗口打开之前，或者看看某个账号会拿到什么：
 
@@ -803,8 +806,8 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 过"和"还没做"。只有开了 `tasksEnabled` 的国内账号会被碰，而且每个例行自己吞自
 己的错：一个任务失败不会中断这一轮的其余部分。
 
-每日签到只存在于国内区域，而且它跑在计费主机上而不是对话主机上，这就是唯一没办
-法指向桩上游的例行。
+每日签到只存在于国内区域，而且它跑在计费主机上而不是对话主机上。
+`WB_CN_BILLING_UPSTREAM` 可以固定这个主机，所以这个例行也能对着本地桩上游跑。
 
 ## 读日志
 

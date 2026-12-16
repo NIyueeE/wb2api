@@ -109,6 +109,20 @@ impl ChatStreamConverter {
         frames
     }
 
+    /// Emits the protocol's error frame for a stream that cannot continue.
+    pub fn fail(&mut self, message: &str) -> Vec<Frame> {
+        vec![Frame::data(
+            serde_json::json!({
+                "error": {
+                    "message": message,
+                    "type": "upstream_error",
+                    "code": null,
+                }
+            })
+            .to_string(),
+        )]
+    }
+
     /// Emits the terminal frames once the upstream stream ends.
     pub fn finish(&mut self) -> Vec<Frame> {
         let mut frames = Vec::new();
@@ -261,6 +275,19 @@ impl AnthropicStreamConverter {
             }
         }
         frames
+    }
+
+    /// Emits the Anthropic error event for a stream that cannot continue.
+    pub fn fail(&mut self, message: &str) -> Vec<Frame> {
+        vec![frame(
+            "error",
+            serde_json::json!({
+                "error": {
+                    "type": "api_error",
+                    "message": message,
+                }
+            }),
+        )]
     }
 
     /// Opens the thinking block, closing the text block first.
@@ -627,6 +654,18 @@ impl ResponsesStreamConverter {
         if let Some(reason) = chunk.finish_reason() {
             self.finish = Some(reason.to_owned());
         }
+        frames
+    }
+
+    /// Emits the terminal `response.failed` event for a broken stream.
+    pub fn fail(&mut self, message: &str) -> Vec<Frame> {
+        let mut frames = self.start();
+        let mut response = self.response("failed");
+        response["error"] = serde_json::json!({
+            "code": "upstream_error",
+            "message": message,
+        });
+        frames.push(self.event("response.failed", serde_json::json!({"response": response})));
         frames
     }
 
@@ -1123,5 +1162,32 @@ mod tests {
         assert_eq!(frames[0].event.as_deref(), Some("message_start"));
         assert_eq!(frames[1].event.as_deref(), Some("message_delta"));
         assert_eq!(frames[2].event.as_deref(), Some("message_stop"));
+    }
+
+    #[test]
+    fn a_broken_stream_emits_the_protocol_error_frame() {
+        let chat = ChatStreamConverter::new("logical").fail("upstream went away");
+        assert!(chat[0].data.contains("\"type\":\"upstream_error\""));
+        assert!(chat[0].data.contains("upstream went away"));
+
+        let anthropic = AnthropicStreamConverter::new("logical").fail("upstream went away");
+        assert_eq!(anthropic[0].event.as_deref(), Some("error"));
+        assert!(anthropic[0].data.contains("\"type\":\"error\""));
+
+        let responses = ResponsesStreamConverter::new(
+            "logical",
+            crate::api::translate::ResponsesMeta::default(),
+        )
+        .fail("upstream went away");
+        assert!(
+            responses
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.failed"))
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|frame| frame.data.contains("\"status\":\"failed\""))
+        );
     }
 }

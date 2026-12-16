@@ -109,6 +109,13 @@ impl Checkin {
                 ..RoutineOutcome::default()
             });
         }
+        if !account.can_checkin() {
+            return Ok(RoutineOutcome {
+                ok: true,
+                message: "今日已签到，跳过".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
         let realm = account.realm_enum();
         let url = format!(
             "{}/v2/billing/meter/daily-checkin",
@@ -479,8 +486,7 @@ impl StreakButler {
             .map_or(&[][..], Vec::as_slice);
         let yesterday = chrono::Local::now()
             .checked_sub_days(chrono::Days::new(1))
-            .map(|day| day.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
+            .map_or_default(|day| day.format("%Y-%m-%d").to_string());
         let missed = cells.iter().any(|cell| {
             cell.get("date").and_then(Value::as_str) == Some(yesterday.as_str())
                 && cell.get("score").and_then(Value::as_u64) == Some(0)

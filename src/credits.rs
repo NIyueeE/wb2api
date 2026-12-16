@@ -297,13 +297,12 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
     let codes: Vec<String> = data
         .get("Packages")
         .and_then(serde_json::Value::as_array)
-        .map(|list| {
+        .map_or_default(|list| {
             list.iter()
                 .filter_map(|pkg| pkg.get("PackageCode").and_then(serde_json::Value::as_str))
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let mut packages: Vec<CreditPackage> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -762,8 +761,7 @@ fn iso_stamp(seconds: i64) -> String {
     Local
         .timestamp_opt(seconds, 0)
         .single()
-        .map(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_default()
+        .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 #[cfg(test)]
@@ -818,13 +816,11 @@ mod tests {
         let soon = Local
             .timestamp_opt(now_secs() + 20 * 86_400, 0)
             .single()
-            .map(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default();
+            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string());
         let far = Local
             .timestamp_opt(now_secs() + 8 * 365 * 86_400, 0)
             .single()
-            .map(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default();
+            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string());
         let parsed = package(&serde_json::json!({
             "PackageName": "免费包",
             "CycleEndTime": far,

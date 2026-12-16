@@ -147,6 +147,7 @@ impl Account {
         if account.enterprise_id.is_empty() {
             account.enterprise_id = jwt_enterprise_id(&account.access_token).unwrap_or_default();
         }
+        account.expires_at = normalize_expires_at(account.expires_at);
         if account.expires_at == 0 {
             account.expires_at = jwt_exp(&account.access_token).unwrap_or(0);
         }
@@ -365,6 +366,20 @@ impl Account {
             "ready": self.is_ready(),
             "unavailable_reason": self.unavailable_reason(),
         })
+    }
+}
+
+/// Normalises an upstream expiry onto Unix seconds.
+///
+/// The login and refresh answers carry `expiresAt` in milliseconds, while a
+/// credential exported by an older client may carry seconds. A value above the
+/// plausible-seconds ceiling is milliseconds; normalising here means every
+/// later comparison stays in one unit.
+pub(crate) fn normalize_expires_at(value: i64) -> i64 {
+    if value > 100_000_000_000 {
+        value / 1000
+    } else {
+        value
     }
 }
 
@@ -590,6 +605,15 @@ mod tests {
         assert!(!fresh.is_expired());
         assert!(!fresh.needs_refresh());
         assert!(fresh.is_ready());
+    }
+
+    #[test]
+    fn a_millisecond_expiry_is_stored_as_seconds() {
+        let account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "accessToken": "t",
+            "expiresAt": 1_800_000_000_000i64,
+        }));
+        assert_eq!(account.expires_at, 1_800_000_000);
     }
 
     #[test]

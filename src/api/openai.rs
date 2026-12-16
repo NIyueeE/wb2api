@@ -128,11 +128,38 @@ fn chat_frames(
         let uid = stream.account_uid.clone();
         let mut converter = super::stream::ChatStreamConverter::new(&model);
         let mut lines = stream.lines;
+        let mut failure = None;
+        let mut saw_done = false;
+        let mut saw_finish = false;
+        let mut reasoning = crate::upstream::sse::ReasoningNormalizer::default();
         while let Some(line) = lines.next().await {
-            let Ok(line) = line else { break };
-            let Some(chunk) = crate::upstream::sse::UpstreamChunk::parse(&line) else {
+            let chunk = match line {
+                Ok(line) => {
+                    if crate::upstream::sse::is_done_line(&line) {
+                        saw_done = true;
+                        break;
+                    }
+                    crate::upstream::sse::UpstreamChunk::parse(&line)
+                }
+                Err(err) => {
+                    failure = Some(err.to_string());
+                    None
+                }
+            };
+            let Some(mut chunk) = chunk else {
+                if failure.is_some() {
+                    break;
+                }
                 continue;
             };
+            if let Some(message) = chunk.error_message() {
+                failure = Some(message);
+                break;
+            }
+            if chunk.finish_reason().is_some() {
+                saw_finish = true;
+            }
+            reasoning.normalize(&mut chunk);
             for frame in converter.feed(&chunk) {
                 super::stats::note_frame(&stats, &model, &uid, &frame.data);
                 super::stats::note_quota(&quotas, &uid, &frame.data);
@@ -141,14 +168,24 @@ fn chat_frames(
                 }
             }
         }
-        for frame in converter.finish() {
+        if failure.is_none() && !saw_done && !saw_finish {
+            failure = Some("upstream stream ended without [DONE]".to_owned());
+        }
+        let failed = failure.is_some();
+        let frames = match failure {
+            Some(message) => converter.fail(&message),
+            None => converter.finish(),
+        };
+        for frame in frames {
             super::stats::note_frame(&stats, &model, &uid, &frame.data);
             super::stats::note_quota(&quotas, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }
         }
-        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        if !failed {
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        }
     });
     ReceiverStream::new(rx)
 }

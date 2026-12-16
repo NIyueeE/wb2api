@@ -201,7 +201,11 @@ impl AuthFlow {
             "domain": json_str(&data, "domain"),
             "accessToken": token,
             "refreshToken": json_str(&data, "refreshToken"),
-            "expiresAt": data.get("expiresAt").and_then(serde_json::Value::as_i64).unwrap_or(0),
+            "expiresAt": crate::account::normalize_expires_at(
+                data.get("expiresAt")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            ),
             "source": "oauth",
             "enabled": true,
         }));
@@ -290,11 +294,12 @@ impl AuthFlow {
         {
             rotated.clone_into(&mut account.refresh_token);
         }
-        account.expires_at = data
-            .get("expiresAt")
-            .and_then(serde_json::Value::as_i64)
-            .or_else(|| jwt_exp(&token))
-            .unwrap_or(0);
+        account.expires_at = crate::account::normalize_expires_at(
+            data.get("expiresAt")
+                .and_then(serde_json::Value::as_i64)
+                .or_else(|| jwt_exp(&token))
+                .unwrap_or(0),
+        );
         account.token_expired = false;
         account.note_success();
         Ok(())
@@ -312,8 +317,7 @@ impl AuthFlow {
     pub fn pending(&self) -> Vec<PendingLogin> {
         self.pending
             .lock()
-            .map(|pending| pending.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|pending| pending.values().cloned().collect())
     }
 }
 
