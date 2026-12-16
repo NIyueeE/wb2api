@@ -11,6 +11,11 @@ use crate::account::{Account, HeaderPurpose};
 use crate::error::Result;
 use crate::http::HttpClient;
 
+/// The endpoint that reports whether today's check-in is still open.
+const CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
+/// The endpoint that performs the check-in.
+const CHECKIN_PATH: &str = "/v2/billing/meter/daily-checkin";
+
 /// How the upstream classified a check-in answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckinState {
@@ -109,11 +114,41 @@ impl Checkin {
             });
         }
         let realm = account.realm_enum();
-        let url = format!(
-            "{}/v2/billing/meter/daily-checkin",
-            realm.billing_upstream()
-        );
         let headers = account.headers(HeaderPurpose::Billing);
+        // Ask first. An unknown answer or a closed activity must not send a
+        // check-in POST: that is how a reader turns "already done" into a
+        // duplicate action.
+        let status_url = format!("{}{CHECKIN_STATUS_PATH}", realm.billing_upstream());
+        let status = self
+            .client
+            .post_json(&status_url, &headers, Some(b"{}"))
+            .await?;
+        match checkin_activity(&status) {
+            CheckinActivity::Ready => {}
+            CheckinActivity::Already => {
+                account.last_checkin = today_string();
+                return Ok(RoutineOutcome {
+                    ok: true,
+                    message: "签到: 今日已签到".to_owned(),
+                    ..RoutineOutcome::default()
+                });
+            }
+            CheckinActivity::Unavailable => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: "签到: 活动未开放，跳过".to_owned(),
+                    ..RoutineOutcome::default()
+                });
+            }
+            CheckinActivity::Unknown => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: "签到状态查询失败，跳过".to_owned(),
+                    ..RoutineOutcome::default()
+                });
+            }
+        }
+        let url = format!("{}{CHECKIN_PATH}", realm.billing_upstream());
         let payload = self.client.post_json(&url, &headers, Some(b"{}")).await?;
         let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
         let message = payload
@@ -130,6 +165,45 @@ impl Checkin {
             message: format!("签到: {message}"),
             ..RoutineOutcome::default()
         })
+    }
+}
+
+/// What the status probe says about today's check-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckinActivity {
+    /// The activity is open and today's check-in has not happened.
+    Ready,
+    /// Today's check-in is already recorded.
+    Already,
+    /// The activity is not open.
+    Unavailable,
+    /// The answer was missing or not the strict shape the API documents.
+    Unknown,
+}
+
+/// Reads the strict `active` / `today_checked_in` pair.
+///
+/// `code` must be zero, both fields must be JSON booleans, and a closed
+/// activity is not the same thing as an unchecked one. The reference makes the
+/// same distinction; treating an unknown answer as "not checked" would send a
+/// duplicate check-in.
+fn checkin_activity(payload: &Value) -> CheckinActivity {
+    if payload.get("code").and_then(Value::as_i64) != Some(0) {
+        return CheckinActivity::Unknown;
+    }
+    let Some(data) = payload.get("data").and_then(Value::as_object) else {
+        return CheckinActivity::Unknown;
+    };
+    let Some(active) = data.get("active").and_then(Value::as_bool) else {
+        return CheckinActivity::Unknown;
+    };
+    let Some(checked) = data.get("today_checked_in").and_then(Value::as_bool) else {
+        return CheckinActivity::Unknown;
+    };
+    match (active, checked) {
+        (_, true) => CheckinActivity::Already,
+        (true, false) => CheckinActivity::Ready,
+        (false, false) => CheckinActivity::Unavailable,
     }
 }
 
@@ -685,5 +759,38 @@ mod tests {
         assert!(CheckinState::Already.counts());
         assert!(!CheckinState::Pending.counts());
         assert!(!CheckinState::Failed.counts());
+    }
+
+    #[test]
+    fn checkin_status_requires_the_strict_boolean_pair() {
+        let status = |body: &str| {
+            checkin_activity(
+                &serde_json::from_str::<Value>(body).unwrap_or_else(|err| panic!("{err}")),
+            )
+        };
+        assert_eq!(
+            status(r#"{"code":0,"data":{"active":true,"today_checked_in":false}}"#),
+            CheckinActivity::Ready
+        );
+        assert_eq!(
+            status(r#"{"code":0,"data":{"active":true,"today_checked_in":true}}"#),
+            CheckinActivity::Already
+        );
+        assert_eq!(
+            status(r#"{"code":0,"data":{"active":false,"today_checked_in":false}}"#),
+            CheckinActivity::Unavailable
+        );
+        assert_eq!(
+            status(r#"{"code":1,"data":{"active":true,"today_checked_in":false}}"#),
+            CheckinActivity::Unknown
+        );
+        assert_eq!(
+            status(r#"{"code":0,"data":{"active":true,"today_checked_in":"false"}}"#),
+            CheckinActivity::Unknown
+        );
+        assert_eq!(
+            status(r#"{"code":0,"data":{"active":false,"today_checked_in":true}}"#),
+            CheckinActivity::Already
+        );
     }
 }

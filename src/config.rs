@@ -48,8 +48,8 @@ pub struct Settings {
     pub accounts_dir: PathBuf,
     /// Accepted bearer tokens; empty means "no key required".
     pub api_keys: Vec<String>,
-    /// Accepted bearer tokens on the admin routes; empty falls back to
-    /// [`Settings::api_keys`].
+    /// Accepted bearer tokens on the admin routes; empty means only a session
+    /// can open them.
     pub admin_keys: Vec<String>,
     /// The origins a browser page may call the gateway from; empty means "same
     /// origin only", which is what a gateway with no panel is.
@@ -99,13 +99,21 @@ impl Default for Settings {
 impl Settings {
     /// Reads the environment on top of the defaults.
     ///
-    /// `accounts_dir` is resolved first because `config.json` lives inside it;
-    /// a file that cannot be parsed is reported and then ignored, so a typo
-    /// degrades to defaults rather than refusing to start.
+    /// `accounts_dir` is resolved first because `config.json` lives inside it.
     #[must_use]
     pub fn from_env() -> Self {
         let accounts_dir = std::env::var_os("WB_ACCOUNTS_DIR")
             .map_or_else(|| PathBuf::from("accounts"), PathBuf::from);
+        Self::from_env_with_accounts_dir(accounts_dir)
+    }
+
+    /// Reads the environment and the `config.json` from an explicit directory.
+    ///
+    /// The command line can choose the accounts directory before this runs, so
+    /// the file that is loaded and the directory that later stores credentials
+    /// are always the same one.
+    #[must_use]
+    pub fn from_env_with_accounts_dir(accounts_dir: PathBuf) -> Self {
         let mut settings = Self {
             accounts_dir,
             ..Self::default()
@@ -154,9 +162,6 @@ impl Settings {
         }
         if let Some(value) = env_u16("WB_PORT") {
             self.port = value;
-        }
-        if let Some(dir) = std::env::var_os("WB_ACCOUNTS_DIR") {
-            self.accounts_dir = PathBuf::from(dir);
         }
         if let Some(value) = env_string("WB_API_KEYS") {
             self.api_keys = value
@@ -435,6 +440,18 @@ mod tests {
         // `WB_ADMIN_KEYS` is not set in the test environment, so the fallback
         // holds: an unset variable must not look like an empty key list.
         assert_eq!(settings.admin_keys.len(), 0);
+    }
+
+    #[test]
+    fn an_explicit_accounts_dir_reads_its_config_file() {
+        let dir = std::env::temp_dir().join(format!("wb2api-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(dir.join("config.json"), r#"{"session_ttl_secs":12345}"#)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let settings = Settings::from_env_with_accounts_dir(dir.clone());
+        assert_eq!(settings.session_ttl, Duration::from_secs(12345));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

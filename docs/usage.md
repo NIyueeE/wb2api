@@ -411,9 +411,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 An entry is an exact model id or a prefix ending in `*`, so `glm-5*` covers the
 family without naming every member. `GET` reads the list back, `DELETE` clears it
-and advertises everything again. The list survives a restart through
-`config.json`'s `advertised_models` key, and `WB_MODELS` sets it from the
-environment — which wins, as the environment always does.
+and advertises everything again. This route changes the running process only;
+a restart reloads `advertised_models` from `config.json` or `WB_MODELS`. The
+environment value wins at startup.
 
 Two things are worth knowing. A list that matches nothing advertises **nothing**,
 so a typo shows an empty picker rather than silently showing everything. And this
@@ -905,6 +905,10 @@ task never stops the rest of the cycle.
 The daily check-in exists only in the China region, and it runs against the
 billing host rather than the conversation host. `WB_CN_BILLING_UPSTREAM` can
 pin that host, so the routine can also be exercised against a local stub.
+Before posting `daily-checkin`, it asks `checkin-activity-status`. It posts only
+when `code` is zero, `data.active` is true and `data.today_checked_in` is
+literally false. A missing field, a closed activity or an already-checked day
+skips the POST instead of repeating the action.
 
 ## Read the log
 

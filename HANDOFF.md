@@ -36,6 +36,12 @@ something the next session needs to know.
   the release archive list and the structure docs say MIT. The separate
   `LICENSE-MIT` and `LICENSE-APACHE` files were removed; dependency licenses are
   unaffected.
+- **The follow-up consistency pass** fixed the `--accounts-dir` configuration
+  lookup, stopped request-level 4xx responses from parking healthy accounts,
+  surfaced HTTP 200 business failures, validated credit envelopes and kept the
+  tokens a credit refresh rotates, added the check-in status precheck, and made
+  account/password writes atomic with mode `0600`. Tests: 364 unit + 85 router +
+  5 CLI.
 - **The core feature groups are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
@@ -71,10 +77,11 @@ something the next session needs to know.
 
 ## Decisions worth knowing
 
-- **`ChatChannel` is the only vendor seam.** The API layer holds
-  `Arc<dyn ChatChannel>` and never names a concrete exit, so a second vendor is a
-  new implementation. The trait method returns a boxed future rather than
-  `async fn`, because the request lives inside an axum handler and needs `Send`.
+- **`ChatChannel` is the channel seam.** The API layer holds
+  `Arc<dyn ChatChannel>` and never names a concrete exit. `WorkBuddy` is the
+  only production implementation; tests inject stub channels. The trait method
+  returns a boxed future rather than `async fn`, because the request lives
+  inside an axum handler and needs `Send`.
 - **One pool shared by the API layer and the channel.** `api::AppState::new`
   builds its own; `with_pool` takes an existing one. `serve` uses `with_pool` —
   two pools over the same directory would each keep their own selection state and
@@ -407,7 +414,7 @@ upstream:
 - **The local checks are green on the current tree.** `just check` ran the
   pre-commit and pre-push chains: `cargo fmt`, secret scan, docs gate, `cargo
   machete`, strict clippy, `cargo audit`, `cargo deny check` and the test suite.
-  Tests: **356 unit + 85 router + 5 CLI**, all passing.
+  Tests: **364 unit + 85 router + 5 CLI**, all passing.
 - **The WorkBuddy hardening pass borrowed from
   `hawklithm/workbuddy2api`** (cloned under the git-ignored `reference/`):
   merged browser/CLI chat headers, response-header-only timeout, in-stream

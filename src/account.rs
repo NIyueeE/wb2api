@@ -479,10 +479,9 @@ fn make_jwt(claims: &serde_json::Value) -> String {
 ///
 /// Returns an error when the directory or the file cannot be written.
 pub fn save_to(account: &mut Account, dir: &Path) -> Result<PathBuf, std::io::Error> {
-    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.json", safe_name(&account.uid)));
     let text = serde_json::to_string_pretty(&account.to_json()).unwrap_or_default();
-    std::fs::write(&path, text)?;
+    crate::storage::write_atomic(&path, text.as_bytes())?;
     account.path = Some(path.clone());
     Ok(path)
 }

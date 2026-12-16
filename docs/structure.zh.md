@@ -12,6 +12,7 @@
 | `src/identity.rs` | 桌面端 / VSCode / CLI 三套出站头族 |
 | `src/account.rs` | 凭证模型、JWT 声明、出站头集 |
 | `src/store.rs` | `accounts/` 下每个账号一个 JSON 文件 |
+| `src/storage.rs` | 凭证与口令文件的原子写入，权限仅属主 |
 | `src/pool.rs` | 选择、冷却与在飞名额 |
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |

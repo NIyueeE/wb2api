@@ -271,7 +271,15 @@ async fn fetch_once(account: &Account, client: &HttpClient) -> Result<Credits> {
         match enterprise(account, client).await {
             Ok(credits) => Ok(credits),
             Err(err) if is_auth_failure(&err) => Err(err),
-            Err(_) => personal(account, client).await,
+            Err(err) => match personal(account, client).await {
+                // The personal endpoint answers 0/0 for an enterprise account.
+                // Only accept it as a fallback when it actually returned a
+                // package; an empty personal answer must not replace the
+                // enterprise error with a made-up zero balance.
+                Ok(credits) if !credits.packages.is_empty() => Ok(credits),
+                Ok(_) => Err(err),
+                Err(personal_err) => Err(personal_err),
+            },
         }
     }
 }
@@ -282,14 +290,7 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
     let mut headers = account.headers(crate::account::HeaderPurpose::Billing);
     headers.push(("X-Client-Platform".to_owned(), "web".to_owned()));
 
-    let summary = client
-        .post_json(
-            &format!("{base}{RESOURCE_SUMMARY_PATH}"),
-            &headers,
-            Some(b"{}"),
-        )
-        .await?;
-    let data = summary.get("data").cloned().unwrap_or_default();
+    let data = credit_summary(base, &headers, client).await?;
     let is_paid_user = data
         .get("IsPaidUser")
         .and_then(serde_json::Value::as_bool)
@@ -330,6 +331,9 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
                 // still a usable balance.
                 continue;
             };
+            if check_envelope(&answer).is_err() {
+                continue;
+            }
             let accounts = answer
                 .get("data")
                 .and_then(|d| d.get("Accounts"))
@@ -386,6 +390,30 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
     Ok(Credits::from_packages(packages, is_paid_user))
 }
 
+/// Reads and validates the credit summary's `data` object.
+async fn credit_summary(
+    base: &str,
+    headers: &[(String, String)],
+    client: &HttpClient,
+) -> Result<Value> {
+    let summary = client
+        .post_json(
+            &format!("{base}{RESOURCE_SUMMARY_PATH}"),
+            headers,
+            Some(b"{}"),
+        )
+        .await?;
+    check_envelope(&summary)?;
+    summary
+        .get("data")
+        .filter(|data| data.is_object())
+        .cloned()
+        .ok_or_else(|| Error::Upstream {
+            status: 200,
+            detail: "credit summary had no data object".to_owned(),
+        })
+}
+
 /// The enterprise credit path: one usage call, synthesised into one package.
 ///
 /// The upstream answers with four fields and no package list. The cycle end is
@@ -409,6 +437,13 @@ async fn enterprise(account: &Account, client: &HttpClient) -> Result<Credits> {
     let answer = client
         .post_json(&format!("{base}{path}"), &headers, Some(b"{}"))
         .await?;
+    check_envelope(&answer)?;
+    if !answer.get("data").is_some_and(Value::is_object) {
+        return Err(Error::Upstream {
+            status: 200,
+            detail: "enterprise credit answer had no data object".to_owned(),
+        });
+    }
     let data = answer.get("data").cloned().unwrap_or_default();
     let used = round2(number(data.get("credit")));
     let size = round2(number(data.get("limitNum")));
@@ -441,6 +476,31 @@ async fn enterprise(account: &Account, client: &HttpClient) -> Result<Credits> {
     let mut credits = Credits::from_packages(vec![package], false);
     credits.enterprise = true;
     Ok(credits)
+}
+
+/// Rejects a 2xx credit answer whose business envelope says it failed.
+///
+/// A billing endpoint can return HTTP 200 with `code` 403 or `ok: false`. The
+/// payload then has no usable data, and reading it as zero would replace a good
+/// snapshot with an invented empty balance.
+fn check_envelope(payload: &Value) -> Result<()> {
+    let code = payload.get("code").and_then(Value::as_i64).or_else(|| {
+        payload
+            .get("data")
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_i64)
+    });
+    let refused = matches!(payload.get("ok").and_then(Value::as_bool), Some(false))
+        || matches!(payload.get("success").and_then(Value::as_bool), Some(false))
+        || code.is_some_and(|code| code != 0 && code != 200);
+    if !refused {
+        return Ok(());
+    }
+    let detail = payload.to_string();
+    Err(Error::Upstream {
+        status: 200,
+        detail: detail.chars().take(600).collect(),
+    })
 }
 
 /// Parses one upstream package entry.
@@ -1032,5 +1092,15 @@ mod tests {
             epoch_text(Some(&serde_json::json!(seconds))).map(|t| t.len()),
             Some(19)
         );
+    }
+
+    #[test]
+    fn a_refused_envelope_is_an_error_not_a_zero_balance() {
+        assert!(check_envelope(&serde_json::json!({"code": 0})).is_ok());
+        assert!(check_envelope(&serde_json::json!({"code": 200})).is_ok());
+        assert!(check_envelope(&serde_json::json!({"code": 403})).is_err());
+        assert!(check_envelope(&serde_json::json!({"ok": false})).is_err());
+        assert!(check_envelope(&serde_json::json!({"success": false})).is_err());
+        assert!(check_envelope(&serde_json::json!({"data": {"code": 403}})).is_err());
     }
 }

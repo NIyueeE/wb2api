@@ -51,8 +51,7 @@ fn main() {
     let log_ring = wb2api::observe::LogRing::new();
     init_tracing(&log_ring);
     let cli = Cli::parse();
-    let mut settings = Settings::from_env();
-    settings.accounts_dir = cli.accounts_dir;
+    let settings = Settings::from_env_with_accounts_dir(cli.accounts_dir);
     // The China conversation base is a process-wide setting: every request that
     // talks to the upstream has to see the same host, or a login would land on
     // one host and a chat request on another.

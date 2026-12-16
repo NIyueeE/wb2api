@@ -39,6 +39,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The accounts directory selected by `--accounts-dir` now loads its
+  `config.json`.** Configuration was previously read from the environment or
+  default directory before the command-line directory replaced it.
+- **A request-level 4xx no longer parks healthy accounts.** A 400, 404, 413 or
+  422 is returned to the caller instead of being retried across four accounts
+  and cooling each one for a minute. Authentication, permission, timeout and
+  rate-limit statuses keep the failover path.
+- **HTTP 200 business failures are reported as errors.** A stream event with a
+  non-zero top-level `code` is no longer treated as an empty successful reply.
+  The credit summary and package calls also reject failed envelopes, and a
+  credit refresh now stores any token it rotated. A failed enterprise lookup
+  cannot overwrite a real balance with an empty personal fallback.
+- **The check-in routine checks the activity status before posting.** It only
+  posts when `code` is zero, `active` is true and `today_checked_in` is strictly
+  false. Unknown or closed activity and an already-checked day skip the POST.
+- **Account and password files are written atomically.** The new file is created
+  as mode `0600` on Unix and renamed into place; a login that returns no account
+  id is refused instead of writing an empty account.
 - **Stream failures are reported instead of completed.** An in-stream error
   event, a broken transport read, or an upstream that ends without `[DONE]` and
   a finish reason now produces the protocol's error frame; a non-streaming
@@ -66,8 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Project skeleton derived from
   [`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template):
   strict `[lints]`, layered git hooks, bilingual docs and CI/CD.
-- The domain layer: `realm` (the two upstream regions and their endpoints, with
-  an operator-pinnable China conversation base), `identity` (the desktop /
+- The domain layer: `realm` (the China upstream endpoints, with
+  operator-pinnable conversation and billing bases), `identity` (the desktop /
   `VSCode` / `CLI` outbound header families, including the conversation-id
   derivation and trace headers), `account` (the credential model, JWT claim
   reading without verification, and the chat / billing header sets), `store`
@@ -79,8 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `auth`: the device-code login flow and access-token refresh, headless by
   design — the URL is handed to the caller and the state is polled, with no
   local redirect server.
-- `upstream`: the chat channel behind a `ChatChannel` trait, so a second vendor
-  is a new implementation rather than a change to every route. The `WorkBuddy`
+- `upstream`: the chat channel behind a `ChatChannel` trait, so a test or
+  replacement channel does not require changes to every route. The `WorkBuddy`
   side builds the outbound body (role normalisation, fingerprint neutralisation,
   empty-part guard, forced `stream` with usage), leases an account from the pool,
   retries across accounts, and refreshes once on a 401 before rotating away.

@@ -383,9 +383,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 ```
 
 条目是一个精确的模型 id，或者一个以 `*` 结尾的前缀，所以 `glm-5*` 覆盖整个家族，
-不必逐个点名。`GET` 读回这份列表，`DELETE` 清空它、重新显示全部。列表通过
-`config.json` 的 `advertised_models` 键跨重启保留，而 `WB_MODELS` 从环境变量设它
-——环境变量赢，环境变量总是赢。
+不必逐个点名。`GET` 读回这份列表，`DELETE` 清空它、重新显示全部。这个路由只改
+当前进程；重启后会重新读取 `config.json` 的 `advertised_models` 或 `WB_MODELS`。
+启动时环境变量优先。
 
 两件事值得知道。一个什么都没匹配上的列表会显示**空**，所以打错字表现出来的是空的
 选择器，而不是悄悄显示全部。而且这是一个*显示*过滤器：没被显示的模型仍然答得出
@@ -808,6 +808,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 每日签到只存在于国内区域，而且它跑在计费主机上而不是对话主机上。
 `WB_CN_BILLING_UPSTREAM` 可以固定这个主机，所以这个例行也能对着本地桩上游跑。
+发 `daily-checkin` 之前它会先问 `checkin-activity-status`：只有 `code` 为 0、
+`data.active` 为 true、`data.today_checked_in` 严格为 false 时才发签到请求。
+字段缺失、活动未开放或今天已经签过都会跳过 POST，避免重复动作。
 
 ## 读日志
 

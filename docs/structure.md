@@ -12,6 +12,7 @@
 | `src/identity.rs` | the desktop / VSCode / CLI outbound header families |
 | `src/account.rs` | the credential model, JWT claims, header sets |
 | `src/store.rs` | one JSON file per account under `accounts/` |
+| `src/storage.rs` | atomic owner-only writes for credential and password files |
 | `src/pool.rs` | selection, cooldowns and in-flight slots |
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |

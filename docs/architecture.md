@@ -42,13 +42,14 @@ into what the client asked for.
 | `identity` | the desktop / VSCode / CLI outbound header families |
 | `account` | the credential model, JWT claim reading, header sets |
 | `store` | one JSON file per account under `accounts/` |
+| `storage` | atomic owner-only writes for credential and password files |
 | `pool` | priority-band selection, cooldowns and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
 | `credits` | the credit balance, its packages and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
-| `catalog` | the model catalogue behind `GET /v1/models`, cached per region |
+| `catalog` | the model catalogue behind `GET /v1/models`, cached with a TTL |
 | `upstream` | the chat channel: body building, failover, SSE folding |
 | `api` | the router, the shared state, the client-facing error mapping |
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
@@ -289,12 +290,18 @@ warning rather than stopping the gateway, and the directory itself is
 git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
+Account and password files are written through a temporary file in the same
+directory and renamed into place. On Unix the new file is created with mode
+`0600`. The files hold tokens in plaintext; directory permissions and the host
+are the protection, not encryption.
+
 ## Failure policy
 
 | Situation | Reported as |
 |-----------|-------------|
 | No account can serve the region | `503` / Anthropic `overloaded_error`, naming the reason per account |
 | Upstream answers non-success | the upstream's own status, with the body trimmed to 600 characters |
+| Upstream answers a request error such as 400, 404, 413 or 422 | returned to the client; the account is not parked or rotated |
 | A `401` | the token is refreshed once and the same account retried, before rotating away |
 | The host has no network path | `503` with a "check this machine's network" message, and the account is **not** parked |
 | Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` |

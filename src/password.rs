@@ -210,10 +210,9 @@ impl PasswordRecord {
     /// Returns an error when the directory cannot be created or the file cannot
     /// be written.
     pub fn save(&self, accounts_dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(accounts_dir)?;
         let text = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
-        std::fs::write(Self::path(accounts_dir), text)
+        crate::storage::write_atomic(&Self::path(accounts_dir), text.as_bytes())
     }
 
     /// Loads the record, minting and persisting a bootstrap password when there

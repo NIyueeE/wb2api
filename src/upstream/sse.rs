@@ -185,16 +185,35 @@ impl UpstreamChunk {
     /// answer had completed.
     #[must_use]
     pub fn error_message(&self) -> Option<String> {
-        let error = self.value.get("error")?;
-        if error.is_null() {
+        if let Some(error) = self.value.get("error") {
+            if error.is_null() {
+                return None;
+            }
+            return Some(
+                error
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(|| error.to_string(), str::to_owned),
+            );
+        }
+        // Some upstream failures arrive as HTTP 200 with a business envelope
+        // instead of the OpenAI-shaped `error` key. A non-zero top-level code
+        // is an error even though the transport succeeded.
+        let code = self.value.get("code").and_then(serde_json::Value::as_i64)?;
+        if code == 0 {
             return None;
         }
-        Some(
-            error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .map_or_else(|| error.to_string(), str::to_owned),
-        )
+        let message = self
+            .value
+            .get("msg")
+            .or_else(|| self.value.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        Some(if message.is_empty() {
+            format!("upstream code {code}")
+        } else {
+            format!("upstream code {code}: {message}")
+        })
     }
 }
 
@@ -567,6 +586,20 @@ mod tests {
         let ordinary = UpstreamChunk::parse("data: {\"choices\":[]}")
             .unwrap_or_else(|| panic!("a valid chunk"));
         assert_eq!(ordinary.error_message(), None);
+    }
+
+    #[test]
+    fn a_nonzero_business_code_is_an_error_even_without_an_error_key() {
+        let line = "data: {\"code\":6004,\"msg\":\"超出频率限制\"}";
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        assert!(
+            chunk
+                .error_message()
+                .is_some_and(|message| message.contains("6004") && message.contains("超出频率限制"))
+        );
+        let success = UpstreamChunk::parse("data: {\"code\":0,\"msg\":\"ok\",\"choices\":[]}")
+            .unwrap_or_else(|| panic!("a valid chunk"));
+        assert_eq!(success.error_message(), None);
     }
 
     #[test]

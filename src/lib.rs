@@ -59,6 +59,7 @@ pub mod realm;
 pub mod scheduler;
 pub mod session;
 pub mod stats;
+mod storage;
 pub mod store;
 pub mod throttle;
 pub mod upstream;

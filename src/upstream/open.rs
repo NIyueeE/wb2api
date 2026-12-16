@@ -117,9 +117,10 @@ pub type ChannelFuture<'a> =
 
 /// One upstream exit.
 ///
-/// The API layer depends on this trait and nothing else, so adding a vendor is a
-/// new implementation rather than a change to every route. The trait is object
-/// safe, so the router can hold an `Arc<dyn ChatChannel>`.
+/// The API layer depends on this trait and nothing else, so a test or
+/// replacement channel is a new implementation rather than a change to every
+/// route. The trait is object safe, so the router can hold an
+/// `Arc<dyn ChatChannel>`.
 pub trait ChatChannel: Send + Sync + std::fmt::Debug {
     /// Opens a chat request against this channel.
     ///
@@ -369,7 +370,7 @@ impl WorkBuddyChannel {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if (200..300).contains(&status) {
-                        self.pool.update(&uid, Account::note_success)?;
+                        self.note_success(&uid);
                         // A success is the upstream saying the limit is gone.
                         self.throttles.clear(&uid, &model);
                         return Ok(open_stream(response, &uid, realm, &model));
@@ -392,7 +393,7 @@ impl WorkBuddyChannel {
                             .refresh_and_retry(&account, request, realm, &model, &turn_request_id)
                             .await
                     {
-                        self.pool.update(&uid, Account::note_success)?;
+                        self.note_success(&uid);
                         return Ok(open_stream(retry, &uid, realm, &model));
                     }
                     if status == 429 {
@@ -423,16 +424,21 @@ impl WorkBuddyChannel {
                         });
                         continue;
                     }
-                    self.pool.update(&uid, |stored| {
-                        stored.note_failure(&err.to_string(), FAILURE_COOLDOWN);
-                    })?;
+                    // A malformed request, an unknown model, or an oversized
+                    // body is the caller's problem. Rotating to another account
+                    // would spend more requests to get the same refusal and
+                    // would park healthy credentials for 60 seconds each.
+                    if is_request_error(status) {
+                        return Err(err);
+                    }
+                    let detail = err.to_string();
+                    self.note_failure(&uid, &detail);
                     last_error = Some(err);
                 }
                 Err(err) => {
                     tracing::debug!("attempt {attempt}: {uid} failed: {err}");
-                    self.pool.update(&uid, |stored| {
-                        stored.note_failure(&err.to_string(), FAILURE_COOLDOWN);
-                    })?;
+                    let detail = err.to_string();
+                    self.note_failure(&uid, &detail);
                     last_error = Some(err);
                 }
             }
@@ -466,11 +472,14 @@ impl WorkBuddyChannel {
         if !refreshed_ok {
             return None;
         }
-        self.pool
-            .update(&refreshed.uid, |stored| {
-                *stored = refreshed.clone();
-            })
-            .ok()?;
+        if let Err(err) = self.pool.update(&refreshed.uid, |stored| {
+            *stored = refreshed.clone();
+        }) {
+            tracing::warn!(
+                "cannot persist the refreshed token of {}: {err}",
+                refreshed.uid
+            );
+        }
         let response = self
             .attempt(&refreshed, request, realm, model, turn_request_id)
             .await
@@ -479,6 +488,31 @@ impl WorkBuddyChannel {
             .contains(&response.status().as_u16())
             .then_some(response)
     }
+
+    /// Records a successful attempt without making the client pay for a disk error.
+    fn note_success(&self, uid: &str) {
+        if let Err(err) = self.pool.update(uid, Account::note_success) {
+            tracing::warn!("cannot persist the success state of {uid}: {err}");
+        }
+    }
+
+    /// Parks a failed account, logging instead of failing the request on I/O.
+    fn note_failure(&self, uid: &str, detail: &str) {
+        if let Err(err) = self.pool.update(uid, |stored| {
+            stored.note_failure(detail, FAILURE_COOLDOWN);
+        }) {
+            tracing::warn!("cannot persist the failure state of {uid}: {err}");
+        }
+    }
+}
+
+/// Whether a status describes the request rather than the account.
+///
+/// Authentication, permission, timeout and rate-limit statuses stay on the
+/// failover path: an expired token or a restricted account can be recovered by
+/// another credential. The remaining 4xx statuses describe the call itself.
+fn is_request_error(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 408 | 429)
 }
 
 impl ChatChannel for WorkBuddyChannel {
@@ -590,6 +624,19 @@ mod tests {
         let err = Error::LocalNetwork("connection refused".to_owned());
         assert_eq!(err.status_code(), 503);
         assert_eq!(err.anthropic_type(), "api_error");
+    }
+
+    #[test]
+    fn client_request_errors_do_not_park_accounts() {
+        for status in [400, 404, 405, 413, 415, 422] {
+            assert!(is_request_error(status), "{status} is a request error");
+        }
+        for status in [200, 401, 403, 408, 429, 500, 503] {
+            assert!(
+                !is_request_error(status),
+                "{status} stays on the failover path"
+            );
+        }
     }
 
     #[test]

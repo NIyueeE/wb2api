@@ -121,7 +121,9 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         }
         match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
             Ok(snapshot) => {
+                let updated = account.clone();
                 if let Err(err) = state.pool.update(&account.uid, |stored| {
+                    copy_credentials(stored, &updated);
                     stored.credits = Some(snapshot.clone());
                 }) {
                     tracing::warn!("cannot persist the credits of {}: {err}", account.uid);
@@ -130,7 +132,9 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
             }
             Err(err) => {
                 tracing::debug!("the credit refresh failed for {}: {err}", account.uid);
+                let failed_account = account.clone();
                 let _ = state.pool.update(&account.uid, |stored| {
+                    copy_credentials(stored, &failed_account);
                     stored.last_error = err.to_string();
                 });
                 failed += 1;
@@ -174,13 +178,20 @@ pub async fn detail(
                 // The local copy is updated as well as the pool: the answer
                 // below reads the account it just refreshed, not the stored one.
                 account.credits = Some(snapshot.clone());
+                let updated = account.clone();
                 if let Err(err) = state.pool.update(&uid, |stored| {
+                    copy_credentials(stored, &updated);
                     stored.credits = Some(snapshot);
                 }) {
                     tracing::warn!("cannot persist the credits of {uid}: {err}");
                 }
             }
             Err(err) => {
+                let failed = account.clone();
+                let _ = state.pool.update(&uid, |stored| {
+                    copy_credentials(stored, &failed);
+                    stored.last_error = err.to_string();
+                });
                 return Json(serde_json::json!({
                     "ok": false,
                     "uid": uid,
@@ -228,4 +239,38 @@ fn list(pool: &AccountPool) -> Result<Vec<Account>> {
 /// One account by uid.
 fn find(pool: &AccountPool, uid: &str) -> Option<Account> {
     pool.store().ok()?.get(uid).cloned()
+}
+
+/// Copies the credential fields a refresh may have changed.
+///
+/// A credit request can refresh an expired token on its way through. Saving
+/// only the balance would throw that rotated token pair away and leave the
+/// account holding the refresh token the upstream just consumed.
+fn copy_credentials(stored: &mut Account, source: &Account) {
+    stored.access_token.clone_from(&source.access_token);
+    stored.refresh_token.clone_from(&source.refresh_token);
+    stored.expires_at = source.expires_at;
+    stored.token_expired = source.token_expired;
+    stored.cooldown_until = source.cooldown_until;
+    stored.last_error.clone_from(&source.last_error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_credit_refresh_persists_the_rotated_tokens() {
+        let mut stored = Account::from_json(&serde_json::json!({
+            "uid": "u1", "accessToken": "old", "refreshToken": "old-refresh",
+        }));
+        let source = Account::from_json(&serde_json::json!({
+            "uid": "u1", "accessToken": "new", "refreshToken": "new-refresh",
+            "expiresAt": 1_800_000_000,
+        }));
+        copy_credentials(&mut stored, &source);
+        assert_eq!(stored.access_token, "new");
+        assert_eq!(stored.refresh_token, "new-refresh");
+        assert_eq!(stored.expires_at, 1_800_000_000);
+    }
 }

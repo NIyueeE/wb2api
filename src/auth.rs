@@ -190,6 +190,12 @@ impl AuthFlow {
         } else {
             uid
         };
+        if uid.is_empty() {
+            self.cancel(state);
+            return Ok(LoginStatus::Failed(
+                "the login returned no account id".to_owned(),
+            ));
+        }
         let label = nickname
             .clone()
             .unwrap_or_else(|| uid.chars().take(8).collect::<String>());
