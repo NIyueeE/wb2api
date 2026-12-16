@@ -970,7 +970,11 @@ curl -s -H 'Authorization: Bearer <token>' \
 时间）计数。成长例程白天照常处理普通任务；如果窗口关闭时只剩夜间任务，就报告为
 `deferred`，账号在当天 23:00 的窗口重新到期（23:00–23:30 是当天最后一次机会）。
 如果成长任务有未领取或未完成的工作，就报告为 `failed` 并按正常退避重试。
-deferred 不算失败。
+deferred 不算失败。官方的
+[WorkBuddy 夜猫子计划页面](https://cloud.tencent.com/act/pro/workbuddy) 把时段写成
+23:00–次日 08:00、使用 GLM-5.2 新建对话；成长计划任务卡（`/profile/growth-center`）
+写的是“夜间23点-次日8点，新建对话并成功使用「GLM-5.2」，每天1次，累计3天”。把
+23:00–23:30 当作同一个北京日的最后一次机会，就是按这句“每天1次”的规则来的。
 
 `WB_WELFARE_ENABLED=false` 或 `PATCH /admin/settings {"welfareEnabled":false}`
 会立即暂停福利循环，不碰 API；面板保存这个选择。当天重新开启后会从已保存的进度

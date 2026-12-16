@@ -1109,7 +1109,12 @@ ordinary tasks during the day; when only night-only work remains outside that
 window, the routine is reported as `deferred` and the account becomes due again
 at the next 23:00 opening (with the 23:00–23:30 fallback on the same day). A
 growth routine that leaves work unclaimed or unfinished is reported as `failed`
-and retried with the normal backoff. Deferred is not a failure.
+and retried with the normal backoff. Deferred is not a failure. The official
+[WorkBuddy night-plan page](https://cloud.tencent.com/act/pro/workbuddy)
+describes the window as 23:00–next day 08:00 for new conversations on GLM-5.2,
+and the growth task card at `/profile/growth-center` states “夜间23点-次日8点，
+新建对话并成功使用「GLM-5.2」，每天1次，累计3天”; treating 23:00–23:30 as the
+same Beijing day's last chance follows that daily wording.
 
 `WB_WELFARE_ENABLED=false` or `PATCH /admin/settings {"welfareEnabled":false}`
 pauses the loop immediately without touching the API; the panel saves that

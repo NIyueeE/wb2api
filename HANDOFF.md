@@ -567,13 +567,6 @@ Residual differences are listed under Open threads rather than hidden.
   questions (same-origin hosting, an explicit open-API switch, admin-key
   management, key lifecycle, password recovery) are listed there for the next
   discussion. Do not start frontend code until those are settled.
-- **The 23:00–24:00 fallback for `black_cat` is reasoned, not live-observed.**
-  The due scheduler treats 23:00–23:30 on the same Beijing day as a second
-  opening for a growth routine whose night-only work was deferred in the
-  morning. The 23:00–08:00 window itself is documented and tested; whether an
-  event reported at 23:0x counts for that same day rather than the next one
-  should be confirmed once on a live account. If it does not, drop the evening
-  fallback while keeping the 00:05–07:55 window.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
 - **Mini-program growth tasks are not implemented.** The live account exposed
@@ -903,6 +896,17 @@ upstream:
   **zero** additional stub requests and left the progress unchanged.
 - **No real account, model or welfare call was used in this validation.** The
   temporary account, stub and logs were removed; the servers were stopped. The
-  23:00–24:00 `black_cat` fallback remains a reasoned policy (see Open threads),
-  not a live-observed upstream fact.
-
+  official `black_cat` rule was checked separately (below); no 23:xx count was
+  observed on a live account.
+- **The official rule check confirmed the `black_cat` window and daily count.**
+  The official [WorkBuddy night-plan page](https://cloud.tencent.com/act/pro/workbuddy)
+  describes the discount window as 23:00–next day 08:00 for a new conversation
+  on GLM-5.2; the official growth task card at
+  [workbuddy.cn/profile/growth-center](https://www.workbuddy.cn/profile/growth-center)
+  reads “夜间23点-次日8点，新建对话并成功使用「GLM-5.2」，每天1次，累计3天”.
+  That supports keeping the 23:00–23:30 same-day fallback for a day whose
+  night task was missed earlier. The task centre redirects to login without a
+  session, and our live account's `/v2/activity/growth/tasks` currently returned
+  four other tasks without `black_cat`, so no direct 23:xx count was observed;
+  the public rule wording is the basis. If upstream ever rejects a 23:0x report,
+  drop only the evening fallback and keep the 00:05–07:55 window.
