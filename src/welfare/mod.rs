@@ -393,6 +393,9 @@ impl WelfareRunner {
         report: &mut WelfareReport,
     ) -> u32 {
         let Some(spec) = crate::welfare::tasks::spec_for(&task.code) else {
+            report
+                .logs
+                .push(format!("⏭ 未识别的成长任务 [{}]，跳过", task.code));
             return 0;
         };
         if !spec.unforgeable_reason.is_empty() {
@@ -547,6 +550,10 @@ const DESKTOP_DEEP_LINKS: &[(&str, &str)] = &[
         "在桌面端左上角「发现应用」进入任意一个 Buddy 应用",
     ),
     ("Buddy_App_QQ", "在桌面端「发现应用」进入「企鹅教师助手」"),
+    (
+        "Buddy_APP_Click",
+        "在桌面端点击「发现应用」进入任意一个 Buddy 应用",
+    ),
 ];
 
 /// The task kind a code needs.

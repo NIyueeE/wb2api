@@ -40,8 +40,12 @@ something the next session needs to know.
   lookup, stopped request-level 4xx responses from parking healthy accounts,
   surfaced HTTP 200 business failures, validated credit envelopes and kept the
   tokens a credit refresh rotates, added the check-in status precheck, and made
-  account/password writes atomic with mode `0600`. Tests: 364 unit + 85 router +
-  5 CLI.
+  account/password writes atomic with mode `0600`.
+- **A real-account validation pass found and fixed two welfare issues.** The
+  activity and growth report events now carry JSON numbers, booleans, arrays
+  and the schedule object instead of stringified fields; the newer
+  `wb_finder_follow` and `Buddy_APP_Click` task codes are catalogued; unknown
+  task codes are logged. Tests: 366 unit + 85 router + 5 CLI.
 - **The core feature groups are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
@@ -414,7 +418,7 @@ upstream:
 - **The local checks are green on the current tree.** `just check` ran the
   pre-commit and pre-push chains: `cargo fmt`, secret scan, docs gate, `cargo
   machete`, strict clippy, `cargo audit`, `cargo deny check` and the test suite.
-  Tests: **364 unit + 85 router + 5 CLI**, all passing.
+  Tests: **366 unit + 85 router + 5 CLI**, all passing.
 - **The WorkBuddy hardening pass borrowed from
   `hawklithm/workbuddy2api`** (cloned under the git-ignored `reference/`):
   merged browser/CLI chat headers, response-header-only timeout, in-stream
@@ -449,8 +453,28 @@ upstream:
     `stop_reason: end_turn`.
   - Responses returned `200`, status `completed`, a `reasoning` item and a
     `message` item with output text `OK`.
-- The test made five free-model requests in total. Every reported usage carried
-  `credit: 0`. `GET /admin/quotas` held one `hy4flash-free` window at 0 percent,
-  not full; `GET /admin/throttles` was empty.
-- The account and password files were mode `0600`. No welfare or check-in call
-  was made; the gateway was stopped after the checks.
+- **A broader live pass exercised the operator and streaming surfaces.** A
+  27-check run passed: health, the two key sets, CORS preflight, config, account
+  list, token refresh, model catalogue and display filter, credits
+  summary/refresh/detail, balance summary, `count_tokens`, streaming and
+  non-streaming Chat, Messages and Responses, stats, logs, quotas and
+  throttles. Account patch, credential import, Responses compact and the live
+  log stream passed in follow-up calls. Every model call used `hy4flash-free`;
+  no paid model was called.
+- **The first live activity report was rejected** with HTTP 400 code 10001,
+  "all 1 events rejected by format validation". The event builders now use the
+  upstream's JSON types, and the retest succeeded with a 16-day streak. The live
+  growth list also exposed `wb_finder_follow` and `Buddy_APP_Click`; both are
+  catalogued, and a full welfare cycle now reports the expected skip lines for
+  actions that cannot be automated. Check-in reported today's check-in as
+  already done, travel as already finished, and the box as short of energy.
+- **No paid model was used in either live pass.** `GET /admin/quotas` held one
+  `hy4flash-free` window at 0 percent, not full; `GET /admin/throttles` was
+  empty. Every usage report that was inspected carried `credit: 0`.
+- **An isolated first-start instance verified the administrator door.** It
+  printed a one-time password, exchanged it for a 64-hex session token with
+  `mustChange: true`, revoked that token and the old password on a password
+  change, accepted only the new password with `mustChange: false`, and answered
+  the sixth wrong login with `429` and a `Retry-After`.
+- The account and password files were mode `0600`. The gateway was stopped after
+  the checks.

@@ -80,42 +80,50 @@ impl ChatChannel for ErrorChannel {
 
 /// Builds the router over the stub channel.
 fn app() -> axum::Router {
+    let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
     let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
         api_keys: vec!["test-key".to_owned()],
         ..Settings::default()
     });
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
-        .unwrap_or_default();
+    let store = AccountStore::open(dir).unwrap_or_default();
     let state = AppState::new(settings, store, Arc::new(StubChannel));
     router(state)
 }
 
 /// Builds the router over a channel that fails inside the stream.
 fn error_app() -> axum::Router {
+    let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
     let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
         api_keys: vec!["test-key".to_owned()],
         ..Settings::default()
     });
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
-        .unwrap_or_default();
+    let store = AccountStore::open(dir).unwrap_or_default();
     let state = AppState::new(settings, store, Arc::new(ErrorChannel));
     router(state)
 }
 
 /// Builds the router with no keys configured.
 fn open_app() -> axum::Router {
-    let settings = Arc::new(Settings::default());
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
-        .unwrap_or_default();
+    let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
+        ..Settings::default()
+    });
+    let store = AccountStore::open(dir).unwrap_or_default();
     let state = AppState::new(settings, store, Arc::new(StubChannel));
     router(state)
 }
 
 /// Builds the router over a channel that always fails.
 fn failing_app() -> axum::Router {
-    let settings = Arc::new(Settings::default());
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-api-test"))
-        .unwrap_or_default();
+    let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
+        ..Settings::default()
+    });
+    let store = AccountStore::open(dir).unwrap_or_default();
     let state = AppState::new(settings, store, Arc::new(FailingChannel));
     router(state)
 }
@@ -450,26 +458,47 @@ const ADMIN_KEY: &str = "admin-key";
 
 /// Builds the router over a seeded accounts directory.
 fn admin_app(tag: &str) -> axum::Router {
+    let dir = seeded_dir(tag);
     router(AppState::new(
         Arc::new(Settings {
+            accounts_dir: dir.clone(),
             api_keys: vec!["chat-key".to_owned()],
             admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
-        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ))
+}
+
+/// Builds the router over an empty account store, so catalogue tests always
+/// read the bundled snapshot instead of reaching the network.
+fn catalogue_app(tag: &str) -> axum::Router {
+    let dir = std::env::temp_dir().join(format!("wb2api-catalogue-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    router(AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            api_keys: vec!["chat-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
         Arc::new(StubChannel),
     ))
 }
 
 /// Builds the router over a seeded directory with its own admin key.
 fn admin_app_with_keys(tag: &str) -> axum::Router {
+    let dir = seeded_dir(tag);
     router(AppState::new(
         Arc::new(Settings {
+            accounts_dir: dir.clone(),
             api_keys: vec!["test-key".to_owned()],
             admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
-        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        AccountStore::open(&dir).unwrap_or_default(),
         Arc::new(StubChannel),
     ))
 }
@@ -735,10 +764,14 @@ fn cheap_record(password: &str, bootstrap: bool) -> wb2api::password::PasswordRe
 
 /// Builds the router with a known admin password and no configured keys.
 fn session_app(tag: &str) -> axum::Router {
+    let dir = seeded_dir(tag);
     router(
         AppState::new(
-            Arc::new(Settings::default()),
-            AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+            Arc::new(Settings {
+                accounts_dir: dir.clone(),
+                ..Settings::default()
+            }),
+            AccountStore::open(&dir).unwrap_or_default(),
             Arc::new(StubChannel),
         )
         .with_password(cheap_record("the initial password", true)),
@@ -789,6 +822,7 @@ async fn a_correct_password_issues_a_session() {
 
     // The token opens the admin routes and nothing else.
     let settings = Arc::new(Settings {
+        accounts_dir: "/nonexistent-wb2api-session-use".into(),
         api_keys: vec!["chat-key".to_owned()],
         ..Settings::default()
     });
@@ -942,6 +976,7 @@ async fn a_changed_password_replaces_the_old_one() {
 #[tokio::test]
 async fn an_admin_key_still_opens_the_admin_routes() {
     let settings = Arc::new(Settings {
+        accounts_dir: "/nonexistent-wb2api-key-open".into(),
         admin_keys: vec!["admin-key".to_owned()],
         ..Settings::default()
     });
@@ -1009,12 +1044,13 @@ impl ChatChannel for ResponsesStub {
 
 /// Builds the router over the Responses stub.
 fn responses_app() -> axum::Router {
+    let dir = std::path::Path::new("/nonexistent-wb2api-responses");
     let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
         api_keys: vec!["test-key".to_owned()],
         ..Settings::default()
     });
-    let store = AccountStore::open(std::path::Path::new("/nonexistent-wb2api-responses"))
-        .unwrap_or_default();
+    let store = AccountStore::open(dir).unwrap_or_default();
     router(AppState::new(settings, store, Arc::new(ResponsesStub)))
 }
 
@@ -1241,6 +1277,7 @@ fn credits_app(tag: &str) -> axum::Router {
     }
     router(AppState::new(
         Arc::new(Settings {
+            accounts_dir: dir.clone(),
             admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
@@ -1369,13 +1406,15 @@ async fn from_origin(
 
 /// Builds the router with an origin list, over a seeded directory.
 fn cors_app(tag: &str, origins: &[&str]) -> axum::Router {
+    let dir = seeded_dir(tag);
     router(AppState::new(
         Arc::new(Settings {
+            accounts_dir: dir.clone(),
             admin_keys: vec![ADMIN_KEY.to_owned()],
             cors_origins: origins.iter().map(|origin| (*origin).to_owned()).collect(),
             ..Settings::default()
         }),
-        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        AccountStore::open(&dir).unwrap_or_default(),
         Arc::new(StubChannel),
     ))
 }
@@ -1486,12 +1525,14 @@ async fn a_gateway_with_no_origin_list_behaves_as_before() {
 /// Builds the router over a log ring the test can fill first.
 fn logs_app(tag: &str) -> (axum::Router, wb2api::observe::LogRing) {
     let ring = wb2api::observe::LogRing::new();
+    let dir = seeded_dir(tag);
     let state = AppState::new(
         Arc::new(Settings {
+            accounts_dir: dir.clone(),
             admin_keys: vec![ADMIN_KEY.to_owned()],
             ..Settings::default()
         }),
-        AccountStore::open(&seeded_dir(tag)).unwrap_or_default(),
+        AccountStore::open(&dir).unwrap_or_default(),
         Arc::new(StubChannel),
     )
     .with_logs(ring.clone());
@@ -1760,15 +1801,20 @@ async fn an_admin_call_is_counted_under_its_own_family() {
 
 #[tokio::test]
 async fn the_admin_models_route_needs_admin_credentials() {
-    let (status, _) = get(admin_app("models-denied"), "/admin/models", None).await;
+    let (status, _) = get(catalogue_app("models-denied"), "/admin/models", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn the_admin_models_route_reports_its_provenance() {
-    // The test's upstream is unreachable, so the bundled snapshot answers — and
-    // the route has to say so rather than presenting the fallback as the truth.
-    let (status, body) = get(admin_app("models-source"), "/admin/models", Some(ADMIN_KEY)).await;
+    // The empty account store cannot fetch a catalogue, so the bundled snapshot
+    // answers and the route has to say so.
+    let (status, body) = get(
+        catalogue_app("models-source"),
+        "/admin/models",
+        Some(ADMIN_KEY),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     assert_eq!(parsed["source"], "bundled");
@@ -1801,14 +1847,14 @@ async fn the_admin_models_route_reports_its_provenance() {
 
 #[tokio::test]
 async fn the_models_config_route_needs_admin_credentials() {
-    let (status, _) = get(admin_app("mc-denied"), "/admin/models-config", None).await;
+    let (status, _) = get(catalogue_app("mc-denied"), "/admin/models-config", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn an_unset_list_advertises_the_whole_catalogue() {
     let (status, body) = get(
-        admin_app("mc-empty"),
+        catalogue_app("mc-empty"),
         "/admin/models-config",
         Some(ADMIN_KEY),
     )
@@ -1823,7 +1869,7 @@ async fn an_unset_list_advertises_the_whole_catalogue() {
 
 #[tokio::test]
 async fn a_set_list_narrows_what_the_public_route_advertises() {
-    let app = admin_app("mc-set");
+    let app = catalogue_app("mc-set");
     let (status, body) = send(
         app.clone(),
         "POST",
@@ -1853,7 +1899,7 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
 
 #[tokio::test]
 async fn a_prefix_entry_covers_a_family() {
-    let app = admin_app("mc-prefix");
+    let app = catalogue_app("mc-prefix");
     let (status, body) = send(
         app.clone(),
         "POST",
@@ -1881,7 +1927,7 @@ async fn a_prefix_entry_covers_a_family() {
 
 #[tokio::test]
 async fn clearing_the_list_advertises_everything_again() {
-    let app = admin_app("mc-clear");
+    let app = catalogue_app("mc-clear");
     send(
         app.clone(),
         "POST",
@@ -1913,7 +1959,7 @@ async fn clearing_the_list_advertises_everything_again() {
 async fn a_hidden_model_still_answers_a_request() {
     // The list is a display filter. Hiding a model from the picker must not
     // break a client that already knows its id.
-    let app = admin_app("mc-hidden");
+    let app = catalogue_app("mc-hidden");
     send(
         app.clone(),
         "POST",
@@ -1933,7 +1979,7 @@ async fn a_hidden_model_still_answers_a_request() {
 
 #[tokio::test]
 async fn a_list_of_junk_advertises_nothing_rather_than_everything() {
-    let app = admin_app("mc-junk");
+    let app = catalogue_app("mc-junk");
     send(
         app.clone(),
         "POST",

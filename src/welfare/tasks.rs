@@ -162,6 +162,15 @@ pub const TASK_SPECS: &[TaskSpec] = &[
         unforgeable_reason: "",
     },
     TaskSpec {
+        code: "Buddy_APP_Click",
+        name: "体验「发现应用」",
+        kind: TaskKind::BuddyApp,
+        target: 1,
+        reward: 50,
+        desktop_only: true,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
         code: "Hp_Appearance",
         name: "应用主题外观",
         kind: TaskKind::Skin,
@@ -234,6 +243,15 @@ pub const TASK_SPECS: &[TaskSpec] = &[
         unforgeable_reason: "需在微信关注「腾讯 WorkBuddy」公众号满 24 小时",
     },
     TaskSpec {
+        code: "wb_finder_follow",
+        name: "关注「腾讯 WorkBuddy」公众号与视频号",
+        kind: TaskKind::Chat,
+        target: 1,
+        reward: 50,
+        desktop_only: false,
+        unforgeable_reason: "需登录微信并关注「腾讯 WorkBuddy」公众号与视频号满 24 小时",
+    },
+    TaskSpec {
         code: "Expert_Philanthropy",
         name: "公益爱心捐赠",
         kind: TaskKind::Chat,
@@ -292,6 +310,10 @@ pub const DESKTOP_ONLY_TASKS: &[(&str, &str)] = &[
         "在桌面端左上角「发现应用」进入任意一个 Buddy 应用",
     ),
     ("Buddy_App_QQ", "在桌面端「发现应用」进入「企鹅教师助手」"),
+    (
+        "Buddy_APP_Click",
+        "在桌面端点击「发现应用」进入任意一个 Buddy 应用",
+    ),
 ];
 
 /// Looks a task up by code.
@@ -645,6 +667,19 @@ mod tests {
             DESKTOP_ONLY_TASKS
                 .iter()
                 .any(|(code, _)| *code == spec.code)
+        );
+    }
+
+    #[test]
+    fn the_newer_live_task_codes_are_known() {
+        let follow = spec_for("wb_finder_follow").unwrap_or_else(|| panic!("follow spec"));
+        assert_ne!(follow.unforgeable_reason, "");
+        let buddy = spec_for("Buddy_APP_Click").unwrap_or_else(|| panic!("buddy spec"));
+        assert!(buddy.desktop_only);
+        assert!(
+            DESKTOP_ONLY_TASKS
+                .iter()
+                .any(|(code, _)| *code == "Buddy_APP_Click")
         );
     }
 

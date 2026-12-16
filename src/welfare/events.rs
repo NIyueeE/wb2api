@@ -260,7 +260,7 @@ fn desktop_opening(
 ) -> Vec<Value> {
     let nickname = account.nickname.clone();
     vec![
-        event_at(
+        desktop_event_at(
             "agent_task_created",
             now,
             &[
@@ -276,15 +276,25 @@ fn desktop_opening(
                 ("repo_type", "none".to_owned()),
                 ("workspace_type", "empty".to_owned()),
                 ("has_connector", "false".to_owned()),
+                ("connector_types", "[]".to_owned()),
                 ("has_mention", "false".to_owned()),
+                ("mention_types", "[]".to_owned()),
                 ("has_template", "false".to_owned()),
+                ("action", String::new()),
+                ("template_name", String::new()),
                 ("has_expert", "false".to_owned()),
+                ("expert_id", String::new()),
+                ("expert_name", String::new()),
+                ("expert_industry_id", String::new()),
                 ("has_skill", "false".to_owned()),
+                ("skill_names", "[]".to_owned()),
                 ("conversationId", conversation.to_owned()),
                 ("messageId", message.to_owned()),
+                ("buddyId", String::new()),
+                ("buddyName", String::new()),
             ],
         ),
-        event_at(
+        desktop_event_at(
             "chat_message_send",
             now + 20,
             &[
@@ -312,7 +322,7 @@ fn desktop_request(
     message: &str,
     now: u64,
 ) -> Value {
-    event_at(
+    desktop_event_at(
         "chat_request_send",
         now + 40,
         &[
@@ -327,6 +337,9 @@ fn desktop_request(
             ("maxSteps", "500".to_owned()),
             ("temperature", "0".to_owned()),
             ("maxRetries", "0".to_owned()),
+            ("mentionContexts", "[]".to_owned()),
+            ("knowledgeId", "[]".to_owned()),
+            ("knowledgeName", "[]".to_owned()),
             ("codebaseId", String::new()),
             ("mentionContextCount", "0".to_owned()),
             ("command", String::new()),
@@ -355,7 +368,7 @@ fn desktop_closing(
 ) -> Vec<Value> {
     let nickname = account.nickname.clone();
     vec![
-        event_at(
+        desktop_event_at(
             "chat_message_response",
             now + 60,
             &[
@@ -367,7 +380,7 @@ fn desktop_closing(
                 ("agentName", "cli".to_owned()),
             ],
         ),
-        event_at(
+        desktop_event_at(
             "chat_request_response",
             now + 80,
             &[
@@ -384,7 +397,7 @@ fn desktop_closing(
                 ("agentName", "cli".to_owned()),
             ],
         ),
-        event_at(
+        desktop_event_at(
             "agent_task_completed",
             now + 100,
             &[
@@ -448,19 +461,101 @@ fn buddy_app_event(account: &Account) -> Value {
 
 /// Builds one event at the current time.
 fn event(code: &str, fields: &[(&str, String)]) -> Value {
-    event_at(code, now_millis(), fields)
+    event_with_delay(code, now_millis(), fields, true)
 }
 
 /// Builds one event at a given time.
 fn event_at(code: &str, timestamp: u64, fields: &[(&str, String)]) -> Value {
+    event_with_delay(code, timestamp, fields, true)
+}
+
+/// Builds a desktop-chain event, which does not carry `reportDelay`.
+fn desktop_event_at(code: &str, timestamp: u64, fields: &[(&str, String)]) -> Value {
+    event_with_delay(code, timestamp, fields, false)
+}
+
+/// Builds an event and gives known schema fields their JSON types.
+///
+/// The builders keep their values as text, but the upstream rejects a
+/// stringified count or flag. These key lists mirror the desktop client's
+/// event schema.
+fn event_with_delay(
+    code: &str,
+    timestamp: u64,
+    fields: &[(&str, String)],
+    report_delay: bool,
+) -> Value {
     let mut object = Map::new();
     object.insert("eventCode".to_owned(), Value::String(code.to_owned()));
     object.insert("timestamp".to_owned(), Value::from(timestamp));
-    object.insert("reportDelay".to_owned(), Value::from(0));
+    if report_delay {
+        object.insert("reportDelay".to_owned(), Value::from(0));
+    }
     for (key, value) in fields {
-        object.insert((*key).to_owned(), Value::String(value.clone()));
+        object.insert((*key).to_owned(), typed_field(key, value));
     }
     Value::Object(object)
+}
+
+/// Gives one builder field the type the upstream schema expects.
+fn typed_field(key: &str, value: &str) -> Value {
+    const BOOLS: [&str; 14] = [
+        "isCustomModel",
+        "isSuccessful",
+        "isPlan",
+        "modelIsThinking",
+        "isContextTruncated",
+        "has_repo",
+        "has_connector",
+        "has_mention",
+        "has_template",
+        "has_expert",
+        "has_skill",
+        "isAutoExecuteTerminal",
+        "isAutoModify",
+        "codebaseEnable",
+    ];
+    const NUMBERS: [&str; 19] = [
+        "inputLength",
+        "cost",
+        "characterCount",
+        "position",
+        "promptLength",
+        "isOfficial",
+        "historyCount",
+        "currentStepCount",
+        "maxToken",
+        "maxSteps",
+        "temperature",
+        "maxRetries",
+        "mentionContextCount",
+        "skillCount",
+        "totalCount",
+        "toolCallCount",
+        "inputToken",
+        "outputToken",
+        "duration",
+    ];
+    const ARRAYS: [&str; 6] = [
+        "connector_types",
+        "mention_types",
+        "skill_names",
+        "mentionContexts",
+        "knowledgeId",
+        "knowledgeName",
+    ];
+    if BOOLS.contains(&key) {
+        return Value::Bool(value == "true");
+    }
+    if NUMBERS.contains(&key) {
+        return value
+            .parse::<i64>()
+            .map_or_else(|_| Value::from(0), Value::from);
+    }
+    if ARRAYS.contains(&key) || key == "schedule" {
+        return serde_json::from_str(value).unwrap_or(Value::Null);
+    }
+    Value::String(value.to_owned())
 }
 
 /// A fresh conversation and request id pair.
@@ -599,12 +694,28 @@ mod tests {
     #[test]
     fn the_automation_carries_a_schedule() {
         let events = build_events(&account(), TaskKind::Automation, 0);
-        assert!(
-            events[0]["schedule"]
-                .as_str()
-                .unwrap_or("")
-                .contains("FREQ=WEEKLY")
+        assert_eq!(
+            events[0]["schedule"]["rrule"],
+            "FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0"
         );
+    }
+
+    #[test]
+    fn typed_fields_keep_their_json_types() {
+        let chat = build_events(&account(), TaskKind::Chat, 0);
+        assert!(chat[0]["inputLength"].is_u64());
+        assert!(chat[0]["isPlan"].is_boolean());
+
+        let desktop = build_events(&account(), TaskKind::DesktopChat, 0);
+        assert!(desktop[0]["has_repo"].is_boolean());
+        assert!(desktop[0]["connector_types"].is_array());
+        assert!(desktop[1]["historyCount"].is_u64());
+        assert!(desktop[4]["toolCallCount"].is_u64());
+        assert!(desktop[0].get("reportDelay").is_none());
+
+        let canvas = build_events(&account(), TaskKind::Canvas, 0);
+        assert!(canvas[0]["isSuccessful"].is_boolean());
+        assert!(canvas[0]["inputLength"].is_u64());
     }
 
     #[test]

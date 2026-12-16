@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Activity and growth report events now match the upstream JSON schema.**
+  Counts and flags are JSON numbers and booleans rather than strings, list
+  fields are arrays, and the automation schedule is an object. Desktop-chain
+  events carry the full field set and omit `reportDelay`. A live activity
+  report failed with HTTP 400 code 10001 before this change and succeeded after
+  it. The live growth task list's newer `wb_finder_follow` and
+  `Buddy_APP_Click` codes are catalogued; an unknown task now logs a skip
+  instead of disappearing.
 - **The accounts directory selected by `--accounts-dir` now loads its
   `config.json`.** Configuration was previously read from the environment or
   default directory before the command-line directory replaced it.
