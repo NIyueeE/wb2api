@@ -921,6 +921,20 @@ podman run -d --rm -p 8788:8788 \
 `io error: Permission denied (os error 13)`。加 `--userns=keep-id` 以宿主机用户
 身份运行，或者干脆把目录拷进去而不是挂载。
 
+## 用真实账号验证
+
+使用自己的账号，不要用主账号。
+
+1. 启动服务并打开管理员会话，或者设置 `WB_ADMIN_KEYS` 后启动。
+2. 调用 `POST /admin/login`，在浏览器打开返回的 `authUrl` 并确认，然后轮询
+   `GET /admin/login/{state}`，直到 `status` 为 `completed`。
+3. 读 `/v1/models`，选择 `isFree: true` 的模型。真实账号验证只使用免费模型，
+   不用付费模型做测试。
+4. 只验证 API 时，启动前设置 `WB_WELFARE_ENABLED=false`。手动调用
+   `POST /admin/welfare` 是单独的决定：签到、旅行和领奖都会改变账号状态。
+5. 凭证、token 和管理会话密钥不要放入仓库、文档或聊天。临时密钥只放在环境变量
+   里；验证结束后停止服务并清理。
+
 ## 排查
 
 | 现象 | 原因 | 处理 |

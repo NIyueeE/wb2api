@@ -18,6 +18,30 @@ something the next session needs to know.
   `just deps`.
 - Tests: `just test` (cargo-nextest when installed, otherwise `cargo test`).
 
+## Working agreements
+
+These were settled during the 2026-12-16 hardening and live-validation work:
+
+- The product is a minimal China WorkBuddy reverse proxy. The six feature
+  groups serve it; other providers, the international service, a dashboard,
+  media generation, multi-key permissions, a usage ledger and an update checker
+  are out of scope.
+- Live validation uses a model marked `isFree` in `/v1/models`. Paid models are
+  never used for tests. A real-account check uses the device-code flow on an
+  account the operator owns.
+- Credentials, tokens and admin session keys never appear in the repository,
+  documentation or chat. Temporary test keys live in the environment and are
+  removed when the test ends.
+- For API-only validation start with `WB_WELFARE_ENABLED=false`. A manual
+  `/admin/welfare` run is a separate decision because it can claim rewards.
+- The license is MIT. A release exists only when a `v*` tag exists; the
+  manifest is `0.1.0` and no release tag has been published.
+- Configuration is environment variables plus an optional `config.json`, read
+  once at startup. Runtime state is JSON under `accounts/`; there is no
+  database. One process owns an accounts directory.
+- The two reference projects under `reference/` are local and git-ignored.
+  Borrow WorkBuddy protocol and reliability ideas only.
+
 ## Current state (2026-12-16)
 
 - **The latest hardening pass tightened the WorkBuddy core.** Outbound chat

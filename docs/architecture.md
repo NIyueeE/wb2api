@@ -262,7 +262,11 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 
 An optional `config.json` inside the accounts directory is read first and the
 environment wins on top, which keeps secrets in the environment and preferences
-in the file. Unknown keys are ignored so an older file keeps working.
+in the file. Unknown keys are ignored so an older file keeps working. The file
+is read once at startup; a change needs a restart. `--accounts-dir` and
+`WB_ACCOUNTS_DIR` select both the credential store and its `config.json`. The
+advertised-model route changes only the running process; its startup value comes
+from `config.json` or `WB_MODELS`.
 
 ## Credential files
 

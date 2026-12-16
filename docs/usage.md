@@ -1035,6 +1035,23 @@ a bind-mounted `accounts/` unwritable — the symptom is a `500` with
 succeeded. Add `--userns=keep-id` to run as the host user, or copy the directory
 in instead of mounting it.
 
+## Verify with a real account
+
+Use an account you own, not a primary account.
+
+1. Start the service and open an admin session, or start it with
+   `WB_ADMIN_KEYS` set.
+2. Call `POST /admin/login`, open the returned `authUrl` in a browser, approve
+   it, and poll `GET /admin/login/{state}` until `status` is `completed`.
+3. Read `/v1/models` and choose a model with `isFree: true`. Live validation
+   uses only free models; paid models are not used for tests.
+4. For API-only checks, start with `WB_WELFARE_ENABLED=false`. A manual
+   `POST /admin/welfare` is a separate decision: check-in, travel and claims
+   change the account.
+5. Never put credentials, tokens or admin session keys in the repository,
+   documentation or chat. Temporary keys live in the environment. Stop the
+   service and remove them after the test.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

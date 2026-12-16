@@ -35,6 +35,18 @@
   `/admin/logs`、`/admin/stats`，还有实时的 `/admin/logs/stream`）；另有来源策
   略，让另一个源上的浏览器面板调得动网关（`WB_CORS_ORIGINS`）。
 
+## 项目约束
+
+- 六个功能组都服务于这个国区 WorkBuddy 反代。其他 provider、国际版、看板、媒体
+  生成、多 API Key 权限、用量流水和更新检查都不在范围内。
+- 真实账号验证只使用 `/v1/models` 标记为 `isFree` 的模型，不使用付费模型做测试。
+- 真实账号验证走自己账号的设备码流程。凭证、token 和管理会话不进入仓库、文档和
+  聊天。
+- 配置来自环境变量和可选的 `config.json`；运行状态是 `accounts/` 下的 JSON
+  文件。没有数据库。
+- 许可证是 MIT。只有存在 `v*` 标签才算发布；当前清单版本是 `0.1.0`，还没有发布
+  标签。
+
 ## 特性
 
 - 最新 stable 工具链：`rust-toolchain.toml` 声明 `channel = "stable"`，

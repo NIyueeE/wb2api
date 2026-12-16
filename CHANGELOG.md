@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The project agreements now live in the repository.** The READMEs record the
+  China-only scope, free-model validation rule, credential handling, storage
+  model and MIT/tag rules. Usage adds a real-account checklist, architecture
+  records read-once configuration and the process-local model list, and
+  `HANDOFF.md` carries the working agreements and live verification record.
 - **The project license is now MIT.** `Cargo.toml`, `LICENSE`, the READMEs, the
   release archive list and the structure docs now name MIT as the only project
   license. The separate `LICENSE-MIT` and `LICENSE-APACHE` files were removed.

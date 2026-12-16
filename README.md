@@ -41,6 +41,22 @@ What the crate does:
   and a live `/admin/logs/stream`), with an origin policy so a browser panel on
   another origin can call the gateway (`WB_CORS_ORIGINS`).
 
+## Project constraints
+
+- All six feature groups serve this China WorkBuddy reverse proxy. Other
+  providers, the international service, a dashboard, media generation,
+  multi-key permissions, a usage ledger and an update checker stay out of
+  scope.
+- Live validation uses a model that `/v1/models` marks `isFree`. Paid models
+  are not used for tests.
+- A real-account check uses the device-code flow on an account you own.
+  Credentials, tokens and admin sessions stay out of the repository,
+  documentation and chat.
+- Configuration is environment variables plus an optional `config.json`;
+  runtime state is JSON under `accounts/`. There is no database.
+- The license is MIT. A release exists only when a `v*` tag exists; the
+  manifest is `0.1.0` and no release tag has been published.
+
 ## Features
 
 - Latest stable toolchain: `rust-toolchain.toml` declares `channel = "stable"`,
