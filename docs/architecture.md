@@ -132,24 +132,23 @@ refreshes.
 Auto mode also keeps the snapshot it depends on fresh. The scheduler's minute
 loop checks each enabled account that is not in a restriction window or a short
 cooldown and has a usable token (an expired token is allowed when a refresh
-token exists). An account with a missing snapshot or one older than
-`WB_CREDITS_REFRESH_SECS` (default 12 hours; `0` disables the sweep) is
-refreshed; a fresh snapshot is left alone, so a newly added account is picked up
-on the next tick rather than waiting a full interval. Failed attempts retry
-after `min(15 minutes, WB_CREDITS_REFRESH_SECS)`, accounts are spaced by
-`WB_WELFARE_GAP_SECS`, and a shared sweep lock keeps the scheduler and
+token exists). An account with a missing snapshot or one older than the fixed
+12-hour refresh interval is refreshed; a fresh snapshot is left alone, so a
+newly added account is picked up on the next tick rather than waiting a full
+interval. Failed attempts retry after at most 15 minutes, accounts are spaced by
+the one-second upstream pace, and a shared sweep lock keeps the scheduler and
 `POST /admin/credits` from racing. In manual mode the background sweep does
 nothing; an operator refresh still works. A `402` response parks the failed
 account for 60 seconds, rotates the request, and refreshes that account's
 snapshot in the background.
 
-`GET /admin/pool` returns the mode, the number of live bindings and the ready
-accounts in the effective order (`fundingTier`, `expiresAt`, `priority`).
-`PATCH /admin/pool` takes `{"mode":"manual|auto"}` and/or
-`{"clearAffinity":true}`. Changing the mode clears bindings and resets the
-rotation cursor; a runtime switch is not persisted (the next start uses the
-environment or `config.json`). `GET /admin/config` reports the running mode and
-the refresh interval.
+`GET /admin/pool` returns the mode, the number of live bindings, the remaining
+restriction hold and the ready accounts in the effective order (`fundingTier`,
+`expiresAt`, `priority`). `PATCH /admin/pool` takes `{"mode":"manual|auto"}`,
+`{"clearAffinity":true}` and/or `{"clearRestrictionHold":true}`. Changing the
+mode clears bindings and resets the rotation cursor; a runtime switch is not
+persisted (the next start uses the environment or `config.json`). `GET /admin/config` reports the running mode plus
+the other operator-facing settings.
 
 ## Conversation affinity
 
@@ -232,7 +231,7 @@ request. A catalogue constructed for each answer starts with an empty cache, so
 its TTL could only ever apply inside one request's lifetime and every
 `/v1/models` would spend an upstream call — which is both a waste and a
 fingerprint, since a client that polls the model list would look like a scanner.
-The shared instance is what `WB_MODELS_CACHE_TTL_SECS` actually governs.
+The shared instance is what the fixed five-minute cache TTL actually governs.
 
 Two reads sit on top of it. [`api::openai::models`] takes the cached answer,
 which is the right trade for a client that asks once at startup.
@@ -347,8 +346,12 @@ Four seams carry most future work:
 
 ## Configuration
 
-Every setting has a `WB_`-prefixed environment variable and a default, so a bare
-`wb2api serve` works with no configuration file at all.
+The operator surface is deliberately small. A bare `wb2api serve` works with no
+configuration file at all: the environment wins over an optional `config.json`
+inside the accounts directory, and unknown keys are ignored so an older file
+keeps working. The file is read once at startup; a change needs a restart.
+
+### Operator settings
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
@@ -359,33 +362,45 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_ADMIN_KEYS` | *(empty)* | comma-separated bearer tokens for `/admin/*`; a separate set, no fallback |
 | `WB_CORS_ORIGINS` | *(empty)* | comma-separated origins a browser page may call from; empty means same-origin only |
 | `WB_MODELS` | *(empty)* | comma-separated models `/v1/models` advertises; empty means all of them |
-| `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
-| `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight; `0` disables the cap |
+| `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight; `0` disables the global cap |
 | `WB_POOL_MODE` | `auto` | `manual` priority ordering or `auto` expiring-credit ordering |
-| `WB_CREDITS_REFRESH_SECS` | `43200` | auto-mode snapshot sweep interval (12 hours); `0` disables the sweep |
-| `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
-| `WB_WELFARE_ENABLED` | `true` | whether the background loop runs |
-| `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
-| `WB_MODELS_CACHE_TTL_SECS` | `300` | how long a fetched catalogue stays fresh |
-| `WB_MAX_PAYLOAD_BYTES` | `16777216` | largest JSON request body accepted (16 MiB) |
-| `WB_ADMIN_SESSION_TTL_SECS` | `43200` | how long a password session lives |
-| `WB_CN_BILLING_UPSTREAM` | `https://www.codebuddy.cn` | the China billing host |
-| `WB_CHECKIN_HOURS` | `0,8` | local hours the check-in may run |
-| `WB_TRAVEL_HOURS` | `1,9` | local hours the travel routine may run |
-| `WB_KEEPALIVE_HOURS` | `2` | local hours the token refresh may run |
-| `WB_CAT_HOURS` | `1` | local hours the night-owl task may run |
+| `WB_WELFARE_ENABLED` | `true` | whether the daily welfare routines run (auto credit sweep follows `WB_POOL_MODE`) |
 
-`RUST_LOG` controls the tracing filter and defaults to `wb2api=info,warn`.
+The corresponding `config.json` keys are `host`, `port`, `api_keys`,
+`admin_keys`, `cors_origins`, `models`, `max_concurrent_chat`, `pool_mode` and
+`welfare_enabled`; `advertised_models` remains an alias for `models`.
+`--accounts-dir` and `WB_ACCOUNTS_DIR` select both the credential store and its
+`config.json`. The advertised-model route and `PATCH /admin/pool` change only the
+running process; their startup values come from the environment or `config.json`.
 
-An optional `config.json` inside the accounts directory is read first and the
-environment wins on top, which keeps secrets in the environment and preferences
-in the file. Unknown keys are ignored so an older file keeps working. The file
-is read once at startup; a change needs a restart. `--accounts-dir` and
-`WB_ACCOUNTS_DIR` select both the credential store and its `config.json`. The
-advertised-model route changes only the running process; its startup value comes
-from `config.json` or `WB_MODELS`. The same applies to `PATCH /admin/pool`: its
-runtime mode switch is not written to disk, and the next start reads `WB_POOL_MODE`
-or `config.json`'s `pool_mode`.
+### Internal constants, not settings
+
+Numbers that an operator should not have to reason about are fixed in code. They
+are fields on the settings struct only so tests can exercise limits without a
+network or a giant body, and they have no `WB_*` variable, no `config.json` key
+and no `/admin/config` field:
+
+- two in-flight requests per account, a 20-second wait for a free account slot,
+  and a one-second pacing gap between upstream calls;
+- a 16 MiB JSON body cap, a five-minute catalogue cache TTL, and a 12-hour
+  admin-session lifetime;
+- a 12-hour auto-mode credit snapshot check (failed checks retry after at most
+  15 minutes), disabled in manual mode;
+- the welfare hour windows: check-in, activity and growth at 00:00 and 08:00;
+  travel, box and butler at 01:00 and 09:00; growth at 01:00; keep-alive at
+  02:00 local time.
+
+The reference project exposed most of these as knobs; this gateway treats them
+as product behaviour so the operator only decides where it listens, who may call
+it, which models are shown, how accounts are ordered, and whether automation
+runs.
+
+### Test seams
+
+`WB_CN_CHAT_UPSTREAM` and `WB_CN_BILLING_UPSTREAM` (env-only, normally unset)
+point the China conversation and billing hosts at a local stub or loopback
+mirror for validation. `RUST_LOG` controls the tracing filter and defaults to
+`wb2api=info,warn`.
 
 The API key goes in `Authorization: Bearer <key>` (the scheme is matched
 case-insensitively and quotes are unwrapped) or in `x-api-key`, `api-key` or
@@ -395,7 +410,7 @@ case-insensitively and quotes are unwrapped) or in `x-api-key`, `api-key` or
 unauthenticated request with a malformed or oversized body answers `401` rather
 than a body error.
 
-A JSON body is read up to `WB_MAX_PAYLOAD_BYTES`; a larger one answers `413` in
+A JSON body is read up to the internal 16 MiB cap; a larger one answers `413` in
 the route family's error shape, and malformed JSON answers `400` in that same
 shape. `WB_MAX_CONCURRENT_CHAT` is a global semaphore over chat, Messages and
 Responses traffic: a request that arrives while every slot is held answers
@@ -466,9 +481,9 @@ are the protection, not encryption.
 | `429` | a per-account, per-model cooldown from `Retry-After` or the body's reset instant (clamped to six hours), never an account failure |
 | Other `5xx` or a transport failure | the account is parked for 60 seconds and the request rotates |
 | The host has no network path | `503` with a "check this machine's network" message; the account is **not** parked and no further accounts are tried |
-| Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` asynchronously |
+| Every account is busy | `503` after asynchronously waiting the internal 20 seconds for a slot |
 | Every chat slot is held | `503` immediately from the global `WB_MAX_CONCURRENT_CHAT` limit |
-| Request body over `WB_MAX_PAYLOAD_BYTES` | `413` in the route family's JSON error shape |
+| Request body over the internal 16 MiB cap | `413` in the route family's JSON error shape |
 | Malformed JSON | `400` in the route family's JSON error shape |
 | The stream carries an error, breaks, or ends without `[DONE]` and a finish reason | a terminal error frame; a non-streaming request answers `502`. An empty stream is an error; a Responses turn with reasoning but no output fails with `empty_reasoning_only` |
 | A tool call's arguments were cut off by `max_tokens` or a dropped stream | the call is dropped from the folded or Responses output instead of being closed as complete |

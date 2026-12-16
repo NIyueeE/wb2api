@@ -6,7 +6,7 @@
 |------|---------|
 | `src/main.rs` | the CLI: one command, `serve`, plus the bind options |
 | `src/lib.rs` | crate root: module list, re-exports, extension-point notes |
-| `src/config.rs` | environment-first settings with an optional `config.json` |
+| `src/config.rs` | small operator settings surface, environment-first optional `config.json`, internal constants |
 | `src/error.rs` | the error type and its OpenAI / Anthropic mappings |
 | `src/realm.rs` | the China upstream endpoints and their pinnable bases |
 | `src/identity.rs` | the desktop / VSCode / CLI outbound header families |

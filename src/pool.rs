@@ -1266,6 +1266,20 @@ mod priority_tests {
         );
     }
 
+    #[test]
+    fn a_restriction_wave_holds_the_pool_until_cleared_or_expired() {
+        let pool = pool_with(&[account("a", 0), account("b", 0)]);
+        assert!(pool.note_account_restriction("a").is_none());
+        let wait = pool
+            .note_account_restriction("b")
+            .unwrap_or_else(|| panic!("a second restricted account must start the hold"));
+        assert!(wait <= RESTRICTION_HOLD);
+        assert!(pool.restriction_hold_remaining().is_some());
+        assert!(pool.clear_restriction_hold());
+        assert!(pool.restriction_hold_remaining().is_none());
+        assert!(!pool.clear_restriction_hold());
+    }
+
     #[tokio::test]
     async fn a_warm_binding_beats_priority_for_an_existing_conversation() {
         let pool = pool_with(&[account("low", 0), account("high", 0)]);

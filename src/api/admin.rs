@@ -59,6 +59,13 @@ pub struct PoolPatch {
     /// Clear every conversation binding after applying the mode.
     #[serde(rename = "clearAffinity", alias = "clear_affinity", default)]
     pub clear_affinity: Option<bool>,
+    /// Lift the 30-minute hold installed by a restriction wave.
+    #[serde(
+        rename = "clearRestrictionHold",
+        alias = "clear_restriction_hold",
+        default
+    )]
+    pub clear_restriction_hold: Option<bool>,
 }
 
 /// The bounds a priority is clamped to.
@@ -127,10 +134,12 @@ pub struct PasswordChangeRequest {
     pub new: Option<String>,
 }
 
-/// `GET /admin/config`: the settings this process resolved.
+/// `GET /admin/config`: the operator-facing settings this process resolved.
 ///
-/// The keys are reported as counts only — an operator needs to know whether the
-/// gateway is open, not what the secrets are.
+/// Counts replace key values — an operator needs to know whether the gateway is
+/// open, not what the secrets are. Internal paces and limits are intentionally
+/// omitted: they are not knobs and listing them would invite tuning them as if
+/// they were.
 pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state) {
         return deny();
@@ -139,24 +148,13 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
     Json(serde_json::json!({
         "bind": settings.bind_address(),
         "accountsDir": settings.accounts_dir.display().to_string(),
+        "accounts": state.pool.list().map_or(0, |list| list.len()),
         "apiKeys": settings.api_keys.len(),
         "adminKeys": settings.admin_keys.len(),
         "corsOrigins": settings.cors_origins.clone(),
         "maxConcurrentChat": settings.max_concurrent_chat,
-        "maxPayloadBytes": settings.max_payload_bytes,
-        "accountSlotWaitSecs": settings.account_slot_wait.as_secs(),
-        "modelsCacheTtlSecs": settings.models_cache_ttl.as_secs(),
         "poolMode": state.pool.mode().as_str(),
-        "creditsRefreshSecs": settings.credits_refresh.as_secs(),
-        "welfare": {
-            "enabled": settings.welfare_enabled,
-            "gapSecs": settings.welfare_gap.as_secs_f64(),
-            "checkinHours": settings.scheduler.checkin_hours,
-            "travelHours": settings.scheduler.travel_hours,
-            "keepaliveHours": settings.scheduler.keepalive_hours,
-            "catHours": settings.scheduler.cat_hours,
-        },
-        "accounts": state.pool.list().map_or(0, |list| list.len()),
+        "welfareEnabled": settings.welfare_enabled,
     }))
     .into_response()
 }
@@ -174,6 +172,10 @@ pub async fn pool_status(State(state): State<AppState>, headers: HeaderMap) -> R
         "mode": state.pool.mode().as_str(),
         "modes": ["manual", "auto"],
         "sessionBindings": state.pool.affinity_sessions(),
+        "restrictionHoldSecs": state
+            .pool
+            .restriction_hold_remaining()
+            .map(|wait| wait.as_secs()),
         "accounts": ranking,
     }))
     .into_response()
@@ -194,11 +196,12 @@ pub async fn patch_pool(
         return deny();
     }
     let wants_clear = patch.clear_affinity.unwrap_or(false);
-    if patch.mode.is_none() && !wants_clear {
+    let wants_clear_hold = patch.clear_restriction_hold.unwrap_or(false);
+    if patch.mode.is_none() && !wants_clear && !wants_clear_hold {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "provide mode (manual or auto) or clearAffinity"
+                "error": "provide mode (manual or auto), clearAffinity or clearRestrictionHold"
             })),
         )
             .into_response();
@@ -225,11 +228,12 @@ pub async fn patch_pool(
     if wants_clear && let Err(err) = state.pool.clear_affinity() {
         return Json(serde_json::json!({"error": err.to_string()})).into_response();
     }
+    let hold_cleared = wants_clear_hold && state.pool.clear_restriction_hold();
     let cleared = if changed || wants_clear { before } else { 0 };
     let mode = state.pool.mode();
-    if changed || cleared > 0 {
+    if changed || cleared > 0 || hold_cleared {
         tracing::info!(
-            "an operator set the pool mode to {} and cleared {cleared} conversation binding(s)",
+            "an operator set the pool mode to {}, cleared {cleared} binding(s) and cleared the restriction hold: {hold_cleared}",
             mode.as_str()
         );
     }
@@ -237,6 +241,11 @@ pub async fn patch_pool(
         "mode": mode.as_str(),
         "changed": changed,
         "affinityCleared": cleared,
+        "restrictionHoldCleared": hold_cleared,
+        "restrictionHoldSecs": state
+            .pool
+            .restriction_hold_remaining()
+            .map(|wait| wait.as_secs()),
         "sessionBindings": state.pool.affinity_sessions(),
     }))
     .into_response()

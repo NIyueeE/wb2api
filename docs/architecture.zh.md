@@ -106,26 +106,26 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
   没查到余额时给机会）；可花但到期时间无法解析的长期积分；已知为空。`priority`
   只在同一到期/紧迫档内破平，到期时间和优先级都相同的账号轮询。只要还有非空候
   选，已知为空的账号就会被过滤掉，所以有余额的账号只是忙时，请求会等名额（最多
-  `WB_ACCOUNT_SLOT_WAIT_SECS`），而不是把请求浪费在空账号上；如果所有候选都已知
-  为空，就照常按顺序和粘滞性使用。
+  20 秒），而不是把请求浪费在空账号上；如果所有候选都已知为空，就照常按顺序和
+  粘滞性使用。
 
 选择比较的是包裹的绝对到期时刻与当前时钟，而不是拉取快照时冻结的
 `daysLeft`/`isExpired`；所以有两轮刷新之间跨过到期时间的包裹，判断仍然正确。
 
 自动模式也会保持它依赖的快照新鲜。排程器的分钟循环逐个检查已启用、不在风控窗口
-或短冷却里、令牌可用（过期但还有 refresh token 也可）的账号：快照缺失或超过
-`WB_CREDITS_REFRESH_SECS`（默认 12 小时；`0` 关闭扫描）就刷新，新鲜的快照不动；
-所以新加的账号下一个 tick 就会被发现，不用等满一个间隔。失败后等
-`min(15 分钟, WB_CREDITS_REFRESH_SECS)` 再重试；账号之间隔
-`WB_WELFARE_GAP_SECS`，扫描和 `POST /admin/credits` 共用一把锁，不会互相抢写快
-照。手动模式不跑后台扫描，但运维手动刷新照常可用。上游回 `402` 时，失败账号停
-60 秒、请求换号，同时在后台刷新该账号的快照。
+或短冷却里、令牌可用（过期但还有 refresh token 也可）的账号：快照缺失或超过固定
+的 12 小时刷新间隔就刷新，新鲜的快照不动；所以新加的账号下一个 tick 就会被发现，
+不用等满一个间隔。失败后最多等 15 分钟再重试；账号之间隔固定的一秒上游节奏，扫描
+和 `POST /admin/credits` 共用一把锁，不会互相抢写快照。手动模式不跑后台扫描，但
+运维手动刷新照常可用。上游回 `402` 时，失败账号停 60 秒、请求换号，同时在后台
+刷新该账号的快照。
 
-`GET /admin/pool` 返回当前模式、绑定数量和按当前生效顺序排列的可用账号
-（`fundingTier`、`expiresAt`、`priority`）。`PATCH /admin/pool` 接受
-`{"mode":"manual|auto"}` 和/或 `{"clearAffinity":true}`。切换模式会清空绑定并
+`GET /admin/pool` 返回当前模式、绑定数量、剩余风控暂停时长和按当前生效顺序排列的
+可用账号（`fundingTier`、`expiresAt`、`priority`）。`PATCH /admin/pool` 接受
+`{"mode":"manual|auto"}`、`{"clearAffinity":true}` 和/或
+`{"clearRestrictionHold":true}`。切换模式会清空绑定并
 重置轮询游标；运行时切换不落盘，下次启动仍读环境变量或 `config.json`。
-`GET /admin/config` 会报告当前运行模式和刷新间隔。
+`GET /admin/config` 会报告当前模式和其他面向运维的设置。
 
 ## 会话亲和
 
@@ -191,8 +191,8 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 [`catalog::ModelCatalog`] 住在 [`api::AppState`] 里，而不是每次请求现建一个。为
 每次应答现建的目录带着一个空缓存开始，于是它的 TTL 只可能在一次请求的生命周期里
 生效，而每一次 `/v1/models` 都要花掉一次上游调用——这既是浪费，也是指纹：一个轮询
-模型列表的客户端看起来会像个扫描器。共享的实例才是 `WB_MODELS_CACHE_TTL_SECS`
-真正管着的东西。
+模型列表的客户端看起来会像个扫描器。共享的实例才是固定五分钟缓存 TTL 真正管着
+的东西。
 
 上面有两个读法。[`api::openai::models`] 取缓存里的答案，这对启动时问一次的客户端
 是对的取舍。[`api::models`] 忽略年龄，因为盯着倍率那一列的运维问的是"刚刚变了吗"，
@@ -282,8 +282,11 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 
 ## 配置
 
-每个设置都有 `WB_` 前缀的环境变量和默认值，所以裸跑 `wb2api serve` 不需要任何
-配置文件。
+暴露给运维的面刻意很小。裸跑 `wb2api serve` 不需要任何配置文件：账号目录下可选的
+`config.json` 先读，环境变量覆盖在它上面，未知键会被忽略，旧文件对新二进制照样
+可用。文件只在启动时读一次，改了要重启。
+
+### 运维设置
 
 | 变量 | 默认值 | 含义 |
 |------|--------|------|
@@ -294,30 +297,36 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 | `WB_ADMIN_KEYS` | *(空)* | `/admin/*` 的逗号分隔 bearer 令牌；独立的一套，不回退 |
 | `WB_CORS_ORIGINS` | *(空)* | 允许浏览器页面调用的逗号分隔来源；空即只许同源 |
 | `WB_MODELS` | *(空)* | `/v1/models` 对外显示的逗号分隔模型；空即全部 |
-| `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | 国内版对话主机 |
-| `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数；`0` 表示不设上限 |
+| `WB_MAX_CONCURRENT_CHAT` | `8` | 同时在飞的对话数；`0` 表示不设全局上限 |
 | `WB_POOL_MODE` | `auto` | `manual` 按优先级，`auto` 按将到期积分排序 |
-| `WB_CREDITS_REFRESH_SECS` | `43200` | 自动模式快照扫描间隔（12 小时）；`0` 关闭 |
-| `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | 请求等待空闲账号名额的时长 |
-| `WB_WELFARE_ENABLED` | `true` | 后台循环是否运行 |
-| `WB_WELFARE_GAP_SECS` | `1.0` | 两次福利调用之间的间隔 |
-| `WB_MODELS_CACHE_TTL_SECS` | `300` | 拉到的目录缓存多久 |
-| `WB_MAX_PAYLOAD_BYTES` | `16777216` | 接受的最大 JSON 请求体（16 MiB） |
-| `WB_ADMIN_SESSION_TTL_SECS` | `43200` | 口令会话活多久 |
-| `WB_CN_BILLING_UPSTREAM` | `https://www.codebuddy.cn` | 国内计费主机 |
-| `WB_CHECKIN_HOURS` | `0,8` | 允许签到的本地小时 |
-| `WB_TRAVEL_HOURS` | `1,9` | 允许旅行例行的本地小时 |
-| `WB_KEEPALIVE_HOURS` | `2` | 允许刷新令牌的本地小时 |
-| `WB_CAT_HOURS` | `1` | 允许夜猫子任务的本地小时 |
+| `WB_WELFARE_ENABLED` | `true` | 每日福利例程是否运行（自动积分扫描跟随 `WB_POOL_MODE`） |
 
-`RUST_LOG` 控制 tracing 过滤器，默认 `wb2api=info,warn`。
+对应的 `config.json` 键是 `host`、`port`、`api_keys`、`admin_keys`、
+`cors_origins`、`models`、`max_concurrent_chat`、`pool_mode`、`welfare_enabled`；
+`advertised_models` 仍作为 `models` 的别名保留。`--accounts-dir` 与
+`WB_ACCOUNTS_DIR` 同时决定凭证目录和它的 `config.json`。对外模型列表路由和
+`PATCH /admin/pool` 都只改当前进程；启动时的值来自环境变量或 `config.json`。
 
-账号目录下可选的 `config.json` 先读，环境变量覆盖在它上面——密钥留在环境里，
-偏好留在文件里。未知键会被忽略，所以旧文件对新二进制照样可用。文件只在启动时
-读取一次，改了要重启。`--accounts-dir` 与 `WB_ACCOUNTS_DIR` 同时决定凭证目录和
-它的 `config.json`。对外模型列表路由只改当前进程；启动时的值来自 `config.json`
-或 `WB_MODELS`。`PATCH /admin/pool` 也一样：运行时切换不写盘，下次启动仍读
-`WB_POOL_MODE` 或 `config.json` 的 `pool_mode`。
+### 内部常量，不是设置
+
+运维不该操心的数字固定在代码里。它们只作为设置结构体的字段存在，方便测试在不联网、
+不构造巨 body 的情况下触发边界；它们没有 `WB_*` 变量、没有 `config.json` 键，
+也不出现在 `/admin/config` 里：
+
+- 每账号两个在飞请求、等待空闲账号名额 20 秒、两次上游调用之间固定 1 秒节奏；
+- 16 MiB JSON 请求体上限、五分钟目录缓存 TTL、12 小时管理会话寿命；
+- 自动模式每 12 小时检查一次积分快照（失败最多 15 分钟后重试），手动模式不扫；
+- 福利小时窗口：签到、活跃、成长在本地 00:00 和 08:00；旅行、盲盒、连登管家在
+  01:00 和 09:00；成长在 01:00；令牌保活在 02:00。
+
+参考实现把其中大多数做成了可调项；这个网关把它们当作产品行为，运维只需要决定监听
+在哪里、谁能调用、显示哪些模型、账号怎么排序、自动化是否运行。
+
+### 测试接缝
+
+`WB_CN_CHAT_UPSTREAM` 和 `WB_CN_BILLING_UPSTREAM`（仅环境变量，平时不设）可以把
+国内对话和计费主机指到本地桩或回环镜像，用于验证。`RUST_LOG` 控制 tracing 过滤
+器，默认 `wb2api=info,warn`。
 
 API 密钥放在 `Authorization: Bearer <key>` 里（`Bearer` 大小写不敏感，值外面的
 引号会去掉），也可以放在 `x-api-key`、`api-key` 或 `x-auth-token` 里；`/v1/*`、
@@ -325,10 +334,10 @@ API 密钥放在 `Authorization: Bearer <key>` 里（`Bearer` 大小写不敏感
 `Authorization`，且应答都带 `Cache-Control: no-store`。鉴权先于请求体解析，所以
 没带凭证又发了畸形或超大请求体的请求，得到的是 `401`，不是请求体错误。
 
-JSON 请求体最多 `WB_MAX_PAYLOAD_BYTES`；超了会按路由族自己的错误形状回 `413`，
-JSON 解析失败回同形状的 `400`。`WB_MAX_CONCURRENT_CHAT` 是盖在 chat、Messages
-和 Responses 上的全局信号量：名额都被占着时新来的请求立刻得到 `503`；流式应答会
-一直占着自己的名额，直到最后一帧或客户端断开。
+JSON 请求体最多 16 MiB（内部常量）；超了会按路由族自己的错误形状回 `413`，JSON
+解析失败回同形状的 `400`。`WB_MAX_CONCURRENT_CHAT` 是盖在 chat、Messages 和
+Responses 上的全局信号量：名额都被占着时新来的请求立刻得到 `503`；流式应答会一直
+占着自己的名额，直到最后一帧或客户端断开。
 
 ## 凭证文件
 
@@ -386,9 +395,9 @@ JSON 解析失败回同形状的 `400`。`WB_MAX_CONCURRENT_CHAT` 是盖在 chat
 | `429` | 按账号、按模型的冷却，窗口取 `Retry-After` 或响应体里的重置时刻（最多六小时），不算账号失败 |
 | 其他 `5xx` 或传输错误 | 账号停放 60 秒，请求换号 |
 | 本机没有网络通路 | `503` 并提示检查本机网络；账号**不**停放，也不再试其他账号 |
-| 所有账号都忙 | 异步等待 `WB_ACCOUNT_SLOT_WAIT_SECS` 后回 `503` |
+| 所有账号都忙 | 异步等待内部 20 秒后回 `503` |
 | 全局对话名额已满 | 由 `WB_MAX_CONCURRENT_CHAT` 立刻回 `503` |
-| 请求体超过 `WB_MAX_PAYLOAD_BYTES` | 按路由族的 JSON 错误形状回 `413` |
+| 请求体超过内部 16 MiB 上限 | 按路由族的 JSON 错误形状回 `413` |
 | JSON 解析失败 | 按路由族的 JSON 错误形状回 `400` |
 | 流里带错误、中断，或者既没有 `[DONE]` 也没有结束原因 | 客户端收到终止错误帧；非流式请求回 `502`。空流算错误；Responses 只有思考没有输出时以 `empty_reasoning_only` 失败 |
 | 工具调用参数被 `max_tokens` 或断流截断 | 从折叠结果或 Responses 输出里丢掉这个调用，不会当作完整调用关闭 |

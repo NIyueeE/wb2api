@@ -590,9 +590,12 @@ async fn the_admin_config_route_reports_the_resolved_settings() {
     assert_eq!(parsed["bind"], "127.0.0.1:8788");
     assert_eq!(parsed["accounts"], 1);
     assert_eq!(parsed["apiKeys"], 1);
-    assert_eq!(parsed["welfare"]["enabled"], true);
+    assert_eq!(parsed["welfareEnabled"], true);
+    assert_eq!(parsed["maxConcurrentChat"], 8);
     assert_eq!(parsed["poolMode"], "auto");
-    assert_eq!(parsed["creditsRefreshSecs"], 43200);
+    assert!(parsed.get("maxPayloadBytes").is_none());
+    assert!(parsed.get("creditsRefreshSecs").is_none());
+    assert!(parsed.get("welfare").is_none());
 }
 
 #[tokio::test]
@@ -607,6 +610,7 @@ async fn the_pool_mode_route_reports_and_switches_the_running_pool() {
     assert_eq!(parsed["mode"], "auto");
     assert_eq!(parsed["modes"], serde_json::json!(["manual", "auto"]));
     assert_eq!(parsed["sessionBindings"], 0);
+    assert!(parsed["restrictionHoldSecs"].is_null());
     assert_eq!(parsed["accounts"][0]["uid"], "seeded-1");
     assert_eq!(parsed["accounts"][0]["fundingTier"], "unknown");
 
@@ -659,6 +663,59 @@ async fn the_pool_mode_route_reports_and_switches_the_running_pool() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"clearRestrictionHold": true})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["restrictionHoldCleared"], false);
+    assert!(parsed["restrictionHoldSecs"].is_null());
+}
+
+#[tokio::test]
+async fn a_restriction_hold_can_be_cleared_through_the_pool_route() {
+    let dir = seeded_dir("pool-clear-hold");
+    let store = AccountStore::open(&dir).unwrap_or_default();
+    let pool = Arc::new(wb2api::pool::AccountPool::new(store));
+    let state = AppState::with_pool(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            api_keys: vec!["chat-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        Arc::clone(&pool),
+        Arc::new(StubChannel),
+    );
+    let app = router(state);
+    assert!(pool.note_account_restriction("first").is_none());
+    assert!(pool.note_account_restriction("second").is_some());
+    let (_, body) = get(app.clone(), "/admin/pool", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        parsed["restrictionHoldSecs"]
+            .as_u64()
+            .is_some_and(|s| s > 0)
+    );
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"clearRestrictionHold": true})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["restrictionHoldCleared"], true);
+    assert!(parsed["restrictionHoldSecs"].is_null());
 }
 
 #[tokio::test]

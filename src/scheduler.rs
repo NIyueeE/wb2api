@@ -181,9 +181,9 @@ impl Scheduler {
     /// own snapshot timestamp: a newly added account with no snapshot is picked
     /// up on the next tick, a fresh snapshot is left alone, and a failed
     /// attempt waits `FAILED_REFRESH_RETRY` (capped by the refresh interval)
-    /// before retrying. Accounts are spaced by `WB_WELFARE_GAP_SECS`, disabled
-    /// or restricted accounts are skipped, and the shared sweep lock prevents a
-    /// race with `POST /admin/credits`.
+    /// before retrying. Accounts are spaced by the fixed one-second upstream
+    /// pace, disabled or restricted accounts are skipped, and the shared sweep
+    /// lock prevents a race with `POST /admin/credits`.
     async fn refresh_credits_if_due(&self) -> Result<()> {
         if self.pool.mode() != PoolMode::Auto || self.settings.credits_refresh.is_zero() {
             if let Ok(mut attempts) = self.last_credit_attempts.lock() {

@@ -1,21 +1,28 @@
 //! Runtime settings, resolved from the environment.
 //!
-//! Every setting has a `WB_`-prefixed environment variable and a default, so a
-//! bare `wb2api serve` works with no configuration file at all. An optional
-//! `config.json` inside the accounts directory is read first and the environment
-//! wins on top, which keeps secrets in the environment and preferences in the
-//! file.
+//! The operator-facing surface is intentionally small: where to bind, the two
+//! key sets, browser origins, the advertised model list, the pool mode, whether
+//! automation runs, and the run-wide chat cap. Everything else in [`Settings`]
+//! is an internal constant carried as a field so tests can exercise limits
+//! without a network or a huge body; those internal fields have no environment
+//! variable or `config.json` key and are deliberately not reported as knobs.
+//!
+//! Environment variables win over an optional `config.json` inside the accounts
+//! directory, so secrets can stay in the environment while preferences live in
+//! the file.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::pool::PoolMode;
 
-/// The background welfare loop's hour windows.
+/// The background welfare loop's fixed hour windows.
 ///
 /// Each field lists the local hours (0–23) at which the matching routine may
-/// run. An empty list means "never on its own"; the operator still triggers the
-/// routine by hand with `wb2api welfare`.
+/// run. These are internal defaults, not operator configuration: the operator
+/// pauses the routines with `WB_WELFARE_ENABLED=false`, lets auto mode's credit
+/// sweep follow `WB_POOL_MODE`, or triggers a cycle by hand with
+/// `POST /admin/welfare`.
 #[derive(Debug, Clone)]
 pub struct SchedulerSettings {
     /// Hours at which the daily check-in and activity report may run.
@@ -61,26 +68,29 @@ pub struct Settings {
     /// This is a display list, not an access rule: a model that is not
     /// advertised still works when a client calls it by id.
     pub advertised_models: Vec<String>,
-    /// How many chat requests may be in flight at once.
+    /// How many chat requests may be in flight at once (`WB_MAX_CONCURRENT_CHAT`).
+    /// Zero disables the global cap; per-account slots still apply.
     pub max_concurrent_chat: usize,
-    /// The largest JSON request body the API will read, in bytes.
+    /// Internal: the largest JSON request body the API will read, in bytes
+    /// (16 MiB). There is no configuration key; an operator needing a huge
+    /// body uses a streaming/compact flow instead.
     pub max_payload_bytes: usize,
-    /// How long a request waits for a free per-account slot.
+    /// Internal: how long a request waits for a free per-account slot (20s).
     pub account_slot_wait: Duration,
-    /// The pause between two welfare calls, the upstream's anti-bot floor.
+    /// Internal: the pause between two upstream calls (1s anti-bot floor).
     pub welfare_gap: Duration,
-    /// How long a fetched model catalogue stays fresh.
+    /// Internal: how long a fetched model catalogue stays fresh (5 minutes).
     pub models_cache_ttl: Duration,
-    /// How the pool orders accounts for new conversations.
+    /// How the pool orders accounts for new conversations (`WB_POOL_MODE`).
     pub pool_mode: PoolMode,
-    /// How often auto mode refreshes stale credit snapshots; zero disables the
-    /// background sweep.
+    /// Internal: how often auto mode checks credit snapshots (12 hours).
     pub credits_refresh: Duration,
-    /// How long an admin session lives once a password login mints it.
+    /// Internal: how long an admin session lives after a password login (12h).
     pub session_ttl: Duration,
-    /// Whether the background welfare loop runs at all.
+    /// Whether the welfare routines run (`WB_WELFARE_ENABLED`). Auto mode's
+    /// credit sweep follows `pool_mode` independently.
     pub welfare_enabled: bool,
-    /// The hour windows of the welfare loop.
+    /// Internal: the fixed hour windows of the welfare loop.
     pub scheduler: SchedulerSettings,
 }
 
@@ -206,18 +216,6 @@ impl Settings {
         if let Some(value) = env_usize("WB_MAX_CONCURRENT_CHAT") {
             self.max_concurrent_chat = value;
         }
-        if let Some(value) = env_usize("WB_MAX_PAYLOAD_BYTES") {
-            self.max_payload_bytes = value;
-        }
-        if let Some(value) = env_u64("WB_ACCOUNT_SLOT_WAIT_SECS") {
-            self.account_slot_wait = Duration::from_secs(value);
-        }
-        if let Some(value) = env_f64("WB_WELFARE_GAP_SECS") {
-            self.welfare_gap = Duration::from_secs_f64(value);
-        }
-        if let Some(value) = env_u64("WB_MODELS_CACHE_TTL_SECS") {
-            self.models_cache_ttl = Duration::from_secs(value);
-        }
         if let Some(value) = env_string("WB_POOL_MODE") {
             if let Some(mode) = PoolMode::parse(&value) {
                 self.pool_mode = mode;
@@ -225,23 +223,9 @@ impl Settings {
                 tracing::warn!("ignoring unknown WB_POOL_MODE {value:?}: expected manual or auto");
             }
         }
-        if let Some(value) = env_u64("WB_CREDITS_REFRESH_SECS") {
-            self.credits_refresh = Duration::from_secs(value);
-        }
-        if let Some(value) = env_u64("WB_ADMIN_SESSION_TTL_SECS") {
-            self.session_ttl = Duration::from_secs(value);
-        }
         if let Some(value) = env_bool("WB_WELFARE_ENABLED") {
             self.welfare_enabled = value;
         }
-        self.scheduler.checkin_hours =
-            env_hours("WB_CHECKIN_HOURS").unwrap_or(self.scheduler.checkin_hours.clone());
-        self.scheduler.travel_hours =
-            env_hours("WB_TRAVEL_HOURS").unwrap_or(self.scheduler.travel_hours.clone());
-        self.scheduler.keepalive_hours =
-            env_hours("WB_KEEPALIVE_HOURS").unwrap_or(self.scheduler.keepalive_hours.clone());
-        self.scheduler.cat_hours =
-            env_hours("WB_CAT_HOURS").unwrap_or(self.scheduler.cat_hours.clone());
     }
 
     /// Applies one key from `config.json`; unknown keys are ignored so an older
@@ -276,7 +260,7 @@ impl Settings {
                         .collect();
                 }
             }
-            "advertised_models" => {
+            "models" | "advertised_models" => {
                 if let Some(list) = value.as_array() {
                     self.advertised_models = list
                         .iter()
@@ -300,17 +284,6 @@ impl Settings {
                         usize::try_from(count).unwrap_or(self.max_concurrent_chat);
                 }
             }
-            "max_payload_bytes" => {
-                if let Some(count) = value.as_u64() {
-                    self.max_payload_bytes =
-                        usize::try_from(count).unwrap_or(self.max_payload_bytes);
-                }
-            }
-            "models_cache_ttl_secs" => {
-                if let Some(secs) = value.as_u64() {
-                    self.models_cache_ttl = Duration::from_secs(secs);
-                }
-            }
             "pool_mode" => {
                 if let Some(mode) = value.as_str().and_then(PoolMode::parse) {
                     self.pool_mode = mode;
@@ -318,43 +291,14 @@ impl Settings {
                     tracing::warn!("ignoring unknown pool_mode {text:?}: expected manual or auto");
                 }
             }
-            "credits_refresh_secs" => {
-                if let Some(secs) = value.as_u64() {
-                    self.credits_refresh = Duration::from_secs(secs);
-                }
-            }
-            "session_ttl_secs" => {
-                if let Some(secs) = value.as_u64() {
-                    self.session_ttl = Duration::from_secs(secs);
-                }
-            }
-            "welfare_gap_secs" => {
-                if let Some(secs) = value.as_f64() {
-                    self.welfare_gap = Duration::from_secs_f64(secs);
-                }
-            }
             "welfare_enabled" => {
                 if let Some(flag) = value.as_bool() {
                     self.welfare_enabled = flag;
                 }
             }
-            "checkin_hours" => self.scheduler.checkin_hours = hours(value).unwrap_or_default(),
-            "travel_hours" => self.scheduler.travel_hours = hours(value).unwrap_or_default(),
-            "keepalive_hours" => self.scheduler.keepalive_hours = hours(value).unwrap_or_default(),
-            "cat_hours" => self.scheduler.cat_hours = hours(value).unwrap_or_default(),
             _ => {}
         }
     }
-}
-
-/// Reads a JSON array of hours.
-fn hours(value: &serde_json::Value) -> Option<Vec<u32>> {
-    value.as_array().map(|list| {
-        list.iter()
-            .filter_map(serde_json::Value::as_u64)
-            .filter_map(|hour| u32::try_from(hour).ok())
-            .collect()
-    })
 }
 
 /// Reads a `WB_`-prefixed string variable.
@@ -368,17 +312,7 @@ fn env_u16(name: &str) -> Option<u16> {
 }
 
 /// Reads a `WB_`-prefixed integer variable, ignoring unparsable values.
-fn env_u64(name: &str) -> Option<u64> {
-    env_string(name).and_then(|value| value.trim().parse().ok())
-}
-
-/// Reads a `WB_`-prefixed integer variable, ignoring unparsable values.
 fn env_usize(name: &str) -> Option<usize> {
-    env_string(name).and_then(|value| value.trim().parse().ok())
-}
-
-/// Reads a `WB_`-prefixed float variable, ignoring unparsable values.
-fn env_f64(name: &str) -> Option<f64> {
     env_string(name).and_then(|value| value.trim().parse().ok())
 }
 
@@ -389,16 +323,6 @@ fn env_bool(name: &str) -> Option<bool> {
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
-    })
-}
-
-/// Reads a comma-separated list of hours.
-fn env_hours(name: &str) -> Option<Vec<u32>> {
-    env_string(name).map(|value| {
-        value
-            .split(',')
-            .filter_map(|hour| hour.trim().parse::<u32>().ok())
-            .collect()
     })
 }
 
@@ -431,12 +355,17 @@ mod tests {
         settings.set("host", &serde_json::json!("0.0.0.0"));
         settings.set("welfare_enabled", &serde_json::json!(false));
         settings.set("api_keys", &serde_json::json!(["k1", "k2"]));
-        settings.set("checkin_hours", &serde_json::json!([3, 21]));
+        settings.set("models", &serde_json::json!(["hy3", "glm-5*"]));
+        settings.set("max_concurrent_chat", &serde_json::json!(16));
         assert_eq!(settings.port, 9000);
         assert_eq!(settings.host, "0.0.0.0");
         assert!(!settings.welfare_enabled);
         assert_eq!(settings.api_keys, vec!["k1".to_owned(), "k2".to_owned()]);
-        assert_eq!(settings.scheduler.checkin_hours, vec![3, 21]);
+        assert_eq!(
+            settings.advertised_models,
+            vec!["hy3".to_owned(), "glm-5*".to_owned()]
+        );
+        assert_eq!(settings.max_concurrent_chat, 16);
     }
 
     #[test]
@@ -470,21 +399,49 @@ mod tests {
     }
 
     #[test]
-    fn the_session_ttl_is_configurable() {
+    fn internal_tunables_have_no_config_key() {
         let mut settings = Settings::default();
-        settings.set("session_ttl_secs", &serde_json::json!(90));
-        settings.set("models_cache_ttl_secs", &serde_json::json!(30));
-        assert_eq!(settings.session_ttl, Duration::from_secs(90));
-        assert_eq!(settings.models_cache_ttl, Duration::from_secs(30));
+        let before = settings.clone();
+        for (key, value) in [
+            ("max_payload_bytes", serde_json::json!(1)),
+            ("models_cache_ttl_secs", serde_json::json!(1)),
+            ("session_ttl_secs", serde_json::json!(1)),
+            ("welfare_gap_secs", serde_json::json!(0.0)),
+            ("credits_refresh_secs", serde_json::json!(1)),
+            ("checkin_hours", serde_json::json!([3])),
+            ("travel_hours", serde_json::json!([3])),
+            ("keepalive_hours", serde_json::json!([3])),
+            ("cat_hours", serde_json::json!([3])),
+        ] {
+            settings.set(key, &value);
+        }
+        assert_eq!(settings.max_payload_bytes, before.max_payload_bytes);
+        assert_eq!(settings.models_cache_ttl, before.models_cache_ttl);
+        assert_eq!(settings.session_ttl, before.session_ttl);
+        assert_eq!(settings.welfare_gap, before.welfare_gap);
+        assert_eq!(settings.credits_refresh, before.credits_refresh);
+        assert_eq!(
+            settings.scheduler.checkin_hours,
+            before.scheduler.checkin_hours
+        );
+        assert_eq!(
+            settings.scheduler.travel_hours,
+            before.scheduler.travel_hours
+        );
+        assert_eq!(
+            settings.scheduler.keepalive_hours,
+            before.scheduler.keepalive_hours
+        );
+        assert_eq!(settings.scheduler.cat_hours, before.scheduler.cat_hours);
     }
 
     #[test]
-    fn the_pool_mode_and_credit_refresh_are_configurable() {
+    fn the_pool_mode_and_model_list_are_configurable() {
         let mut settings = Settings::default();
         settings.set("pool_mode", &serde_json::json!("manual"));
-        settings.set("credits_refresh_secs", &serde_json::json!(1800));
+        settings.set("advertised_models", &serde_json::json!(["hy3"]));
         assert_eq!(settings.pool_mode, PoolMode::Manual);
-        assert_eq!(settings.credits_refresh, Duration::from_mins(30));
+        assert_eq!(settings.advertised_models, vec!["hy3".to_owned()]);
         settings.set("pool_mode", &serde_json::json!("not-a-mode"));
         assert_eq!(
             settings.pool_mode,
@@ -511,16 +468,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wb2api-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
-        std::fs::write(dir.join("config.json"), r#"{"session_ttl_secs":12345}"#)
-            .unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"pool_mode":"manual","models":["hy3"],"session_ttl_secs":12345}"#,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
         let settings = Settings::from_env_with_accounts_dir(dir.clone());
-        assert_eq!(settings.session_ttl, Duration::from_secs(12345));
+        assert_eq!(settings.pool_mode, PoolMode::Manual);
+        assert_eq!(settings.advertised_models, vec!["hy3".to_owned()]);
+        assert_eq!(
+            settings.session_ttl,
+            crate::session::DEFAULT_SESSION_TTL,
+            "an internal field has no config key"
+        );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn hour_lists_skip_junk() {
-        assert_eq!(hours(&serde_json::json!([1, "x", 30])), Some(vec![1, 30]));
-        assert_eq!(hours(&serde_json::json!("nope")), None);
     }
 }

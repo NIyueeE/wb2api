@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The exposed configuration is now only operator policy.** The operator-facing
+  environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
+  `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,
+  `WB_MAX_CONCURRENT_CHAT`, `WB_POOL_MODE` and `WB_WELFARE_ENABLED`; the
+  optional `config.json` uses the matching lower-case keys (`models` as the
+  canonical spelling, `advertised_models` kept as an alias), and
+  `GET /admin/config` reports only those settings plus counts. Internal pacing,
+  slot waiting, the 16 MiB body cap, catalogue TTL, admin session lifetime,
+  credit-refresh interval and welfare hour windows are fixed constants: they
+  have no environment variable or config key and no longer appear as reported
+  knobs. The two upstream-host overrides remain env-only test seams.
 - **The account pool now has `manual` and `auto` modes, with `auto` as the
   default.** Manual orders new conversations by operator priority; auto drains
   the soonest-expiring spendable credits first, using priority only as a
@@ -17,13 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alternative. Switching modes (or clearing bindings) starts the new order
   immediately; known-empty accounts are not used in auto while a funded
   candidate exists. `GET/PATCH /admin/pool` inspects the effective order and
-  switches mode or clears bindings at runtime.
+  switches mode, clears bindings or lifts the 30-minute restriction-wave hold at
+  runtime; it also reports that hold alongside the effective order.
 - **Auto mode keeps credit data fresh and handles `402` as account-scoped.**
-  `WB_CREDITS_REFRESH_SECS` (default 12 hours; `0` disables) checks each enabled
-  account's snapshot against that interval, picking up a newly added account on
-  the next tick and retrying failures sooner (at most 15 minutes); a `402`
-  response parks the account for 60 seconds, rotates the request and refreshes
-  its snapshot in the background. Selection recomputes package deadlines live
+  A fixed 12-hour per-account check picks up a newly added account on the next
+  tick and retries failures sooner (at most 15 minutes); a `402` response parks
+  the account for 60 seconds, rotates the request and refreshes its snapshot in
+  the background. Selection recomputes package deadlines live
   from `expireTime`; if every attempt ends in `402`, the client receives a `402`
   with OpenAI type/code `insufficient_quota`.
 - **Outbound chat bodies now follow the upstream's stricter protocol.**
@@ -46,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials are accepted (admin routes keep `Authorization`); authentication
   runs before JSON parsing; malformed JSON answers `400` and an oversized body
   `413` in the route family's own error shape; `WB_MAX_CONCURRENT_CHAT` is now a
-  real global semaphore and `WB_MAX_PAYLOAD_BYTES` defaults to 16 MiB.
+  real global semaphore; the JSON body cap is a fixed 16 MiB.
 - **Long-lived account state is preserved and restrictions are remembered.** A
   `403 / 11140` restriction parks the credential for two hours in its file,
   answers without rotating the request, and pauses the pool for 30 minutes once
@@ -58,7 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in credit answers; a cycle that earns credits refreshes that account's
   snapshot; a credit sweep clears its busy flag through a drop guard and tries
   expired tokens; the API balance summary counts only enabled accounts; the
-  catalogue honours `WB_MODELS_CACHE_TTL_SECS`, refreshes single-flight, keeps
+  catalogue uses a fixed five-minute TTL, refreshes single-flight, keeps
   the last remote list on a failed refresh, falls back to bundled metadata for
   missing fields, and refuses to downgrade a known-paid model on a live `x0.00`.
 - **The welfare scheduler runs the routines each window owns.** Check-in hours
@@ -268,7 +279,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controls; a global budget cannot be walked around by rotating source
   addresses. The derivation runs on a blocking thread so 600,000 iterations
   never occupy an async worker.
-- `WB_ADMIN_SESSION_TTL_SECS` moves the session lifetime (default 12 hours).
+- Sessions live for 12 hours (fixed, not a setting).
 - `welfare::run_account`: the one place that runs a cycle and persists what it
   learned, shared by the scheduler and the admin route.
 - `docs/architecture.md`: the module layout, the request flow, the extension
@@ -339,7 +350,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catalogue constructed for one answer starts with an empty cache, so its TTL
   could only ever apply inside that request's lifetime. That is both a waste and
   a fingerprint — a client polling the model list looks like a scanner. The
-  catalogue now lives in `AppState`, `WB_MODELS_CACHE_TTL_SECS` governs it for
+  catalogue now lives in `AppState`; a fixed five-minute TTL governs it for
   real, and the forced refresh `/admin/models` performs leaves the fresh answer
   in the cache the public route reads.
 - `GET /admin/stats`: the since-start counters, so a panel can answer "is it
@@ -423,7 +434,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET`, `POST` and `DELETE /admin/models-config`: the list of models `/v1/models`
   advertises. An entry is an exact model id or a prefix ending in `*`, so `glm-5*`
   covers the family without naming every member; `WB_MODELS` sets it from the
-  environment and `config.json`'s `advertised_models` keeps it across a restart.
+  environment and `config.json`'s `models` (alias `advertised_models`) keeps it
+  across a restart.
   It is a *display* filter, and it is documented as one everywhere it appears: a
   model that is not advertised still answers a request that names it, so hiding
   one from a picker cannot break a client that already knows its id. A list that

@@ -33,9 +33,8 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   documentation or chat. Temporary test keys live in the environment and are
   removed when the test ends.
 - For API-only validation start with `WB_WELFARE_ENABLED=false` and, unless the
-  auto-mode billing sweep is what is under test, `WB_CREDITS_REFRESH_SECS=0`. A
-  manual `/admin/welfare` run is a separate decision because it can claim
-  rewards.
+  auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
+  `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. A release exists only when a `v*` tag exists; the
   manifest is `0.1.0` and no release tag has been published.
 - Configuration is environment variables plus an optional `config.json`, read
@@ -50,6 +49,19 @@ These were settled during the 2026-12-16 hardening and live-validation work:
 
 ## Current state (2026-12-17)
 
+- **The exposed configuration was trimmed to operator policy.** The only
+  operator environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
+  `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,
+  `WB_MAX_CONCURRENT_CHAT`, `WB_POOL_MODE` and `WB_WELFARE_ENABLED`; the
+  optional `config.json` uses the matching lower-case keys (`models`, with
+  `advertised_models` as an alias). `WB_CN_CHAT_UPSTREAM` and
+  `WB_CN_BILLING_UPSTREAM` remain env-only test seams. Internal pacing, slot
+  waits, the 16 MiB body cap, catalogue TTL, admin session lifetime, auto
+  credit-check interval and welfare hour windows are fixed constants with no
+  env/config key and no `/admin/config` field. `/admin/config` now reports only
+  the operator settings plus account/key counts.
+  `/admin/pool` also reports the restriction-wave hold and accepts
+  `clearRestrictionHold` to lift it. **Tests: 461 unit + 98 router + 5 CLI.**
 - **The pool-mode pass added manual and auto selection with credit-aware
   routing.** `auto` is now the default: new conversations drain soonest-expiring
   spendable credits first, then unknown, permanent and known-empty accounts;
@@ -58,13 +70,13 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   priority. Both modes let a conversation's warm account win while it is
   eligible and has a free slot; mode switches and `clearAffinity` clear bindings.
   `GET/PATCH /admin/pool` shows the effective order and switches mode or clears
-  bindings at runtime (not persisted). Auto mode checks each account's snapshot
-  against `WB_CREDITS_REFRESH_SECS` (default 12h; `0` disables), picks up newly
-  added accounts on the next tick and retries failed refreshes sooner; expiry is
-  recomputed live from `expireTime`. `402` now parks for 60s, rotates and
-  refreshes the snapshot, returning `insufficient_quota` only after all
-  attempts.
-  **Tests: 461 unit + 97 router + 5 CLI.**
+  bindings at runtime (not persisted), and reports/clears the restriction-wave
+  hold. Auto mode checks each account's snapshot
+  against the fixed 12-hour interval, picks up newly added accounts on the next
+  tick and retries failed refreshes sooner; expiry is recomputed live from
+  `expireTime`. `402` now parks for 60s, rotates and refreshes the snapshot,
+  returning `insufficient_quota` only after all attempts.
+  Tests at the end of that pass: 461 unit + 97 router + 5 CLI.
 - **The reference-review pass on 2026-12-17 hardened the WorkBuddy protocol and
   its operator surface.** Outbound chat bodies clean known client fingerprints,
   normalise tool schemas, pair tool calls and results, fill empty text parts,
@@ -75,7 +87,7 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   does not rotate the request, and pauses the pool for 30 minutes after two
   distinct accounts in 15 minutes. The API accepts `x-api-key`/`api-key`/
   `x-auth-token` and case-insensitive bearer credentials, authenticates before
-  body parsing, enforces `WB_MAX_PAYLOAD_BYTES` (16 MiB default) and the global
+  body parsing, enforces the internal 16 MiB body cap and the global
   `WB_MAX_CONCURRENT_CHAT` semaphore, and answers family-shaped `400`/`413`.
   Responses now emits real output items in `response.completed`, supports custom
   tools, namespaces, images, replayed items and a compactable `compaction`
@@ -242,12 +254,24 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   `/admin/pool` reported `auto`, a live snapshot sweep changed the account's
   `fundingTier` from `empty` to `expiring` with an absolute `expiresAt`, and
   `PATCH`/`clearAffinity` toggled correctly.
+- **Only operator policy is configuration; the rest is product behaviour.** A
+  personal gateway should not make its owner tune anti-bot pacing, cache TTLs,
+  slot waits, session lifetime, credit-check cadence or welfare hour windows.
+  Those are fixed internal constants (still fields on `Settings` so tests can
+  drive limits without a network or a giant body) and are absent from
+  `config.json`, `WB_*` variables and `/admin/config`. The operator keeps the
+  choices that actually depend on their deployment: bind address, credentials,
+  CORS origins, advertised models, the run-wide chat cap, pool mode, and
+  whether welfare runs. This also keeps the upstream-facing pacing out of
+  accidental misconfiguration; the reference's many knobs were deliberately not
+  copied. `config.json` now uses canonical lower-case keys, with
+  `advertised_models` retained only as a compatibility alias for `models`.
 - **The credit snapshot lives on the credential; auto mode keeps it fresh.**
   `GET /admin/credits` folds the snapshots already stored; `POST` sweeps the pool
   with the welfare gap and reports `busy` rather than queueing a second sweep.
   Auto mode also runs the sweep from the scheduler for missing/stale snapshots
-  every `WB_CREDITS_REFRESH_SECS` (default 12h; `0` disables), sharing one sweep
-  lock with `POST /admin/credits` and spacing accounts by the welfare gap.
+  against a fixed 12-hour per-account interval, sharing one sweep lock with
+  `POST /admin/credits` and spacing accounts by the fixed one-second pace.
   Ranking recomputes package deadlines live from `expireTime`, so a snapshot
   that crossed a deadline between sweeps is not treated as spendable. A failed
   refresh keeps the last snapshot and says so — replacing a usable balance with
@@ -670,16 +694,20 @@ upstream:
   Those paths are covered by deterministic router/unit tests; no real account
   was subjected to an artificial refusal or paid call.
 
-## Verification record (2026-12-17 pool modes)
+## Verification record (2026-12-17 pool modes, pre-config-trim)
+
+> This record was taken before the configuration-surface trim; the temporary
+> refresh-interval knob and the internal fields in `/admin/config` it mentions
+> no longer exist. The final config-surface record follows below.
 
 - **The local check chain is green.** `just check` ran `cargo fmt`, the secret
   scan, docs alignment, `cargo machete`, strict clippy, `cargo audit`,
   `cargo deny check` and the full suite. Tests: **461 unit + 97 router + 5 CLI**,
   all passing.
 - **The live gateway ran in default `auto` mode with a temporary local API and
-  admin key, `WB_WELFARE_ENABLED=false` and `WB_CREDITS_REFRESH_SECS=0`.** The
-  `/admin/config` answer reported `poolMode: "auto"` and
-  `creditsRefreshSecs: 0`; `/admin/pool` reported `mode: "auto"`,
+  admin key, `WB_WELFARE_ENABLED=false` and the then-current refresh-interval
+  knob set to 0.** The `/admin/config` answer reported `poolMode: "auto"` and
+  the then-current `creditsRefreshSecs: 0`; `/admin/pool` reported `mode: "auto"`,
   `sessionBindings: 0` and the account's current `fundingTier`. A free-model
   (`hy4flash-free`) chat succeeded while the only account was known-empty
   (`content: ok`, `credit: 0`), and `/admin/pool` then showed one live binding.
@@ -687,9 +715,9 @@ upstream:
   on the no-op), `clearAffinity` reported `affinityCleared: 1`, and empty or
   unknown-mode bodies answered `400`. No paid model was called and no welfare
   routine was run.
-- **The auto-mode snapshot sweep ran live.** Restarting with
-  `WB_CREDITS_REFRESH_SECS=60` and default `auto` made the scheduler run at
-  startup; the log ring recorded `auto mode refreshed credits for 1/1
+- **The auto-mode snapshot sweep ran live.** Restarting with the then-current
+  refresh-interval knob at 60 seconds and default `auto` made the scheduler run
+  at startup; the log ring recorded `auto mode refreshed credits for 1/1
   account(s)`, `/admin/credits` showed a fresh `updatedAt` and a real non-zero
   expiring balance, and `/admin/pool` changed that account's `fundingTier` from
   `empty` to `expiring` with an absolute `expiresAt`. The process was stopped
@@ -697,4 +725,33 @@ upstream:
 - **No live `402` or two-account ranking was forced.** The 402 mapping/rotation
   classification, multi-account tier ordering, tie-breaks, sticky-versus-expiry
   and known-empty filter are covered by unit and router tests.
+
+## Verification record (2026-12-17 config surface)
+
+- **The local check chain is green on the final tree.** `just check` ran fmt,
+  secret scan, docs alignment, machete, strict clippy, audit, deny and the full
+  suite. Tests: **461 unit + 98 router + 5 CLI**, all passing.
+- **The trimmed live surface was exercised with default `auto` mode,
+  `WB_WELFARE_ENABLED=false`, temporary keys and no removed setting variables.**
+  `GET /admin/config` returned exactly the operator contract: `bind`,
+  `accountsDir`, `accounts`, `apiKeys`, `adminKeys`, `corsOrigins`,
+  `maxConcurrentChat`, `poolMode`, `welfareEnabled`; internal fields
+  (`maxPayloadBytes`, `accountSlotWaitSecs`, `modelsCacheTtlSecs`,
+  `creditsRefreshSecs`, the welfare window block) were absent. `GET /admin/pool`
+  showed `auto`, zero bindings, a null restriction hold, and the account's
+  `expiring` tier; the router tests cover reporting and clearing the hold via
+  `clearRestrictionHold`.
+- **A free-model chat still worked in `auto` mode and created one binding.**
+  The reply was `ok` with `credit: 0`; `PATCH /admin/pool` with
+  `{"clearAffinity":true}` reported `affinityCleared: 1`. The account's snapshot
+  was fresh, so no background billing sweep was logged during this check; the
+  earlier pre-trim record above is the live proof of the sweep path, now fixed
+  at a 12-hour interval and covered by deterministic tests.
+- **No paid model and no welfare routine were used.** The gateway was stopped
+  after the check.
+- **A final manual-mode check (`WB_POOL_MODE=manual`, `WB_WELFARE_ENABLED=false`)
+  confirmed `/admin/config` still reports only the operator fields, and
+  `/admin/pool` reports `restrictionHoldSecs: null` and accepts
+  `{"clearRestrictionHold":true}` (answering `restrictionHoldCleared: false`
+  when no hold is active). No tag was created.
 

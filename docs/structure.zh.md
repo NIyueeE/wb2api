@@ -6,7 +6,7 @@
 |------|------|
 | `src/main.rs` | CLI：只有一个命令 `serve`，外加绑定参数 |
 | `src/lib.rs` | crate 根：模块清单、再导出、扩展点说明 |
-| `src/config.rs` | 环境变量优先的设置，可选 `config.json` |
+| `src/config.rs` | 精简运维设置面、环境变量优先的可选 `config.json` 与内部常量 |
 | `src/error.rs` | 错误类型及其 OpenAI / Anthropic 映射 |
 | `src/realm.rs` | 国内上游端点，以及可固定的 base |
 | `src/identity.rs` | 桌面端 / VSCode / CLI 三套出站头族 |

@@ -111,7 +111,7 @@ curl -s -X POST localhost:8788/admin/session \
 在它之上搭看板之前，有三个性质值得知道：
 
 - **十二小时，不是七天。** 看板会话不是刷新令牌；窗口越短，漏出去的令牌越不
-  值钱。`WB_ADMIN_SESSION_TTL_SECS` 可以调整。
+  值钱。12 小时寿命是固定的；需要长期跑的自动化请用管理密钥。
 - **重启即失效。** 会话按设计只在进程内，所以重启网关会把每个浏览器登出。密
   码倒是能留下——死的只是令牌。
 - **最多同时十六个。** 忘了关的看板不会把运维者锁在自己的网关外面；被淘汰的是
@@ -294,7 +294,7 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 
 `/v1/models`（以及不带版本号的 `/models`）在没有账号能服务某个区域时也能应答，
 但它更希望有：它会用一个可用凭证去问上游的 `/v3/config`，把答案整形成
-`OpenAI` 的 model 条目，并按 `WB_MODELS_CACHE_TTL_SECS`（默认 300）缓存。
+`OpenAI` 的 model 条目，并缓存五分钟。
 
 线上目录每个 agent 带一份模型列表，而且彼此不一致。网关优先取 `cli` agent 的
 那份，没有就退到最宽的那份，因为这些才是客户端真能调的 id。每个模型的元数据之
@@ -371,8 +371,8 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 答案，不是该靠猜测填上的空缺。`counts` 把三种情况汇总，面板不用遍历列表就能显示
 "27 个模型里 19 个有标价"。
 
-倍率变化对 `/v1/models` 生效要等 `WB_MODELS_CACHE_TTL_SECS`；`/admin/models` 立即
-抓，而且因为目录是共享的，它会把新鲜答案留在公共路由读的那份缓存里。
+倍率变化对 `/v1/models` 生效最多等五分钟；`/admin/models` 立即抓，而且因为目录是
+共享的，它会把新鲜答案留在公共路由读的那份缓存里。
 
 ### 选择对外显示哪些模型
 
@@ -393,21 +393,22 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 条目是一个精确的模型 id，或者一个以 `*` 结尾的前缀，所以 `glm-5*` 覆盖整个家族，
 不必逐个点名。`GET` 读回这份列表，`DELETE` 清空它、重新显示全部。这个路由只改
-当前进程；重启后会重新读取 `config.json` 的 `advertised_models` 或 `WB_MODELS`。
+当前进程；重启后会重新读取 `config.json` 的 `models` 或 `WB_MODELS`。
 启动时环境变量优先。
 
 两件事值得知道。一个什么都没匹配上的列表会显示**空**，所以打错字表现出来的是空的
 选择器，而不是悄悄显示全部。而且这是一个*显示*过滤器：没被显示的模型仍然答得出
 点名它的请求，所以把一个模型从选择器里藏掉，不会弄坏已经知道它 id 的客户端。
 
-`GET /admin/config` 报告这个进程解析出来的设置，密钥只给个数不给值：
+`GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 
 ```json
-{"bind":"127.0.0.1:8788","accountsDir":"./accounts","apiKeys":1,"adminKeys":1,
- "maxConcurrentChat":8,"modelsCacheTtlSecs":300,
- "welfare":{"enabled":true,"gapSecs":1.0,"checkinHours":[0,8],"travelHours":[1,9],
-            "keepaliveHours":[2],"catHours":[1]}}
+{"bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+ "apiKeys":1,"adminKeys":1,"corsOrigins":[],"maxConcurrentChat":8,
+ "poolMode":"auto","welfareEnabled":true}
 ```
+
+内部节奏、上限和福利窗口刻意不出现：它们不是旋钮，这个接口也不把它们包装成旋钮。
 
 ## 调用端点
 
@@ -427,10 +428,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 发 `x-api-key` 的 Anthropic SDK 和发 bearer 的 `OpenAI` 客户端一样能用。管理路由
 只读 `Authorization`。
 
-JSON 请求体最多 `WB_MAX_PAYLOAD_BYTES`（默认 16 MiB）。超了回 `413`，JSON 解析
-失败回 `400`，都按路由族自己的 JSON 错误形状；鉴权先于请求体，所以没带凭证的调用
-方拿到的是 `401`。同时在飞的对话数最多 `WB_MAX_CONCURRENT_CHAT`（默认 8），超了
-立刻回 `503`，不排队。
+JSON 请求体最多 16 MiB（固定上限）。超了回 `413`，JSON 解析失败回 `400`，都按
+路由族自己的 JSON 错误形状；鉴权先于请求体，所以没带凭证的调用方拿到的是 `401`。
+同时在飞的对话数最多 `WB_MAX_CONCURRENT_CHAT`（默认 8），超了立刻回 `503`，不排
+队。
 
 非流式对话把上游的流折叠成一个对象：
 
@@ -585,8 +586,7 @@ event: response.completed          （response.output 带上每一项）
 
 派发先筛出已启用、当前能服务国内（不在风控窗口、不在冷却、令牌有效，且没有被
 模型冷却或满配额窗口排除）的账号。一个账号最多同时挂两个请求
-（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有可用账号都忙时，请求最多异步等
-`WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
+（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有可用账号都忙时，请求最多异步等 20 秒再失败，因为池子忙是瞬时状态，不是配置错误。
 
 ### 会话粘滞性与两种排序模式
 
@@ -608,7 +608,7 @@ user 消息推导，从第一轮起就稳定。失败的账号从绑定里降级
   4. 已知为空的账号。
   `priority` 只在同一到期（或同一未知/长期）档内破平，到期和优先级都相同的账号
   轮询。只要还有非空候选，已知为空的账号就**不会**被用：有余额的账号只是忙时，
-  请求会等名额（最多 `WB_ACCOUNT_SLOT_WAIT_SECS`），而不是把请求浪费在空账号上。
+  请求会等名额（最多 20 秒），而不是把请求浪费在空账号上。
   所有候选都已知为空时，仍按正常顺序和粘滞性使用。
 - **`manual`**用运维设置
   [`priority`](#读取和修改池子)：有闲位的最高优先级组先走，组内轮询，只有上面
@@ -619,12 +619,12 @@ user 消息推导，从第一轮起就稳定。失败的账号从绑定里降级
 所有对话立刻按新顺序走，就清空绑定。
 
 自动模式读凭证上的积分快照。后台循环在 `auto` 模式下逐个检查已启用、不在风控中
-的账号：快照缺失，或比 `WB_CREDITS_REFRESH_SECS`（默认 12 小时；`0` 关闭扫描）更
-旧，就刷新；新鲜的快照不动。所以新加的账号下一个 tick 就会被发现；失败后最多等
-15 分钟再试（配置的间隔更短时按更短的来）。账号之间按福利间隔岔开，并且和
-`POST /admin/credits` 共用一把锁。上游回 `402` 时，失败账号停 60 秒、请求换到别的
-账号，并在后台刷新该账号的快照，所以自动排序很快会纠正过期余额。判断到期时按包裹
-里存的截止时间对当前时钟重新计算，不会把快照之后已经到期的积分继续当成可花。
+的账号：快照缺失，或比固定 12 小时间隔更旧，就刷新；新鲜的快照不动。所以新加的
+账号下一个 tick 就会被发现；失败后最多等 15 分钟再试。账号之间按固定的一秒上游
+节奏岔开，并且和 `POST /admin/credits` 共用一把锁。上游回 `402` 时，失败账号停
+60 秒、请求换到别的账号，并在后台刷新该账号的快照，所以自动排序很快会纠正过期
+余额。判断到期时按包裹里存的截止时间对当前时钟重新计算，不会把快照之后已经到期的
+积分继续当成可花。
 
 模式和生效顺序不用猜：
 
@@ -634,6 +634,7 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
 
 ```json
 {"mode":"auto","modes":["manual","auto"],"sessionBindings":2,
+ "restrictionHoldSecs":null,
  "accounts":[
    {"uid":"demo-uid-0001","priority":0,"fundingTier":"expiring","expiresAt":1797200000},
    {"uid":"demo-uid-0002","priority":50,"fundingTier":"unknown","expiresAt":null},
@@ -652,12 +653,18 @@ curl -s -X PATCH -H 'Authorization: Bearer <token>' \
 curl -s -X PATCH -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"clearAffinity":true}' \
   localhost:8788/admin/pool
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"clearRestrictionHold":true}' \
+  localhost:8788/admin/pool
 ```
 
 切换模式会清空所有对话绑定（免得新策略被旧的热对话稀释）并重置轮询游标；应答会
-报 `changed`、`affinityCleared` 和剩余的 `sessionBindings`。运行时切换不写盘：
-下次启动仍用 `WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）或 `config.json`
-的 `pool_mode`。
+报 `changed`、`affinityCleared`、`restrictionHoldCleared`，以及剩余的
+`sessionBindings`/`restrictionHoldSecs`。`clearRestrictionHold` 是 30 分钟风控
+暂停的运维逃生口；它不会清掉按账号落盘的 `restrictedUntil`。运行时模式切换不写
+盘：下次启动仍用 `WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）或
+`config.json` 的 `pool_mode`。
 
 手动优先级按账号设置：
 
@@ -807,10 +814,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 也会被尝试刷新，所以一次计费 `401` 能把凭证救回来；一轮福利如果赚到了积分，会在
 返回前刷新这个账号的快照，余额路由不会停在福利之前的旧数上。
 
-`auto` 模式下，后台循环还会对已启用、快照缺失或超过 `WB_CREDITS_REFRESH_SECS`
-（默认 12 小时；`0` 关闭）的账号逐个跑同一套检查，失败会更快重试。它和手动刷新
-共用扫描锁，所以后台扫描进行中调用 `POST /admin/credits` 会带着当前快照回
-`busy: true`。`manual` 模式不在后台扫描。
+`auto` 模式下，后台循环还会对已启用、快照缺失或超过 12 小时的账号逐个跑同一套
+检查，失败会更快重试。它和手动刷新共用扫描锁，所以后台扫描进行中调用
+`POST /admin/credits` 会带着当前快照回 `busy: true`。`manual` 模式不在后台扫描；
+从 `manual` 切回 `auto` 后，下一个 tick 会恢复。
 
 ### 余额由什么组成，以及什么时候过期
 
@@ -867,21 +874,22 @@ curl -s -H 'Authorization: Bearer <token>' \
 
 ## 跑一轮福利
 
-后台循环跑在 `serve` 里面，每分钟醒一次。每个命中的小时窗口只点名自己的例程，
-不再是一锅端：
+后台循环跑在 `serve` 里面，每分钟醒一次。每个固定的本地小时窗口只点名自己的
+例程，不再是一锅端：
 
-| 窗口 | 例程 |
-|------|------|
-| `WB_CHECKIN_HOURS`（0 和 8） | 签到、活跃上报、成长任务 |
-| `WB_TRAVEL_HOURS`（1 和 9） | 猫旅行、Buddy 盲盒、连登管家 |
-| `WB_CAT_HOURS`（1） | 成长任务，让夜猫子任务在没有签到窗口时也有机会跑 |
-| `WB_KEEPALIVE_HOURS`（2） | 给需要续期的账号刷新令牌，覆盖所有账号 |
+| 本地小时 | 例程 |
+|----------|------|
+| 0 和 8 | 签到、活跃上报、成长任务 |
+| 1 和 9 | 猫旅行、Buddy 盲盒、连登管家 |
+| 1 | 成长任务，让夜猫子任务在没有签到窗口时也有机会跑 |
+| 2 | 给需要续期的账号刷新令牌，覆盖所有账号 |
 
 当天已经成功的例程记在内存里，后面窗口会跳过；失败的例程仍然可跑，第二个签到和旅
 行时段因此就是重试位。任何命中的窗口也会顺手刷新临期令牌，保活窗口则不管账号有没
 有开任务都会覆盖；每账号的周期记忆只在进程里，同一窗口内重启可能让一个成功的例程
-再跑一次。账号之间错开两秒，调用之间隔 `WB_WELFARE_GAP_SECS`，这是上游的反爬底
-线。`WB_WELFARE_ENABLED=false` 只关循环，不碰 API。
+再跑一次。账号之间错开两秒，调用之间隔固定的一秒反爬节奏。
+`WB_WELFARE_ENABLED=false` 只关福利例程，不碰 API；自动模式的积分扫描仍跟随
+`WB_POOL_MODE`。这些小时是内部产品行为，不是设置；需要窗口外跑就手动触发一轮。
 
 `tasksEnabled` 决定哪些账号参与福利，`enabled` 只管 API 派发；所以被移出派发的
 账号只要任务开关还开着，照样会跑每日福利。企业号和静态 API Key 没有个人福利体
@@ -1064,7 +1072,7 @@ podman run -d --rm -p 8788:8788 \
 3. 读 `/v1/models`，选择 `isFree: true` 的模型。真实账号验证只使用免费模型，
    不用付费模型做测试。
 4. 只验证 API 时，启动前设置 `WB_WELFARE_ENABLED=false`；除非就是想验证自动模式
-   的后台计费扫描，否则同时设 `WB_CREDITS_REFRESH_SECS=0`。手动调用
+   的后台计费扫描，否则同时设 `WB_POOL_MODE=manual`。手动调用
    `POST /admin/welfare` 是单独的决定：签到、旅行和领奖都会改变账号状态。
 5. 凭证、token 和管理会话密钥不要放入仓库、文档或聊天。临时密钥只放在环境变量
    里；验证结束后停止服务并清理。
@@ -1077,9 +1085,9 @@ podman run -d --rm -p 8788:8788 \
 | `no usable cn account (2 of 2 loaded): …: access token expired` | 访问令牌过期了 | `POST /admin/accounts/{uid}/refresh`；返回 `401` 就只能重新登录 |
 | `…: login expired — sign in again with POST /admin/login` | 上游把凭证作废了 | 重新 `POST /admin/login` |
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
-| `every cn account is busy (2 in flight)` | 并发超过了账号数 × 2 | 加账号，或者调大 `WB_ACCOUNT_SLOT_WAIT_SECS` |
+| `every cn account is busy (2 in flight)` | 并发超过账号数 × 2 且持续超过固定的 20 秒等位 | 加账号或降低并发 |
 | `too many concurrent chat requests (limit N)` | 全局对话名额都被在飞回复占着 | 重试，或者调大 `WB_MAX_CONCURRENT_CHAT` |
-| `413` 带 `request body exceeds the N byte limit` | JSON 请求体超过了配置上限 | 调大 `WB_MAX_PAYLOAD_BYTES`，或者少带点上下文 |
+| `413` 带 `request body exceeds the N byte limit` | JSON 请求体超过固定的 16 MiB 上限 | 少带点上下文，或改用压缩/流式流程 |
 | `static API keys (ck_/pt_) are not supported` | 导入或刷新用了静态平台 Key | 走设备码流程登录，并使用那份凭证 |
 | 账号上出现 `restricted by upstream for Ns` | 上游对这个凭证回了 `403 / 11140` | 等窗口过去；不要把同一个请求换号重试 |
 | `upstream account restriction in effect; dispatch is paused for Ns` | 15 分钟内两个账号被限制，池子主动暂停 | 等暂停结束；重启只清掉内存里的暂停，不会清账号级限制 |
@@ -1088,7 +1096,7 @@ podman run -d --rm -p 8788:8788 \
 | `401` 带 `missing or invalid admin credential` | 没有会话，且密钥不在 `WB_ADMIN_KEYS` 里 | 用 `POST /admin/session` 登录，或者发管理密钥 |
 | `429` 带 `too many login attempts` | 一分钟内错了五次 | 等 `Retry-After` 那么久再试 |
 | `402` 带 `insufficient_quota` | 尝试过的账号都报积分不足 | 看 `/admin/credits` 并刷新快照；加有余额的账号，或者接受空账号被使用才切 `manual` |
-| 自动模式没有优先选最近到期的账号 | 快照缺失/过期，或后台扫描被关了（`WB_CREDITS_REFRESH_SECS=0`） | 跑 `POST /admin/credits`，看 `/admin/pool` 的 `fundingTier`，或调整刷新间隔 |
+| 自动模式没有优先选最近到期的账号 | 快照缺失/过期、池子处于 `manual`，或所有候选都同级/为空 | 跑 `POST /admin/credits`，看 `/admin/pool` 的 `mode` 和 `fundingTier`；切回 `auto` 会恢复扫描 |
 | 空账号明明闲着仍回 `503` 忙 | 自动模式在有非空候选时不会溢出到已知空账号 | 等有余额账号空位、加容量，或者改用 `manual` |
 | 重启后 `PATCH /admin/pool` 的切换没了 | 运行时切换按设计不落盘 | 设 `WB_POOL_MODE` 或 `config.json` 的 `pool_mode` |
 | 改密码时 `401` 带 `the current password is wrong` | 当前密码字段不对 | 发当前真正能登录的那个密码 |
@@ -1099,5 +1107,5 @@ podman run -d --rm -p 8788:8788 \
 | `503` 里带 `check this machine's network` | 到上游主机没有路由 | 修网络；账号不会被停 |
 | 容器里 `500 io error: Permission denied` | 挂载的 accounts 目录不可写 | `--userns=keep-id`，或者把目录拷进去 |
 | 浏览器页面拿不到回答，控制台点名 `CORS` | 页面的来源不在 `WB_CORS_ORIGINS` 里 | 加上 `scheme://host[:port]` 再重启；没列进来的来源一个策略头都没有 |
-| 面板跑一会儿后每个 `/admin/*` 都 `401` | 会话过期了（默认 12 小时） | 重新登录；要更久就调 `WB_ADMIN_SESSION_TTL_SECS` |
+| 面板跑一会儿后每个 `/admin/*` 都 `401` | 固定的 12 小时会话过期了 | 重新登录；需要长期跑的自动化用管理密钥 |
 | `/admin/logs` 停在一行更旧的地方 | 环里只留了最近 500 行 | 带 `since=` 轮询，或者改看 `/admin/logs/stream` |

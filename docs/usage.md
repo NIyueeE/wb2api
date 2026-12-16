@@ -122,8 +122,8 @@ one.
 Three properties are worth knowing before a dashboard is built on this:
 
 - **Twelve hours, not seven days.** A dashboard session is not a refresh token;
-  the shorter the window, the less a leaked token is worth.
-  `WB_ADMIN_SESSION_TTL_SECS` moves it.
+  the shorter the window, the less a leaked token is worth. The 12-hour lifetime
+  is fixed; use an admin key for automation that must outlive it.
 - **Nothing survives a restart.** Sessions are process-local by design, so
   restarting the gateway logs every browser out. The password does survive —
   only the tokens die.
@@ -322,7 +322,7 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 `/v1/models` (and the unversioned `/models`) answers even when no account can
 serve the region, but it prefers one: it asks the upstream's `/v3/config` with a
 usable credential, reshapes the answer into `OpenAI` model entries, and caches it
-for `WB_MODELS_CACHE_TTL_SECS` (300 by default).
+for five minutes.
 
 The catalogue on the wire carries one model list per agent, and the agents
 disagree. The gateway takes the `cli` agent's list when there is one and falls
@@ -397,9 +397,9 @@ model as unpriced; that is the honest answer, not a gap to fill with guesses.
 `counts` totals the three cases so a panel can show "19 of 27 models priced"
 without walking the list.
 
-A rate change takes effect for `/v1/models` within `WB_MODELS_CACHE_TTL_SECS`;
-`/admin/models` fetches immediately and, because the catalogue is shared, leaves
-the fresh answer in the cache the public route reads.
+A rate change takes effect for `/v1/models` within five minutes; `/admin/models`
+fetches immediately and, because the catalogue is shared, leaves the fresh
+answer in the cache the public route reads.
 
 ### Choose which models are advertised
 
@@ -422,7 +422,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 An entry is an exact model id or a prefix ending in `*`, so `glm-5*` covers the
 family without naming every member. `GET` reads the list back, `DELETE` clears it
 and advertises everything again. This route changes the running process only;
-a restart reloads `advertised_models` from `config.json` or `WB_MODELS`. The
+a restart reloads `models` from `config.json` or `WB_MODELS`. The
 environment value wins at startup.
 
 Two things are worth knowing. A list that matches nothing advertises **nothing**,
@@ -444,15 +444,17 @@ price its models as well as name them — and the one model the catalogue
 published no rate for is reported as unknown, never as free. A live fetch always wins;
 the snapshot is a floor, not a ceiling.
 
-`GET /admin/config` reports the settings this process resolved, with the keys as
-counts rather than values:
+`GET /admin/config` reports the operator-facing settings this process resolved,
+with keys shown as counts rather than values:
 
 ```json
-{"bind":"127.0.0.1:8788","accountsDir":"./accounts","apiKeys":1,"adminKeys":1,
- "maxConcurrentChat":8,"modelsCacheTtlSecs":300,
- "welfare":{"enabled":true,"gapSecs":1.0,"checkinHours":[0,8],"travelHours":[1,9],
-            "keepaliveHours":[2],"catHours":[1]}}
+{"bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+ "apiKeys":1,"adminKeys":1,"corsOrigins":[],"maxConcurrentChat":8,
+ "poolMode":"auto","welfareEnabled":true}
 ```
+
+Internal paces, limits and welfare windows are deliberately absent: they are not
+knobs, so the endpoint does not present them as one.
 
 ## Call the endpoints
 
@@ -473,12 +475,11 @@ is matched case-insensitively and quotes are unwrapped) or in `x-api-key`,
 SDK sending `x-api-key` works as readily as an `OpenAI` client sending a bearer.
 Admin routes read only `Authorization`.
 
-A JSON request body is read up to `WB_MAX_PAYLOAD_BYTES` (16 MiB by default).
-A larger one answers `413` and malformed JSON answers `400`, both in the route
-family's JSON error shape; authentication is checked before the body, so an
-unauthenticated caller gets `401` instead. Up to `WB_MAX_CONCURRENT_CHAT` chats
-(8 by default) may be in flight; beyond that a request answers `503` at once
-rather than queueing.
+A JSON request body is read up to the fixed 16 MiB cap. A larger one answers
+`413` and malformed JSON answers `400`, both in the route family's JSON error
+shape; authentication is checked before the body, so an unauthenticated caller
+gets `401` instead. Up to `WB_MAX_CONCURRENT_CHAT` chats (8 by default) may be in
+flight; beyond that a request answers `503` at once rather than queueing.
 
 Non-streaming chat folds the upstream's stream into one object:
 
@@ -649,8 +650,8 @@ Dispatch filters to enabled accounts that can serve China right now (not
 restricted, not cooling, token valid, and not ruled out by a model cooldown or a
 full quota window). One account may hold two requests at a time
 (`MAX_IN_FLIGHT_PER_ACCOUNT`); when every eligible account is busy the request
-waits asynchronously up to `WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a
-busy pool is a transient state rather than a configuration error.
+waits asynchronously up to 20 seconds before failing, because a busy pool is a
+transient state rather than a configuration error.
 
 ### Session stickiness and the two ordering modes
 
@@ -681,7 +682,7 @@ conversations:
   permanent band), and accounts with the same expiry and priority round-robin.
   Known-empty accounts are **not** used while any non-empty candidate exists:
   if the funded accounts are merely busy, the request waits for a slot (up to
-  `WB_ACCOUNT_SLOT_WAIT_SECS`) instead of spending a request on an empty one.
+  20 seconds) instead of spending a request on an empty one.
   When every candidate is known-empty, they are used with the normal stickiness
   and ordering.
 - **`manual`** uses the operator's [`priority`](#read-and-change-the-pool): the
@@ -697,11 +698,10 @@ the bindings.
 
 Auto mode reads the credit snapshot stored on each credential. The background
 loop checks each enabled, non-restricted account while `auto` is active: a
-missing snapshot, or one older than `WB_CREDITS_REFRESH_SECS` (default 12 hours;
-`0` disables the sweep), is refreshed, while a fresh one is left alone. A
-newly added account is therefore picked up on the next tick; failed attempts
-retry after at most 15 minutes (or the configured interval when shorter).
-Accounts are spaced by the welfare gap and share a lock with
+missing snapshot, or one older than the fixed 12-hour interval, is refreshed,
+while a fresh one is left alone. A newly added account is therefore picked up on
+the next tick; failed attempts retry after at most 15 minutes. Accounts are
+spaced by the fixed one-second upstream pace and share a lock with
 `POST /admin/credits`. A `402` response also parks the failed account for 60
 seconds, rotates the request to another account, and refreshes that account's
 snapshot in the background, so auto ranking corrects a stale balance promptly.
@@ -717,6 +717,7 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
 
 ```json
 {"mode":"auto","modes":["manual","auto"],"sessionBindings":2,
+ "restrictionHoldSecs":null,
  "accounts":[
    {"uid":"demo-uid-0001","priority":0,"fundingTier":"expiring","expiresAt":1797200000},
    {"uid":"demo-uid-0002","priority":50,"fundingTier":"unknown","expiresAt":null},
@@ -736,13 +737,20 @@ curl -s -X PATCH -H 'Authorization: Bearer <token>' \
 curl -s -X PATCH -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"clearAffinity":true}' \
   localhost:8788/admin/pool
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"clearRestrictionHold":true}' \
+  localhost:8788/admin/pool
 ```
 
 A mode change clears all conversation bindings (so the new policy is not
 diluted by warm conversations) and resets the rotation cursor; the response
-reports `changed`, `affinityCleared` and the remaining `sessionBindings`. The
-running switch is not written to disk: the next start uses `WB_POOL_MODE`
-(`manual` or `auto`, default `auto`) or `pool_mode` in `config.json`.
+reports `changed`, `affinityCleared`, `restrictionHoldCleared` and the remaining
+`sessionBindings`/`restrictionHoldSecs`. `clearRestrictionHold` is the operator
+escape hatch for the 30-minute wave hold; it does not clear the per-account
+`restrictedUntil` windows. The running mode switch is not written to disk: the
+next start uses `WB_POOL_MODE` (`manual` or `auto`, default `auto`) or
+`pool_mode` in `config.json`.
 
 A manual priority is set per account:
 
@@ -924,10 +932,10 @@ credential; a cycle that earns credits refreshes that account's snapshot before
 returning, so the balance route is not stale after the routine that changed it.
 
 While auto mode is active, the background loop runs the same per-account check
-for snapshots missing or older than `WB_CREDITS_REFRESH_SECS` (default 12 hours;
-`0` disables it), with failures retried sooner. It shares the sweep lock, so
-`POST /admin/credits` during a background sweep answers `busy: true` with the
-current snapshots. Manual mode does not sweep in the background.
+for snapshots missing or older than 12 hours, with failures retried sooner. It
+shares the sweep lock, so `POST /admin/credits` during a background sweep answers
+`busy: true` with the current snapshots. Manual mode does not sweep in the
+background; switching from manual to auto resumes it on the next tick.
 
 ### What the balance is made of, and when it lapses
 
@@ -987,15 +995,15 @@ usable balance with zeros.
 
 ## Run the welfare cycle
 
-The background loop runs inside `serve` and wakes once a minute. Each matching
-hour window names its own routines rather than one lumped cycle:
+The background loop runs inside `serve` and wakes once a minute. Each fixed
+local-time window names its own routines rather than one lumped cycle:
 
-| Window | Routines |
-|--------|----------|
-| `WB_CHECKIN_HOURS` (0 and 8) | check-in, activity report, growth tasks |
-| `WB_TRAVEL_HOURS` (1 and 9) | cat travel, buddy box, streak butler |
-| `WB_CAT_HOURS` (1) | growth tasks, so the night-owl task gets its window even when no check-in hour does |
-| `WB_KEEPALIVE_HOURS` (2) | refresh tokens that need it, for every account |
+| Local hours | Routines |
+|-------------|----------|
+| 0 and 8 | check-in, activity report, growth tasks |
+| 1 and 9 | cat travel, buddy box, streak butler |
+| 1 | growth tasks, so the night-owl task gets its window even when no check-in hour does |
+| 2 | refresh tokens that need it, for every account |
 
 A routine that succeeded is remembered for the rest of the local day and skipped
 by later windows; a routine that failed stays eligible, which is what puts the
@@ -1003,9 +1011,11 @@ second check-in and travel slots to work as retries. Any matching window also
 refreshes an expiring token, and keepalive covers every account even when its
 task switch is off. The per-day memory is process-local: a restart inside the
 same window can repeat a successful routine once. Each account is staggered by
-two seconds and the calls are spaced by `WB_WELFARE_GAP_SECS`, the upstream's
-anti-bot floor. `WB_WELFARE_ENABLED=false` turns the loop off without touching
-the API.
+two seconds and upstream calls are spaced by the fixed one-second anti-bot gap.
+`WB_WELFARE_ENABLED=false` turns the welfare routines off without touching the
+API; auto mode's credit sweep still follows `WB_POOL_MODE`. The hours are
+internal product behaviour, not settings; trigger a cycle by hand if you need it
+outside the windows.
 
 `tasksEnabled` selects the accounts the cycle may touch; `enabled` controls API
 dispatch only, so a dispatch-disabled account can still run its daily welfare
@@ -1215,7 +1225,7 @@ Use an account you own, not a primary account.
 3. Read `/v1/models` and choose a model with `isFree: true`. Live validation
    uses only free models; paid models are not used for tests.
 4. For API-only checks, start with `WB_WELFARE_ENABLED=false` and — unless you
-   specifically want auto mode's background billing sweep — `WB_CREDITS_REFRESH_SECS=0`.
+   specifically want auto mode's background billing sweep — `WB_POOL_MODE=manual`.
    A manual `POST /admin/welfare` is a separate decision: check-in, travel and
    claims change the account.
 5. Never put credentials, tokens or admin session keys in the repository,
@@ -1230,9 +1240,9 @@ Use an account you own, not a primary account.
 | `no usable cn account (2 of 2 loaded): …: access token expired` | the access token lapsed | `POST /admin/accounts/{uid}/refresh`; a `401` means sign in again |
 | `…: login expired — sign in again with POST /admin/login` | the upstream killed the credential | `POST /admin/login` again |
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
-| `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 | add accounts, or raise `WB_ACCOUNT_SLOT_WAIT_SECS` |
+| `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 for longer than the fixed 20s slot wait | add accounts or reduce concurrency |
 | `too many concurrent chat requests (limit N)` | the global chat cap is held by in-flight replies | retry, or raise `WB_MAX_CONCURRENT_CHAT` |
-| `413` with `request body exceeds the N byte limit` | the JSON body is over the configured cap | raise `WB_MAX_PAYLOAD_BYTES`, or send less context |
+| `413` with `request body exceeds the N byte limit` | the JSON body is over the fixed 16 MiB cap | send less context or use a compact/streaming flow |
 | `static API keys (ck_/pt_) are not supported` | an import or refresh used a static platform key | sign in with the device-code flow and use that credential |
 | `restricted by upstream for Ns` on an account | the upstream returned `403 / 11140` for that credential | wait for the window; do not rotate the same request across accounts |
 | `upstream account restriction in effect; dispatch is paused for Ns` | two accounts were restricted inside 15 minutes and the pool paused itself | wait out the hold; a restart clears the in-memory hold but not the per-account restriction |
@@ -1241,7 +1251,7 @@ Use an account you own, not a primary account.
 | `401` with `missing or invalid admin credential` | no session, and the key is not in `WB_ADMIN_KEYS` | sign in with `POST /admin/session`, or send the admin key |
 | `429` with `too many login attempts` | five wrong passwords inside a minute | wait for the `Retry-After`, then try again |
 | `402` with `insufficient_quota` | every attempted account reported insufficient credits | check `/admin/credits` and refresh snapshots; add a funded account or switch to `manual` only if you accept empty accounts |
-| auto mode does not prefer the soonest-expiring account | snapshots are missing, stale, or the background sweep is disabled (`WB_CREDITS_REFRESH_SECS=0`) | run `POST /admin/credits`, check `/admin/pool`'s `fundingTier`, or raise the refresh budget |
+| auto mode does not prefer the soonest-expiring account | snapshots are missing/stale, the pool is in `manual`, or all candidates are the same/empty | run `POST /admin/credits`, check `/admin/pool`'s `mode` and `fundingTier`; switching back to `auto` resumes the sweep |
 | `503` busy while empty accounts appear free | auto mode does not spill to known-empty accounts while any funded candidate exists | wait for a funded slot, add capacity, or use `manual` mode |
 | a `PATCH /admin/pool` mode switch is gone after restart | the runtime switch is not persisted by design | set `WB_POOL_MODE` or `config.json` `pool_mode` |
 | `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
@@ -1252,5 +1262,5 @@ Use an account you own, not a primary account.
 | `check this machine's network` in a `503` | no route to the upstream host | fix the network; the account is not parked |
 | `500 io error: Permission denied` in a container | the bind-mounted accounts directory is not writable | `--userns=keep-id`, or copy the directory in |
 | a browser page gets no answer, and the console names `CORS` | the page's origin is not in `WB_CORS_ORIGINS` | add `scheme://host[:port]` and restart; an unlisted origin gets no policy header |
-| the panel sees `401` on every `/admin/*` call after a while | the session expired (12h by default) | sign in again; raise `WB_ADMIN_SESSION_TTL_SECS` for a longer one |
+| the panel sees `401` on every `/admin/*` call after a while | the fixed 12-hour session expired | sign in again; use an admin key for automation that must outlive the session |
 | `/admin/logs` stops at an older line | the ring kept only the last 500 lines | poll with `since=`, or watch `/admin/logs/stream` instead |
