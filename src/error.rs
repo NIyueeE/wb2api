@@ -24,6 +24,8 @@ pub enum Error {
     UpstreamStream(String),
     /// The account's access token is no longer usable.
     TokenExpired(String),
+    /// Every usable account is out of redeemable credits.
+    InsufficientCredit(String),
     /// The upstream is rate limiting this realm or account.
     RateLimited {
         /// Seconds the caller should wait before retrying.
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
             }
             Self::UpstreamStream(detail) => write!(f, "upstream stream failed: {detail}"),
             Self::TokenExpired(detail) => write!(f, "token expired: {detail}"),
+            Self::InsufficientCredit(detail) => write!(f, "insufficient credits: {detail}"),
             Self::RateLimited { message, .. } => write!(f, "{message}"),
             Self::LocalNetwork(detail) => write!(f, "local network unavailable: {detail}"),
             Self::BadRequest(detail) => write!(f, "bad request: {detail}"),
@@ -106,6 +109,7 @@ impl Error {
             Self::Upstream { status, .. } => *status,
             Self::UpstreamStream(_) => 502,
             Self::TokenExpired(_) => 401,
+            Self::InsufficientCredit(_) => 402,
             Self::RateLimited { .. } => 429,
             Self::BadRequest(_) => 400,
             Self::Store(_) | Self::Io(_) | Self::Json(_) | Self::Http(_) => 500,
@@ -117,6 +121,7 @@ impl Error {
     pub fn openai_type(&self) -> &'static str {
         match self {
             Self::Upstream { .. } | Self::UpstreamStream(_) => "upstream_error",
+            Self::InsufficientCredit(_) => "insufficient_quota",
             Self::RateLimited { .. } => "rate_limit_error",
             Self::TokenExpired(_) | Self::BadRequest(_) => "invalid_request_error",
             Self::NoAccount(_)
@@ -135,7 +140,7 @@ impl Error {
             Self::BadRequest(_) => "invalid_request_error",
             Self::TokenExpired(_) => "authentication_error",
             Self::NoAccount(_) => "overloaded_error",
-            Self::RateLimited { .. } => "rate_limit_error",
+            Self::InsufficientCredit(_) | Self::RateLimited { .. } => "rate_limit_error",
             // A pass-through upstream status should read like the same status
             // from Anthropic, rather than every 4xx becoming `api_error`.
             Self::Upstream { status, .. } => match *status {
@@ -168,11 +173,17 @@ impl Error {
     /// An OpenAI-shaped error body.
     #[must_use]
     pub fn to_openai_body(&self) -> serde_json::Value {
+        let code = match self {
+            Self::InsufficientCredit(_) => {
+                serde_json::Value::String("insufficient_quota".to_owned())
+            }
+            _ => serde_json::Value::Null,
+        };
         serde_json::json!({
             "error": {
                 "message": self.to_string(),
                 "type": self.openai_type(),
-                "code": null,
+                "code": code,
             }
         })
     }
@@ -207,5 +218,16 @@ mod tests {
         assert_eq!(upstream(429).anthropic_type(), "rate_limit_error");
         assert_eq!(upstream(529).anthropic_type(), "overloaded_error");
         assert_eq!(upstream(500).anthropic_type(), "api_error");
+    }
+
+    #[test]
+    fn out_of_credit_is_an_account_scoped_402() {
+        let err = Error::InsufficientCredit("no balance".to_owned());
+        assert_eq!(err.status_code(), 402);
+        assert_eq!(err.openai_type(), "insufficient_quota");
+        assert_eq!(err.anthropic_type(), "rate_limit_error");
+        let body = err.to_openai_body();
+        assert_eq!(body["error"]["type"], "insufficient_quota");
+        assert_eq!(body["error"]["code"], "insufficient_quota");
     }
 }

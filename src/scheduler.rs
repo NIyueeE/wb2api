@@ -6,9 +6,9 @@
 //! requests from one host is exactly the shape the upstream's anti-bot floor
 //! looks for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -16,13 +16,15 @@ use crate::account::Account;
 use crate::config::{SchedulerSettings, Settings};
 use crate::error::Result;
 use crate::http::HttpClient;
-use crate::pool::AccountPool;
+use crate::pool::{AccountPool, PoolMode};
 use crate::welfare::{Routine, WelfarePlan, WelfareRunner};
 
 /// How often the loop wakes.
 const TICK: Duration = Duration::from_secs(60);
 /// The pause between two accounts.
 const ACCOUNT_STAGGER: Duration = Duration::from_secs(2);
+/// How soon a failed credit refresh may be retried inside the auto sweep.
+const FAILED_REFRESH_RETRY: Duration = Duration::from_mins(15);
 
 /// The background welfare loop.
 #[derive(Debug)]
@@ -37,6 +39,12 @@ pub struct Scheduler {
     /// that succeeded is skipped for the rest of the day; a routine that failed
     /// stays eligible for the next window, which is where the retry comes from.
     progress: Mutex<HashMap<String, DayProgress>>,
+    /// When each account last had an auto-mode credit refresh attempted.
+    ///
+    /// A successful attempt clears its entry (the snapshot timestamp then
+    /// decides when it is stale); a failed one is retried after a short delay
+    /// so a transient billing failure does not wait the full refresh interval.
+    last_credit_attempts: Mutex<HashMap<String, Instant>>,
 }
 
 /// The routines one account has finished on one local day.
@@ -56,23 +64,32 @@ impl Scheduler {
             settings,
             pool,
             progress: Mutex::new(HashMap::new()),
+            last_credit_attempts: Mutex::new(HashMap::new()),
         }
     }
 
     /// Runs the loop until `shutdown` is cancelled.
     ///
+    /// The welfare rhythm stays hourly, and auto mode's credit sweep shares the
+    /// same minute tick so a stale balance is refreshed without another task.
+    ///
     /// # Errors
     ///
     /// Returns an error only when the account store cannot be read at startup.
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        if !self.settings.welfare_enabled {
+        if self.settings.welfare_enabled {
+            tracing::info!(
+                "the welfare loop is running; check-in hours {:?}",
+                self.settings.scheduler.checkin_hours
+            );
+        } else {
             tracing::info!("the welfare loop is disabled (WB_WELFARE_ENABLED=false)");
-            return Ok(());
         }
-        tracing::info!(
-            "the welfare loop is running; check-in hours {:?}",
-            self.settings.scheduler.checkin_hours
-        );
+        // Auto mode's first conversation should not have to guess from a
+        // missing snapshot; put the first sweep before the minute wait.
+        if let Err(err) = self.refresh_credits_if_due().await {
+            tracing::warn!("the initial credit refresh failed: {err}");
+        }
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => {
@@ -81,8 +98,13 @@ impl Scheduler {
                 }
                 () = tokio::time::sleep(TICK) => {}
             }
-            if let Err(err) = self.cycle().await {
+            if self.settings.welfare_enabled
+                && let Err(err) = self.cycle().await
+            {
                 tracing::warn!("a welfare cycle failed: {err}");
+            }
+            if let Err(err) = self.refresh_credits_if_due().await {
+                tracing::warn!("the auto credit refresh failed: {err}");
             }
         }
     }
@@ -149,6 +171,105 @@ impl Scheduler {
             let plan = WelfarePlan::subset(true, todo);
             let outcome = crate::welfare::run_account(&self.pool, &runner, account, &plan).await;
             self.record_progress(&uid, &today, &outcome.completed);
+        }
+        Ok(())
+    }
+
+    /// Refreshes stale credit snapshots while auto mode is active.
+    ///
+    /// One pass runs at most every tick, but each account is governed by its
+    /// own snapshot timestamp: a newly added account with no snapshot is picked
+    /// up on the next tick, a fresh snapshot is left alone, and a failed
+    /// attempt waits `FAILED_REFRESH_RETRY` (capped by the refresh interval)
+    /// before retrying. Accounts are spaced by `WB_WELFARE_GAP_SECS`, disabled
+    /// or restricted accounts are skipped, and the shared sweep lock prevents a
+    /// race with `POST /admin/credits`.
+    async fn refresh_credits_if_due(&self) -> Result<()> {
+        if self.pool.mode() != PoolMode::Auto || self.settings.credits_refresh.is_zero() {
+            if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+                attempts.clear();
+            }
+            return Ok(());
+        }
+        let Ok(_sweep) = crate::credits::sweep_lock().try_lock() else {
+            tracing::debug!("an auto credit refresh is waiting for an active sweep");
+            return Ok(());
+        };
+        let accounts = self.pool.list()?;
+        let now = Instant::now();
+        let now_secs = crate::throttle::now_secs();
+        let interval = self.settings.credits_refresh;
+        let retry_after = interval.min(FAILED_REFRESH_RETRY);
+        let live: HashSet<&str> = accounts
+            .iter()
+            .map(|account| account.uid.as_str())
+            .collect();
+        let client = HttpClient::new()?;
+        let auth = crate::auth::AuthFlow::new(client.clone());
+        let mut attempted = 0usize;
+        let mut refreshed = 0usize;
+        let mut first = true;
+        for account in &accounts {
+            if !account.enabled || account.restriction_active() {
+                continue;
+            }
+            if account.token_expired
+                || account.cooldown_active()
+                || account.access_token.is_empty()
+                || crate::credits::is_api_key(&account.access_token)
+            {
+                continue;
+            }
+            if account.is_expired() && account.refresh_token.is_empty() {
+                continue;
+            }
+            if !crate::credits::snapshot_due(account, now_secs, interval) {
+                if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+                    attempts.remove(&account.uid);
+                }
+                continue;
+            }
+            let recently_attempted = self.last_credit_attempts.lock().is_ok_and(|attempts| {
+                attempts
+                    .get(&account.uid)
+                    .is_some_and(|at| now.saturating_duration_since(*at) < retry_after)
+            });
+            if recently_attempted {
+                continue;
+            }
+            if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+                attempts.insert(account.uid.clone(), now);
+            }
+            if !first {
+                tokio::time::sleep(self.settings.welfare_gap).await;
+            }
+            first = false;
+            attempted += 1;
+            match crate::credits::refresh_account_snapshot(
+                &self.pool,
+                &account.uid,
+                &client,
+                &auth,
+                false,
+            )
+            .await
+            {
+                Ok(_) => {
+                    refreshed += 1;
+                    if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+                        attempts.remove(&account.uid);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("the auto credit refresh of {} failed: {err}", account.uid);
+                }
+            }
+        }
+        if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+            attempts.retain(|uid, _| live.contains(uid.as_str()));
+        }
+        if attempted > 0 {
+            tracing::info!("auto mode refreshed credits for {refreshed}/{attempted} account(s)");
         }
         Ok(())
     }
@@ -292,6 +413,39 @@ mod tests {
             crate::store::AccountStore::open(&dir).unwrap_or_default(),
         ));
         Scheduler::new(std::sync::Arc::new(Settings::default()), pool)
+    }
+
+    #[tokio::test]
+    async fn an_auto_mode_refresh_with_no_accounts_is_quiet_and_recorded() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb2api-scheduler-auto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let pool = std::sync::Arc::new(AccountPool::with_mode(
+            crate::store::AccountStore::open(&dir).unwrap_or_default(),
+            PoolMode::Auto,
+        ));
+        let settings = Settings {
+            welfare_enabled: false,
+            credits_refresh: Duration::from_secs(60),
+            ..Settings::default()
+        };
+        let scheduler = Scheduler::new(std::sync::Arc::new(settings), pool);
+        scheduler
+            .refresh_credits_if_due()
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            scheduler
+                .last_credit_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "an empty auto sweep records no account attempts"
+        );
     }
 
     #[test]

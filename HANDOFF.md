@@ -32,8 +32,10 @@ These were settled during the 2026-12-16 hardening and live-validation work:
 - Credentials, tokens and admin session keys never appear in the repository,
   documentation or chat. Temporary test keys live in the environment and are
   removed when the test ends.
-- For API-only validation start with `WB_WELFARE_ENABLED=false`. A manual
-  `/admin/welfare` run is a separate decision because it can claim rewards.
+- For API-only validation start with `WB_WELFARE_ENABLED=false` and, unless the
+  auto-mode billing sweep is what is under test, `WB_CREDITS_REFRESH_SECS=0`. A
+  manual `/admin/welfare` run is a separate decision because it can claim
+  rewards.
 - The license is MIT. A release exists only when a `v*` tag exists; the
   manifest is `0.1.0` and no release tag has been published.
 - Configuration is environment variables plus an optional `config.json`, read
@@ -48,12 +50,28 @@ These were settled during the 2026-12-16 hardening and live-validation work:
 
 ## Current state (2026-12-17)
 
+- **The pool-mode pass added manual and auto selection with credit-aware
+  routing.** `auto` is now the default: new conversations drain soonest-expiring
+  spendable credits first, then unknown, permanent and known-empty accounts;
+  priority only breaks ties inside an urgency band, and known-empty accounts are
+  not used while a non-empty candidate exists. `manual` orders by operator
+  priority. Both modes let a conversation's warm account win while it is
+  eligible and has a free slot; mode switches and `clearAffinity` clear bindings.
+  `GET/PATCH /admin/pool` shows the effective order and switches mode or clears
+  bindings at runtime (not persisted). Auto mode checks each account's snapshot
+  against `WB_CREDITS_REFRESH_SECS` (default 12h; `0` disables), picks up newly
+  added accounts on the next tick and retries failed refreshes sooner; expiry is
+  recomputed live from `expireTime`. `402` now parks for 60s, rotates and
+  refreshes the snapshot, returning `insufficient_quota` only after all
+  attempts.
+  **Tests: 461 unit + 97 router + 5 CLI.**
 - **The reference-review pass on 2026-12-17 hardened the WorkBuddy protocol and
   its operator surface.** Outbound chat bodies clean known client fingerprints,
   normalise tool schemas, pair tool calls and results, fill empty text parts,
   backfill/mirror reasoning history and map unsupported reasoning efforts.
-  Conversations keep a two-hour, three-account affinity while respecting
-  priority bands. A `403 / 11140` parks a credential for two hours in its file,
+  Conversations kept a two-hour, three-account affinity while respecting
+  priority bands at that point; the pool-mode pass above changed the binding to
+  win over priority/expiry and added the modes. A `403 / 11140` parks a credential for two hours in its file,
   does not rotate the request, and pauses the pool for 30 minutes after two
   distinct accounts in 15 minutes. The API accepts `x-api-key`/`api-key`/
   `x-auth-token` and case-insensitive bearer credentials, authenticates before
@@ -69,7 +87,7 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   keep one file per uid; admin answers are `no-store`, a wrong current password
   is `401`, PBKDF2 runs off the async worker, and a proxy HTML 401 no longer
   marks a healthy credential dead. Static API keys are explicitly rejected.
-  **Tests: 448 unit + 94 router + 5 CLI.**
+  Tests at the end of that pass: 448 unit + 94 router + 5 CLI.
 - **The 2026-12-16 hardening pass tightened the WorkBuddy core.** Outbound chat
   attempts now merge the account's browser/CLI header set with the identity
   headers, the 120-second limit covers response headers instead of the whole
@@ -209,22 +227,35 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   by a success, answered with `429` + `Retry-After` rather than a sleep, which
   would block a runtime worker. The PBKDF2 derivation runs on `spawn_blocking`
   for the same reason.
-- **Selection is priority-band round-robin, not a plain sort.** `Account::priority`
-  (clamped to ±100, default 0) groups the usable accounts; the highest band with a
-  free slot serves and a lower band is reached only when every account above it is
-  at its in-flight limit. Sorting the whole list instead would still hand a third
-  of the traffic to the lowest account while the preferred ones sat idle, which
-  would make the field decorative. Verified live: raising one account to 50 took
-  the whole rotation, and 100 took it back again.
-- **The credit snapshot lives on the credential, and reading it sends nothing
-  upstream.** `GET /admin/credits` folds the snapshots already stored; `POST`
-  sweeps the pool with the welfare gap and reports `busy` rather than queueing a
-  second sweep. A failed refresh keeps the last snapshot and says so — the
-  alternative is replacing a usable balance with zeros, which is what a naive
-  implementation does. Two upstream facts drive the shape: expiry is
-  `DeductionEndTime`, not `CycleEndTime` (eight years apart on a free package),
-  and an enterprise account's credit is on a different endpoint entirely, where
-  the personal one answers `0/0`.
+- **Selection has manual and auto modes, and stickiness beats both.** Manual uses
+  `Account::priority` (clamped to ±100, default 0) as priority-band round-robin,
+  not a plain sort: the highest band with a free slot serves and a lower band is
+  reached only when every account above it is at its in-flight limit. Auto
+  (`PoolMode::Auto`, now the default) ranks spendable credits by the live
+  `expireTime` deadline (soonest first), then unknown snapshots, permanent
+  credits and known-empty; priority only breaks ties inside the same band, and
+  known-empty accounts are filtered out while any non-empty candidate exists. In
+  both modes a conversation's recent accounts are tried before either ordering,
+  so a warm bound account keeps its prompt cache even when another account has
+  higher priority or sooner expiry. A mode switch or `clearAffinity` drops the
+  bindings so the new order applies immediately. Verified live: default
+  `/admin/pool` reported `auto`, a live snapshot sweep changed the account's
+  `fundingTier` from `empty` to `expiring` with an absolute `expiresAt`, and
+  `PATCH`/`clearAffinity` toggled correctly.
+- **The credit snapshot lives on the credential; auto mode keeps it fresh.**
+  `GET /admin/credits` folds the snapshots already stored; `POST` sweeps the pool
+  with the welfare gap and reports `busy` rather than queueing a second sweep.
+  Auto mode also runs the sweep from the scheduler for missing/stale snapshots
+  every `WB_CREDITS_REFRESH_SECS` (default 12h; `0` disables), sharing one sweep
+  lock with `POST /admin/credits` and spacing accounts by the welfare gap.
+  Ranking recomputes package deadlines live from `expireTime`, so a snapshot
+  that crossed a deadline between sweeps is not treated as spendable. A failed
+  refresh keeps the last snapshot and says so — replacing a usable balance with
+  zeros is what a naive implementation does; `402` rotates, parks the account for
+  60 seconds and refreshes its snapshot in the background. Two upstream facts
+  drive the shape: expiry is `DeductionEndTime`, not `CycleEndTime` (eight years
+  apart on a free package), and an enterprise account's credit is on a different
+  endpoint entirely, where the personal one answers `0/0`.
 - **The Responses API is a translation, and a stateless one.** `responses_to_chat`
   covers every input item type and flattens namespace tools (`db__query`) because
   the upstream only understands flat functions; `chat_to_responses` renames them
@@ -392,9 +423,10 @@ forced custom tools, namespaced tools and compaction using only
   and quota windows are short-lived process state; probing spends requests to
   discover refusals after a restart. Account restrictions are persisted because
   they last hours.
-- **`402` / credit-exhaustion routing, the `6004` quota ladder and account-scope
-  429 ladders.** No live evidence justified inventing routing or global caps;
-  current status handling is documented instead.
+- **Amount-weighted balance routing, the `6004` quota ladder and account-scope
+  429 ladders.** `402` is handled account-scoped (park 60s, rotate, refresh the
+  snapshot) and auto mode orders by earliest expiry, but no live evidence
+  justified the reference's amount-weighted choice or global cap ladder.
 - **Reference-specific catalogue curation** (virtual aliases, hiding non-chat or
   free siblings, `models.dev` enrichment, static vendor/tag tables). The live
   catalogue is the truth; capability fields, bundled-row fallback and the
@@ -416,11 +448,13 @@ Residual differences are listed under Open threads rather than hidden.
   can spend one extra request on a cooled model and cold-starts a conversation's
   cache. Account restrictions are the exception and live in the credential file.
   Revisit only with evidence that the extra request matters.
-- **`402` insufficient credit and broad `5xx` breaker policy remain simple.**
-  A `402` is passed through as a request error rather than parking or rotating
-  the account; `5xx` failures use the 60-second account park, without the
-  reference's exponential ladder or active probes. No live evidence of a
-  misclassification has been observed; do not invent a policy without one.
+- **Broad `5xx` breaker policy and amount-weighted credit routing remain
+  simple.** `402` is now handled as account-scoped (park 60s, rotate, background
+  snapshot refresh; `insufficient_quota` only if every attempt fails); auto mode
+  picks earliest expiry rather than weighting balances by amount. `5xx` failures
+  use the 60-second account park, without the reference's exponential ladder or
+  active probes. No live evidence of a misclassification has been observed; do
+  not invent a policy without one.
 - **No usage ledger.** The counters in [`api::stats`] are since-start and in
   memory, which answers "is it working?" but not "what did yesterday cost"; the
   reference's `usage.jsonl` is not ported. The log ring records accepted chats
@@ -635,4 +669,32 @@ upstream:
 - **No live `413`, `400`, concurrency-limit or restriction request was sent.**
   Those paths are covered by deterministic router/unit tests; no real account
   was subjected to an artificial refusal or paid call.
+
+## Verification record (2026-12-17 pool modes)
+
+- **The local check chain is green.** `just check` ran `cargo fmt`, the secret
+  scan, docs alignment, `cargo machete`, strict clippy, `cargo audit`,
+  `cargo deny check` and the full suite. Tests: **461 unit + 97 router + 5 CLI**,
+  all passing.
+- **The live gateway ran in default `auto` mode with a temporary local API and
+  admin key, `WB_WELFARE_ENABLED=false` and `WB_CREDITS_REFRESH_SECS=0`.** The
+  `/admin/config` answer reported `poolMode: "auto"` and
+  `creditsRefreshSecs: 0`; `/admin/pool` reported `mode: "auto"`,
+  `sessionBindings: 0` and the account's current `fundingTier`. A free-model
+  (`hy4flash-free`) chat succeeded while the only account was known-empty
+  (`content: ok`, `credit: 0`), and `/admin/pool` then showed one live binding.
+  `PATCH /admin/pool` moved `auto → manual → auto` (`changed` true, then false
+  on the no-op), `clearAffinity` reported `affinityCleared: 1`, and empty or
+  unknown-mode bodies answered `400`. No paid model was called and no welfare
+  routine was run.
+- **The auto-mode snapshot sweep ran live.** Restarting with
+  `WB_CREDITS_REFRESH_SECS=60` and default `auto` made the scheduler run at
+  startup; the log ring recorded `auto mode refreshed credits for 1/1
+  account(s)`, `/admin/credits` showed a fresh `updatedAt` and a real non-zero
+  expiring balance, and `/admin/pool` changed that account's `fundingTier` from
+  `empty` to `expiring` with an absolute `expiresAt`. The process was stopped
+  after the check.
+- **No live `402` or two-account ranking was forced.** The 402 mapping/rotation
+  classification, multi-account tier ordering, tie-breaks, sticky-versus-expiry
+  and known-empty filter are covered by unit and router tests.
 

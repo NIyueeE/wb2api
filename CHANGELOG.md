@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The account pool now has `manual` and `auto` modes, with `auto` as the
+  default.** Manual orders new conversations by operator priority; auto drains
+  the soonest-expiring spendable credits first, using priority only as a
+  tie-breaker. Both keep conversation stickiness: a warm account wins while it is
+  eligible and has a free slot, even over a higher-priority or sooner-expiring
+  alternative. Switching modes (or clearing bindings) starts the new order
+  immediately; known-empty accounts are not used in auto while a funded
+  candidate exists. `GET/PATCH /admin/pool` inspects the effective order and
+  switches mode or clears bindings at runtime.
+- **Auto mode keeps credit data fresh and handles `402` as account-scoped.**
+  `WB_CREDITS_REFRESH_SECS` (default 12 hours; `0` disables) checks each enabled
+  account's snapshot against that interval, picking up a newly added account on
+  the next tick and retrying failures sooner (at most 15 minutes); a `402`
+  response parks the account for 60 seconds, rotates the request and refreshes
+  its snapshot in the background. Selection recomputes package deadlines live
+  from `expireTime`; if every attempt ends in `402`, the client receives a `402`
+  with OpenAI type/code `insufficient_quota`.
 - **Outbound chat bodies now follow the upstream's stricter protocol.**
   `developer` becomes `system`; tool schemas are wrapped, validated, deduplicated
   and repaired; tool-call batches and their results are paired and repacked;

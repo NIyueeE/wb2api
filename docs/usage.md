@@ -645,20 +645,106 @@ account:
 
 ## How the queue picks an account
 
-Dispatch filters to the accounts that can serve the region, groups them by
-priority, and inside the highest group that still has a free slot prefers the
-account that served this conversation recently; otherwise it round-robins. That
-preference is what keeps the upstream's prompt cache warm across turns: a
-conversation remembers its last three accounts for two hours (up to 5,000
-conversations), and a failure demotes an account rather than forgetting the
-whole history. See [Architecture](architecture.md#conversation-affinity).
+Dispatch filters to enabled accounts that can serve China right now (not
+restricted, not cooling, token valid, and not ruled out by a model cooldown or a
+full quota window). One account may hold two requests at a time
+(`MAX_IN_FLIGHT_PER_ACCOUNT`); when every eligible account is busy the request
+waits asynchronously up to `WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a
+busy pool is a transient state rather than a configuration error.
 
-One account may hold two requests at a time (`MAX_IN_FLIGHT_PER_ACCOUNT`); when
-every candidate is busy the request waits asynchronously up to
-`WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a busy pool is a transient
-state rather than a configuration error.
+### Session stickiness and the two ordering modes
 
-Priority is the knob that decides which of those accounts is preferred:
+A conversation's warm account comes first. Each conversation remembers its last
+three accounts for two hours (at most 5,000 conversations); the most recent one
+wins whenever it is eligible and has a free slot, regardless of its priority or
+credit expiry. If it is not available, the next remembered account is tried
+before any cold choice. That is what lets the upstream prompt cache survive
+across turns and saves credits. The conversation key is the `x-conversation-id`
+/ `x-session-id` headers (and their `conversation-id` / `session-id` spellings),
+`x-claude-code-session-id` / `x-deepseek-harness-session-id`, the payload's or
+`metadata`'s `conversation_id` / `session_id`, or `prompt_cache_key`; with none
+of those, it is derived from the first system message and first user message
+only and is stable from turn one. A failed account is demoted, not forgotten.
+
+When no remembered account can serve, the pool applies one of two modes to new
+conversations:
+
+- **`auto` (default)** drains expiring credits first. Ready accounts are ordered
+  as:
+  1. spendable credits with the earliest known expiry (soonest absolute
+     deadline first);
+  2. unknown — no snapshot, or a legacy empty snapshot — so the account is used
+     while the background sweep learns its balance;
+  3. spendable credits with no parseable expiry (permanent grants);
+  4. known-empty accounts.
+  `priority` only breaks ties inside the same expiry (or the same unknown /
+  permanent band), and accounts with the same expiry and priority round-robin.
+  Known-empty accounts are **not** used while any non-empty candidate exists:
+  if the funded accounts are merely busy, the request waits for a slot (up to
+  `WB_ACCOUNT_SLOT_WAIT_SECS`) instead of spending a request on an empty one.
+  When every candidate is known-empty, they are used with the normal stickiness
+  and ordering.
+- **`manual`** uses the operator's [`priority`](#read-and-change-the-pool): the
+  highest priority band with a free account wins, accounts inside the band
+  round-robin, and a lower band is reached only when every account above it is
+  at its in-flight limit. `priority` is clamped to ±100 and defaults to 0.
+
+Both modes share the same eligibility, in-flight and stickiness rules. A manual
+priority change therefore affects the next new conversation immediately, while
+an existing conversation keeps its warm account until its binding expires or the
+account becomes unusable. To force every conversation onto the new order, clear
+the bindings.
+
+Auto mode reads the credit snapshot stored on each credential. The background
+loop checks each enabled, non-restricted account while `auto` is active: a
+missing snapshot, or one older than `WB_CREDITS_REFRESH_SECS` (default 12 hours;
+`0` disables the sweep), is refreshed, while a fresh one is left alone. A
+newly added account is therefore picked up on the next tick; failed attempts
+retry after at most 15 minutes (or the configured interval when shorter).
+Accounts are spaced by the welfare gap and share a lock with
+`POST /admin/credits`. A `402` response also parks the failed account for 60
+seconds, rotates the request to another account, and refreshes that account's
+snapshot in the background, so auto ranking corrects a stale balance promptly.
+Ranking recomputes each package's expiry from its stored deadline, so a package
+that lapsed after the last snapshot is not treated as spendable.
+
+The mode, its configured default and the effective order are visible without
+guessing:
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
+```
+
+```json
+{"mode":"auto","modes":["manual","auto"],"sessionBindings":2,
+ "accounts":[
+   {"uid":"demo-uid-0001","priority":0,"fundingTier":"expiring","expiresAt":1797200000},
+   {"uid":"demo-uid-0002","priority":50,"fundingTier":"unknown","expiresAt":null},
+   {"uid":"demo-uid-0003","priority":0,"fundingTier":"permanent","expiresAt":null},
+   {"uid":"demo-uid-0004","priority":100,"fundingTier":"empty","expiresAt":null}]}
+```
+
+`accounts` lists the ready accounts in the order the current mode ranks them
+(known-empty accounts appear at the end; auto skips them while a non-empty
+candidate exists). Switch mode or drop the bindings in the running process with:
+
+```bash
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"mode":"manual"}' \
+  localhost:8788/admin/pool
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"clearAffinity":true}' \
+  localhost:8788/admin/pool
+```
+
+A mode change clears all conversation bindings (so the new policy is not
+diluted by warm conversations) and resets the rotation cursor; the response
+reports `changed`, `affinityCleared` and the remaining `sessionBindings`. The
+running switch is not written to disk: the next start uses `WB_POOL_MODE`
+(`manual` or `auto`, default `auto`) or `pool_mode` in `config.json`.
+
+A manual priority is set per account:
 
 ```bash
 curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
@@ -666,18 +752,9 @@ curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
   -d '{"priority":50}'
 ```
 
-A higher number wins, and a lower group is only reached when every account above
-it is at its in-flight limit — so raising one account to 50 takes the whole
-rotation until it is busy, at which point the rest take the overflow. That is
-deliberate: a plain sort would still hand a third of the traffic to the lowest
-account while the preferred ones sat idle. The value is clamped to ±100 and
-defaults to 0, and it lands in the credential file like everything else:
-
-```
-demo-uid-0001 priority 100 ready
-demo-uid-0002 priority 50  ready
-demo-uid-0003 priority 0   ready
-```
+That value lands in the credential file; in manual mode it decides new
+conversations, and in auto mode it is only a tie-breaker inside the same expiry
+band.
 
 A request that fails moves to the next account, so one throttled credential
 never fails a whole turn — up to `MAX_ATTEMPTS` (4) tries. A `401` refreshes the
@@ -695,6 +772,12 @@ pause dispatch for 30 minutes; a `403` with any other body is passed back as a
 request error without parking the account. The same rule is what makes
 `400` / `404` / `405` / `413` / `415` / `422` cheap to answer: those are the
 caller's mistake, not the credential's.
+
+A `402` is account-scoped: that account is parked for 60 seconds, the request
+rotates to the next account, and its credit snapshot is refreshed in the
+background. Only when every attempt ends in `402` does the client receive a
+`402` with OpenAI error type/code `insufficient_quota` (Anthropic type
+`rate_limit_error`).
 
 ### A rate limit is about a model, not an account
 
@@ -777,15 +860,6 @@ would have served would be this gateway inventing a limit.
 A model the upstream has never described a window for is absent rather than
 zero — an unknown share is not an empty one.
 
-Requests carry a session key: the `x-conversation-id` / `x-session-id` headers
-(and their `conversation-id` / `session-id` spellings), `x-claude-code-session-id`
-/ `x-deepseek-harness-session-id`, the payload's or `metadata`'s
-`conversation_id` / `session_id`, or `prompt_cache_key`; when the client sends
-nothing, the key is derived from the first system message and first user message
-only. That key becomes the upstream conversation id and the key of the account
-affinity described under [How the queue picks an account](#how-the-queue-picks-an-account).
-It is stable from the first turn: appended turns do not change it.
-
 ## Read the credit balance
 
 ```bash
@@ -849,6 +923,12 @@ token when a refresh token is present, so one billing `401` can recover the
 credential; a cycle that earns credits refreshes that account's snapshot before
 returning, so the balance route is not stale after the routine that changed it.
 
+While auto mode is active, the background loop runs the same per-account check
+for snapshots missing or older than `WB_CREDITS_REFRESH_SECS` (default 12 hours;
+`0` disables it), with failures retried sooner. It shares the sweep lock, so
+`POST /admin/credits` during a background sweep answers `busy: true` with the
+current snapshots. Manual mode does not sweep in the background.
+
 ### What the balance is made of, and when it lapses
 
 ```bash
@@ -886,7 +966,7 @@ curl -s -H 'Authorization: Bearer <token>' \
 ordered for reading: in use first, then the ones that lapse soonest, then
 whatever has already lapsed.
 
-Three things about expiry are worth knowing before showing this to anyone:
+Four things about expiry are worth knowing before showing this to anyone:
 
 - **`expireTime` is the deduction deadline, not the billing period's end.** The
   upstream reports both, and for a free package they can be eight years apart —
@@ -1134,9 +1214,10 @@ Use an account you own, not a primary account.
    it, and poll `GET /admin/login/{state}` until `status` is `completed`.
 3. Read `/v1/models` and choose a model with `isFree: true`. Live validation
    uses only free models; paid models are not used for tests.
-4. For API-only checks, start with `WB_WELFARE_ENABLED=false`. A manual
-   `POST /admin/welfare` is a separate decision: check-in, travel and claims
-   change the account.
+4. For API-only checks, start with `WB_WELFARE_ENABLED=false` and — unless you
+   specifically want auto mode's background billing sweep — `WB_CREDITS_REFRESH_SECS=0`.
+   A manual `POST /admin/welfare` is a separate decision: check-in, travel and
+   claims change the account.
 5. Never put credentials, tokens or admin session keys in the repository,
    documentation or chat. Temporary keys live in the environment. Stop the
    service and remove them after the test.
@@ -1159,6 +1240,10 @@ Use an account you own, not a primary account.
 | `401` with `missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
 | `401` with `missing or invalid admin credential` | no session, and the key is not in `WB_ADMIN_KEYS` | sign in with `POST /admin/session`, or send the admin key |
 | `429` with `too many login attempts` | five wrong passwords inside a minute | wait for the `Retry-After`, then try again |
+| `402` with `insufficient_quota` | every attempted account reported insufficient credits | check `/admin/credits` and refresh snapshots; add a funded account or switch to `manual` only if you accept empty accounts |
+| auto mode does not prefer the soonest-expiring account | snapshots are missing, stale, or the background sweep is disabled (`WB_CREDITS_REFRESH_SECS=0`) | run `POST /admin/credits`, check `/admin/pool`'s `fundingTier`, or raise the refresh budget |
+| `503` busy while empty accounts appear free | auto mode does not spill to known-empty accounts while any funded candidate exists | wait for a funded slot, add capacity, or use `manual` mode |
+| a `PATCH /admin/pool` mode switch is gone after restart | the runtime switch is not persisted by design | set `WB_POOL_MODE` or `config.json` `pool_mode` |
 | `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
 | `400` with `invalid JSON body` | the request body was not valid JSON | check the body; the error names the parse failure |
 | the startup says a password was generated and you missed it | the one-time print scrolled past | delete `accounts/auth.json` and restart; a new one is minted |

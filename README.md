@@ -37,6 +37,11 @@ What the crate does:
   upstream's stricter rules: client fingerprints, tool schemas, tool-call
   pairing, reasoning history, and Responses compaction, custom tools and
   namespaces.
+- **Pool modes**: `auto` (default) orders new conversations by the soonest
+  expiring credits and refreshes stale credit snapshots in the background;
+  `manual` follows the operator's per-account priority. Both keep conversation
+  stickiness so the upstream prompt cache stays warm, and `GET`/`PATCH
+  /admin/pool` inspect or switch the running mode and clear stale bindings.
 - **Operator routes**: `/admin/*` manages the pool live: import, list,
   enable/disable, retire and refresh accounts without restarting the process,
   behind a password that the first start mints and prints once. Account edits

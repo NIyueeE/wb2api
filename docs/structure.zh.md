@@ -13,11 +13,11 @@
 | `src/account.rs` | 凭证模型、JWT 声明、出站头集 |
 | `src/store.rs` | `accounts/` 下每个账号一个 JSON 文件 |
 | `src/storage.rs` | 凭证与口令文件的原子写入，权限仅属主 |
-| `src/pool.rs` | 优先级选号、会话亲和、冷却、风控暂停与在飞名额 |
+| `src/pool.rs` | 手动/自动选号、会话亲和、冷却、风控暂停与在飞名额 |
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
 | `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
-| `src/credits.rs` | 积分快照：解析、汇总、到期 |
+| `src/credits.rs` | 积分快照：解析、汇总、实时到期、扫描锁与刷新 |
 | `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
 | `src/upstream/mod.rs` | `ChatChannel` trait：测试与替换通道的接缝 |
@@ -28,7 +28,7 @@
 | `src/api/mod.rs` | 路由、共享状态、面向客户端的错误映射 |
 | `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
-| `src/api/admin.rs` | `/admin/*` 路由：登录、账号、刷新、福利 |
+| `src/api/admin.rs` | `/admin/*` 路由：登录、账号、池模式、刷新、福利 |
 | `src/api/responses.rs` | `OpenAI` Responses 路由及其翻译 |
 | `src/api/credits.rs` | 积分路由 |
 | `src/api/logs.rs` | 日志路由：尾行与实时流 |
@@ -47,7 +47,7 @@
 | `src/welfare/tasks.rs` | 任务目录及其调用 |
 | `src/welfare/events.rs` | 点亮任务的事件 payload |
 | `src/welfare/routines.rs` | 签到、活跃、旅行、盲盒、连登管家 |
-| `src/scheduler.rs` | 后台循环、按窗口分派的例程与每日完成记忆 |
+| `src/scheduler.rs` | 后台循环、按窗口分派的例程、每日完成记忆与自动积分扫描 |
 | `tests/cli.rs` | 二进制冒烟测试 |
 | `tests/api.rs` | 基于桩上游通道的路由测试 |
 | `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |

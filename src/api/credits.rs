@@ -112,6 +112,14 @@ impl Drop for SweepGuard {
     }
 }
 
+/// The answer when another credit sweep already holds the work.
+fn busy_snapshot(state: &AppState) -> Response {
+    let accounts = list(&state.pool).unwrap_or_default();
+    let mut body = credits::summary(&accounts);
+    body["busy"] = serde_json::Value::Bool(true);
+    Json(body).into_response()
+}
+
 /// `POST /admin/credits`: refresh every account's snapshot.
 ///
 /// The pause between accounts is the upstream's anti-bot floor, the same one the
@@ -122,12 +130,14 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         return super::admin::deny();
     }
     if SWEEPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        let accounts = list(&state.pool).unwrap_or_default();
-        let mut body = credits::summary(&accounts);
-        body["busy"] = serde_json::Value::Bool(true);
-        return Json(body).into_response();
+        return busy_snapshot(&state);
     }
     let _guard = SweepGuard;
+    // The scheduler's auto-mode sweep takes the same lock; one busy flag for
+    // each side is not enough when two sweeps would race their snapshots.
+    let Ok(_sweep) = credits::sweep_lock().try_lock() else {
+        return busy_snapshot(&state);
+    };
     let accounts = list(&state.pool).unwrap_or_default();
     let mut refreshed = 0;
     let mut failed = 0;

@@ -90,7 +90,7 @@ impl AppState {
         store: AccountStore,
         channel: Arc<dyn ChatChannel>,
     ) -> Self {
-        let pool = Arc::new(AccountPool::new(store));
+        let pool = Arc::new(AccountPool::with_mode(store, settings.pool_mode));
         Self::assemble(settings, pool, channel)
     }
 
@@ -398,6 +398,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages/count_tokens", post(claude::count_tokens))
         .route("/messages/count_tokens", post(claude::count_tokens))
         .route("/admin/config", get(admin::config))
+        .route("/admin/pool", get(admin::pool_status))
+        .route("/admin/pool", patch(admin::patch_pool))
         .route("/admin/accounts", get(admin::accounts))
         .route("/admin/accounts", post(admin::import_account))
         .route("/admin/accounts/refresh", post(admin::refresh_accounts))

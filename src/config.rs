@@ -9,6 +9,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::pool::PoolMode;
+
 /// The background welfare loop's hour windows.
 ///
 /// Each field lists the local hours (0–23) at which the matching routine may
@@ -69,6 +71,11 @@ pub struct Settings {
     pub welfare_gap: Duration,
     /// How long a fetched model catalogue stays fresh.
     pub models_cache_ttl: Duration,
+    /// How the pool orders accounts for new conversations.
+    pub pool_mode: PoolMode,
+    /// How often auto mode refreshes stale credit snapshots; zero disables the
+    /// background sweep.
+    pub credits_refresh: Duration,
     /// How long an admin session lives once a password login mints it.
     pub session_ttl: Duration,
     /// Whether the background welfare loop runs at all.
@@ -92,6 +99,8 @@ impl Default for Settings {
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
             models_cache_ttl: Duration::from_secs(300),
+            pool_mode: PoolMode::Auto,
+            credits_refresh: Duration::from_hours(12),
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
             welfare_enabled: true,
             scheduler: SchedulerSettings::default(),
@@ -209,6 +218,16 @@ impl Settings {
         if let Some(value) = env_u64("WB_MODELS_CACHE_TTL_SECS") {
             self.models_cache_ttl = Duration::from_secs(value);
         }
+        if let Some(value) = env_string("WB_POOL_MODE") {
+            if let Some(mode) = PoolMode::parse(&value) {
+                self.pool_mode = mode;
+            } else {
+                tracing::warn!("ignoring unknown WB_POOL_MODE {value:?}: expected manual or auto");
+            }
+        }
+        if let Some(value) = env_u64("WB_CREDITS_REFRESH_SECS") {
+            self.credits_refresh = Duration::from_secs(value);
+        }
         if let Some(value) = env_u64("WB_ADMIN_SESSION_TTL_SECS") {
             self.session_ttl = Duration::from_secs(value);
         }
@@ -290,6 +309,18 @@ impl Settings {
             "models_cache_ttl_secs" => {
                 if let Some(secs) = value.as_u64() {
                     self.models_cache_ttl = Duration::from_secs(secs);
+                }
+            }
+            "pool_mode" => {
+                if let Some(mode) = value.as_str().and_then(PoolMode::parse) {
+                    self.pool_mode = mode;
+                } else if let Some(text) = value.as_str() {
+                    tracing::warn!("ignoring unknown pool_mode {text:?}: expected manual or auto");
+                }
+            }
+            "credits_refresh_secs" => {
+                if let Some(secs) = value.as_u64() {
+                    self.credits_refresh = Duration::from_secs(secs);
                 }
             }
             "session_ttl_secs" => {
@@ -382,6 +413,8 @@ mod tests {
         assert_eq!(settings.accounts_dir, PathBuf::from("accounts"));
         assert!(settings.welfare_enabled);
         assert_eq!(settings.max_concurrent_chat, 8);
+        assert_eq!(settings.pool_mode, PoolMode::Auto);
+        assert_eq!(settings.credits_refresh, Duration::from_hours(12));
     }
 
     #[test]
@@ -443,6 +476,25 @@ mod tests {
         settings.set("models_cache_ttl_secs", &serde_json::json!(30));
         assert_eq!(settings.session_ttl, Duration::from_secs(90));
         assert_eq!(settings.models_cache_ttl, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_pool_mode_and_credit_refresh_are_configurable() {
+        let mut settings = Settings::default();
+        settings.set("pool_mode", &serde_json::json!("manual"));
+        settings.set("credits_refresh_secs", &serde_json::json!(1800));
+        assert_eq!(settings.pool_mode, PoolMode::Manual);
+        assert_eq!(settings.credits_refresh, Duration::from_mins(30));
+        settings.set("pool_mode", &serde_json::json!("not-a-mode"));
+        assert_eq!(
+            settings.pool_mode,
+            PoolMode::Manual,
+            "an invalid value is ignored"
+        );
+        assert_eq!(PoolMode::parse(" MANUAL "), Some(PoolMode::Manual));
+        assert_eq!(PoolMode::parse("auto"), Some(PoolMode::Auto));
+        assert_eq!(PoolMode::parse("automatic"), Some(PoolMode::Auto));
+        assert_eq!(PoolMode::parse("none"), None);
     }
 
     #[test]

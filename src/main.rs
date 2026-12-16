@@ -117,7 +117,7 @@ async fn serve(
     // One pool shared by the API layer, the channel and the admin routes: three
     // pools over the same directory would each keep their own selection state and
     // their own view of an account added at runtime.
-    let pool = std::sync::Arc::new(AccountPool::new(store));
+    let pool = std::sync::Arc::new(AccountPool::with_mode(store, settings.pool_mode));
     // One throttle registry, shared by the channel that records into it and the
     // admin routes that read it: a panel shows what dispatch is acting on.
     let throttles = std::sync::Arc::new(wb2api::throttle::Throttles::default());

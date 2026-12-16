@@ -43,17 +43,17 @@ into what the client asked for.
 | `account` | the credential model, JWT claim reading, header sets |
 | `store` | one JSON file per account under `accounts/` |
 | `storage` | atomic owner-only writes for credential and password files |
-| `pool` | priority-band selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
+| `pool` | manual/auto ordering, conversation affinity, cooldowns, restriction holds and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
-| `credits` | the credit balance, its packages and their expiry |
+| `credits` | the credit balance, live expiry, snapshot sweeps and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
 | `catalog` | the model catalogue behind `GET /v1/models`, cached with a TTL |
 | `upstream` | the chat channel: body normalisation, failover, SSE folding |
 | `upstream::sanitize` | client-fingerprint cleaning for messages, tool descriptions and tool arguments |
 | `api` | the router, the shared state, the client-facing error mapping, the JSON body extractor |
-| `api::admin` | the operator routes: login, accounts, refresh, welfare |
+| `api::admin` | the operator routes: login, accounts, pool mode, refresh, welfare |
 | `api::responses` | the `OpenAI` Responses routes and their translation |
 | `api::credits` | the credit routes: the pool balance and one account's packages |
 | `api::credits` | also `GET /v1/balance-summary`, the aggregate under the API key |
@@ -67,7 +67,7 @@ into what the client asked for.
 | `stats` | the since-start request, token and account counters |
 | `throttle` | the per-account, per-model cooldowns a rate limit creates |
 | `welfare` | the daily cycle and its routines |
-| `scheduler` | the background loop, per-window routines and per-day completion memory |
+| `scheduler` | the background loop, per-window routines, per-day completion memory and the auto-mode credit sweep |
 
 ## What the upstream makes stricter
 
@@ -104,17 +104,71 @@ shape. [`upstream::body`] is the single place the differences are handled:
   the response. A compaction turn answers with one `compaction` item whose
   `encrypted_content` the client can replay later.
 
+## Selection modes
+
+The pool has two modes, chosen with `WB_POOL_MODE` (or `pool_mode` in
+`config.json`) and switchable live through `PATCH /admin/pool`:
+
+- **`manual`** orders *new* conversations by [`Account::priority`] descending:
+  the highest band with a free account wins, accounts inside a band round-robin,
+  and a lower band is reached only when every account above it is at its
+  in-flight limit.
+- **`auto`** (default) orders new conversations by credit urgency. The tiers,
+  in order, are: spendable credits with a known expiry (soonest absolute
+  `expireTime` first); unknown (missing or legacy-empty snapshot, so the
+  account is tried while the sweeper learns its balance); spendable credits
+  with no parseable expiry (permanent grants); and known-empty. `priority` only
+  breaks ties inside an expiry/urgency band; equal expiry and priority
+  round-robin. Known-empty accounts are filtered out whenever any non-empty
+  candidate exists, so a busy funded pool waits for a slot instead of spending
+  a request on an empty balance; if every candidate is empty, normal selection
+  and stickiness still apply.
+
+Selection reads each package's absolute deadline against the current clock,
+not the frozen `daysLeft`/`isExpired` fields written at fetch time. The auto
+mode therefore remains correct when a package crosses its deadline between
+refreshes.
+
+Auto mode also keeps the snapshot it depends on fresh. The scheduler's minute
+loop checks each enabled account that is not in a restriction window or a short
+cooldown and has a usable token (an expired token is allowed when a refresh
+token exists). An account with a missing snapshot or one older than
+`WB_CREDITS_REFRESH_SECS` (default 12 hours; `0` disables the sweep) is
+refreshed; a fresh snapshot is left alone, so a newly added account is picked up
+on the next tick rather than waiting a full interval. Failed attempts retry
+after `min(15 minutes, WB_CREDITS_REFRESH_SECS)`, accounts are spaced by
+`WB_WELFARE_GAP_SECS`, and a shared sweep lock keeps the scheduler and
+`POST /admin/credits` from racing. In manual mode the background sweep does
+nothing; an operator refresh still works. A `402` response parks the failed
+account for 60 seconds, rotates the request, and refreshes that account's
+snapshot in the background.
+
+`GET /admin/pool` returns the mode, the number of live bindings and the ready
+accounts in the effective order (`fundingTier`, `expiresAt`, `priority`).
+`PATCH /admin/pool` takes `{"mode":"manual|auto"}` and/or
+`{"clearAffinity":true}`. Changing the mode clears bindings and resets the
+rotation cursor; a runtime switch is not persisted (the next start uses the
+environment or `config.json`). `GET /admin/config` reports the running mode and
+the refresh interval.
+
 ## Conversation affinity
 
 The upstream's prompt cache is scoped to an account, so sending two turns of one
 conversation to two accounts rebuilds the prefix both times.
 [`pool::AccountPool::lease_for_session`] remembers the accounts a conversation
 has used recently: a binding lives two hours, keeps the last three accounts and
-is capped at 5,000 conversations. The front entry is preferred when it is
-usable, free and inside the highest priority band with room; otherwise the
-normal band round-robin picks a new account and makes it the front entry.
-Failures demote the account rather than forgetting the conversation, so a warm
-fallback is tried before a cold one.
+is capped at 5,000 conversations. The front entry is preferred whenever it is
+eligible and has a free slot, in **both** modes and regardless of its priority
+or expiry; if it is unavailable, the next remembered account is tried before any
+cold choice. Only then does the mode ordering pick a new account and make it the
+front entry. Failures demote the account rather than forgetting the conversation,
+so a warm fallback is tried before a cold one. Auto mode's known-empty filter
+still applies: a warm binding to an empty account yields to a funded candidate.
+
+That makes `priority` (manual) and credit expiry (auto) decide traffic for new
+conversations and overflow, while an existing conversation keeps the account
+whose context is already cached. A mode switch and `clearAffinity` clear the
+bindings when an operator wants the new order to apply immediately.
 
 The session key comes from `x-conversation-id`, `x-session-id` and their
 payload/metadata spellings, or `prompt_cache_key`; when absent it is derived
@@ -307,6 +361,8 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_MODELS` | *(empty)* | comma-separated models `/v1/models` advertises; empty means all of them |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
 | `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight; `0` disables the cap |
+| `WB_POOL_MODE` | `auto` | `manual` priority ordering or `auto` expiring-credit ordering |
+| `WB_CREDITS_REFRESH_SECS` | `43200` | auto-mode snapshot sweep interval (12 hours); `0` disables the sweep |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
 | `WB_WELFARE_ENABLED` | `true` | whether the background loop runs |
 | `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
@@ -327,7 +383,9 @@ in the file. Unknown keys are ignored so an older file keeps working. The file
 is read once at startup; a change needs a restart. `--accounts-dir` and
 `WB_ACCOUNTS_DIR` select both the credential store and its `config.json`. The
 advertised-model route changes only the running process; its startup value comes
-from `config.json` or `WB_MODELS`.
+from `config.json` or `WB_MODELS`. The same applies to `PATCH /admin/pool`: its
+runtime mode switch is not written to disk, and the next start reads `WB_POOL_MODE`
+or `config.json`'s `pool_mode`.
 
 The API key goes in `Authorization: Bearer <key>` (the scheme is matched
 case-insensitively and quotes are unwrapped) or in `x-api-key`, `api-key` or
@@ -374,7 +432,10 @@ git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
 `enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and
-an old file without it follows `enabled`. `priority` is clamped to ±100.
+an old file without it follows `enabled`. `priority` is clamped to ±100 and is
+the primary order in manual mode; in auto mode it only breaks ties within the
+same credit urgency, and in both modes an existing conversation keeps its warm
+binding while usable.
 `restrictedUntil` records an upstream `403 / 11140` restriction as Unix seconds:
 it survives restarts, refreshes and re-logins, and only a real success or its
 expiry clears it. A refresh writes back only the credential fields it changed,
@@ -398,6 +459,7 @@ are the protection, not encryption.
 |-----------|--------------|
 | No account can serve the region | `503` / Anthropic `overloaded_error`, naming the reason per account |
 | Upstream answers a request error (`400`, `404`, `405`, `413`, `415`, `422`) | returned to the client; the account is not parked or rotated |
+| Upstream answers `402` | that account is parked for 60 seconds, its credit snapshot is refreshed in the background, and the request rotates; if every attempt is `402`, the client gets `402` with OpenAI `insufficient_quota` (Anthropic `rate_limit_error`) |
 | `403` without the account-restriction code | returned as a request error; the account is not parked or rotated |
 | `403` with `code: 11140` (account restricted) | the account is parked for two hours in its credential file; the request is answered `403` and **not** rotated to another account. Two distinct accounts restricted within 15 minutes pause the whole pool for 30 minutes (`429` + `Retry-After`) |
 | `401` | the token is refreshed once under a per-account lock and the same account is retried; the retry's own status is classified normally |
@@ -438,10 +500,12 @@ feature checklist. Ported: upstream body and tool repairs, reasoning history,
 empty-text handling, conversation affinity, the `403 / 11140` restriction rule,
 idle stream timeout and SSE keepalive, request-body limits, `x-api-key`
 authentication, credential/refresh serialisation, catalogue single-flight and
-the known-paid-rate guard. Deliberately not ported: DSML or printed-tool-call
-recovery, web-tool execution, prompt-rewrite modes, `prompt_cache_key`
-injection, SQLite session routing, persistent rate-limit/quota windows, the
-balance-aware routing, `402`/credit-exhaustion routing and the 6004 quota
-ladder, catalogue curation rules tied to the reference's own model ids, the
-mini-program growth-task chain, media and extra providers, and static upstream
-API keys. `HANDOFF.md` records why each was left out.
+the known-paid-rate guard, plus manual/auto credit-aware ordering, live expiry
+checks, auto-mode snapshot sweeps and `402` rotation. Deliberately not ported:
+DSML or printed-tool-call recovery, web-tool execution, prompt-rewrite modes,
+`prompt_cache_key` injection, SQLite session routing, persistent rate-limit/quota
+windows, amount-weighted balance routing beyond earliest-expiry ordering, the
+6004 quota ladder and account-scope 429 ladder, catalogue curation rules tied to
+the reference's own model ids, the mini-program growth-task chain, media and
+extra providers, and static upstream API keys. `HANDOFF.md` records why each was
+left out.

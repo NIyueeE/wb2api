@@ -78,6 +78,20 @@ impl ChatChannel for ErrorChannel {
     }
 }
 
+/// A channel whose account has no redeemable credits.
+#[derive(Debug)]
+struct NoCreditChannel;
+
+impl ChatChannel for NoCreditChannel {
+    fn chat<'a>(&'a self, _request: &'a ChatRequest) -> wb2api::upstream::ChannelFuture<'a> {
+        Box::pin(async {
+            Err(wb2api::error::Error::InsufficientCredit(
+                "the account has no redeemable credits".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Builds the router over the stub channel.
 fn app() -> axum::Router {
     let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
@@ -404,6 +418,40 @@ async fn an_unusable_pool_reports_an_anthropic_error() {
 }
 
 #[tokio::test]
+async fn exhausted_credits_answer_402_in_both_error_vocabularies() {
+    let dir = std::path::Path::new("/nonexistent-wb2api-api-test");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.into(),
+        api_keys: vec!["test-key".to_owned()],
+        ..Settings::default()
+    });
+    let store = AccountStore::open(dir).unwrap_or_default();
+    let state = AppState::new(settings, store, Arc::new(NoCreditChannel));
+    let app = router(state);
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, body) = post_json(
+        app.clone(),
+        "/v1/chat/completions",
+        payload.clone(),
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["error"]["type"], "insufficient_quota");
+    assert_eq!(parsed["error"]["code"], "insufficient_quota");
+
+    let (status, body) = post_json(app, "/v1/messages", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["type"], "error");
+    assert_eq!(parsed["error"]["type"], "rate_limit_error");
+}
+
+#[tokio::test]
 async fn an_open_gateway_needs_no_key() {
     let payload = serde_json::json!({
         "model": "logical-model",
@@ -543,6 +591,121 @@ async fn the_admin_config_route_reports_the_resolved_settings() {
     assert_eq!(parsed["accounts"], 1);
     assert_eq!(parsed["apiKeys"], 1);
     assert_eq!(parsed["welfare"]["enabled"], true);
+    assert_eq!(parsed["poolMode"], "auto");
+    assert_eq!(parsed["creditsRefreshSecs"], 43200);
+}
+
+#[tokio::test]
+async fn the_pool_mode_route_reports_and_switches_the_running_pool() {
+    let (status, _) = get(admin_app("pool-denied"), "/admin/pool", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let app = admin_app("pool-mode");
+    let (status, body) = get(app.clone(), "/admin/pool", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["mode"], "auto");
+    assert_eq!(parsed["modes"], serde_json::json!(["manual", "auto"]));
+    assert_eq!(parsed["sessionBindings"], 0);
+    assert_eq!(parsed["accounts"][0]["uid"], "seeded-1");
+    assert_eq!(parsed["accounts"][0]["fundingTier"], "unknown");
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"mode": "manual"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["mode"], "manual");
+    assert_eq!(parsed["changed"], true);
+
+    let (_, body) = get(app.clone(), "/admin/config", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["poolMode"], "manual");
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"mode": "manual"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["changed"], false);
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"mode": "fast"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("manual or auto"), "{body}");
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn clearing_affinity_removes_warm_bindings() {
+    let dir = seeded_dir("pool-clear-affinity");
+    let store = AccountStore::open(&dir).unwrap_or_default();
+    let pool = Arc::new(wb2api::pool::AccountPool::new(store));
+    let state = AppState::with_pool(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            api_keys: vec!["chat-key".to_owned()],
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        Arc::clone(&pool),
+        Arc::new(StubChannel),
+    );
+    let app = router(state);
+    let lease = pool
+        .lease_for_session(
+            wb2api::realm::Realm::Cn,
+            std::time::Duration::from_millis(50),
+            "warm-session",
+            |_| true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(lease);
+    let (_, body) = get(app.clone(), "/admin/pool", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["sessionBindings"], 1);
+
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/pool",
+        Some(serde_json::json!({"clearAffinity": true})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["affinityCleared"], 1);
+    assert_eq!(parsed["sessionBindings"], 0);
+    let (_, body) = get(app, "/admin/pool", Some(ADMIN_KEY)).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["sessionBindings"], 0);
 }
 
 #[tokio::test]

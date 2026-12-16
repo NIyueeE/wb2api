@@ -13,11 +13,11 @@
 | `src/account.rs` | the credential model, JWT claims, header sets |
 | `src/store.rs` | one JSON file per account under `accounts/` |
 | `src/storage.rs` | atomic owner-only writes for credential and password files |
-| `src/pool.rs` | priority selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
+| `src/pool.rs` | manual/auto selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |
 | `src/password.rs` | the admin password: PBKDF2 digest, verification, change |
-| `src/credits.rs` | the credit snapshot: parsing, totals, expiry |
+| `src/credits.rs` | the credit snapshot: parsing, totals, live expiry, sweep lock and refresh |
 | `src/session.rs` | the in-memory sessions and the login rate budget |
 | `src/catalog.rs` | the model catalogue and its bundled fallback |
 | `src/upstream/mod.rs` | the `ChatChannel` trait: the test and replacement channel seam |
@@ -28,7 +28,7 @@
 | `src/api/mod.rs` | router, shared state, client-facing error mapping |
 | `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
 | `src/api/claude.rs` | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
-| `src/api/admin.rs` | the `/admin/*` routes: login, accounts, refresh, welfare |
+| `src/api/admin.rs` | the `/admin/*` routes: login, accounts, pool mode, refresh, welfare |
 | `src/api/responses.rs` | the `OpenAI` Responses routes and their translation |
 | `src/api/credits.rs` | the credit routes |
 | `src/api/logs.rs` | the log routes: the tail and the live stream |
@@ -47,7 +47,7 @@
 | `src/welfare/tasks.rs` | the task catalogue and its calls |
 | `src/welfare/events.rs` | the event payloads that light a task |
 | `src/welfare/routines.rs` | check-in, activity, travel, box, butler |
-| `src/scheduler.rs` | the background loop, per-window routines and per-day completion memory |
+| `src/scheduler.rs` | the background loop, per-window routines, per-day completion memory and auto credit sweep |
 | `tests/cli.rs` | binary smoke tests |
 | `tests/api.rs` | router tests over a stub upstream channel |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |

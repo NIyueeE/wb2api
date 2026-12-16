@@ -490,6 +490,16 @@ impl WorkBuddyChannel {
                     Some(self.record_rate_limit(&uid, &model, &request.session_key, &detail, wait));
                 continue;
             }
+            // HTTP 402 means this credential is out of redeemable credits. It is
+            // an account-scoped refusal rather than a bad request, so rotate to
+            // the next account (auto mode's ranking will prefer other balances)
+            // and refresh this account's snapshot in the background so its next
+            // ranking reflects the empty balance.
+            if status == 402 {
+                last_error =
+                    Some(self.record_insufficient_credit(&uid, &request.session_key, &detail));
+                continue;
+            }
             // A malformed request, an unknown model, or an oversized body is
             // the caller's problem. Rotating to another account would spend
             // more requests to get the same refusal and would park healthy
@@ -547,6 +557,14 @@ impl WorkBuddyChannel {
         }
     }
 
+    /// Records an account's exhausted credits and refreshes its snapshot.
+    fn record_insufficient_credit(&self, uid: &str, session_key: &str, detail: &str) -> Error {
+        self.pool.demote_session(session_key, Some(uid));
+        self.note_failure(uid, &format!("HTTP 402 (insufficient credits): {detail}"));
+        self.refresh_credits_in_background(uid);
+        Error::InsufficientCredit(truncate(detail))
+    }
+
     /// Records a model-scoped rate limit and returns the error for the client.
     ///
     /// The body's own reset instant beats a default window: a Chinese 429 names
@@ -573,6 +591,26 @@ impl WorkBuddyChannel {
             message: truncate(detail),
             wait: window.map_or(DEFAULT_WINDOW_SECS, |w| w.as_secs()).max(1),
         }
+    }
+
+    /// Refreshes the credit snapshot after a `402` without delaying the turn.
+    ///
+    /// The account is already parked by the caller; this keeps auto mode's next
+    /// ranking honest even if the stored snapshot still showed credits.
+    fn refresh_credits_in_background(&self, uid: &str) {
+        let pool = std::sync::Arc::clone(&self.pool);
+        let uid = uid.to_owned();
+        tokio::spawn(async move {
+            let Ok(client) = crate::http::HttpClient::new() else {
+                return;
+            };
+            let auth = crate::auth::AuthFlow::new(client.clone());
+            if let Err(err) =
+                crate::credits::refresh_account_snapshot(&pool, &uid, &client, &auth, true).await
+            {
+                tracing::debug!("the credit refresh after HTTP 402 for {uid} failed: {err}");
+            }
+        });
     }
 
     /// Records a successful attempt without making the client pay for a disk error.
@@ -607,7 +645,7 @@ impl WorkBuddyChannel {
 /// failover path: an expired token or a restricted account can be recovered by
 /// another credential. The remaining 4xx statuses describe the call itself.
 fn is_request_error(status: u16) -> bool {
-    (400..500).contains(&status) && !matches!(status, 401 | 408 | 429)
+    (400..500).contains(&status) && !matches!(status, 401 | 402 | 408 | 429)
 }
 
 /// The upstream's account-restriction code (`403 / 11140`).
@@ -748,7 +786,7 @@ mod tests {
         for status in [400, 403, 404, 405, 413, 415, 422] {
             assert!(is_request_error(status), "{status} is a request error");
         }
-        for status in [200, 401, 408, 429, 500, 503] {
+        for status in [200, 401, 402, 408, 429, 500, 503] {
             assert!(
                 !is_request_error(status),
                 "{status} stays on the failover path"

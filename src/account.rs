@@ -67,8 +67,10 @@ pub struct Account {
     /// Whether the welfare cycle may touch this account.
     #[serde(default = "default_true")]
     pub tasks_enabled: bool,
-    /// Dispatch preference: a higher number is preferred, and an account is
-    /// only reached when every higher-priority one is busy.
+    /// Manual-mode dispatch preference: a higher number is preferred for a new
+    /// conversation. In auto mode it only breaks ties between accounts with
+    /// the same credit urgency; an existing conversation keeps its bound
+    /// account while that account is usable and has a free slot.
     #[serde(default)]
     pub priority: i32,
     /// Unix seconds at which the account was added.
@@ -200,6 +202,18 @@ impl Account {
     #[must_use]
     pub fn needs_refresh(&self) -> bool {
         self.expires_at > 0 && now_secs_i64() >= self.expires_at - REFRESH_MARGIN_SECS
+    }
+
+    /// Whether an upstream restriction window is still active.
+    #[must_use]
+    pub fn restriction_active(&self) -> bool {
+        now_secs() < self.restricted_until
+    }
+
+    /// Whether a short failure cooldown is still active.
+    #[must_use]
+    pub fn cooldown_active(&self) -> bool {
+        now_secs() < self.cooldown_until
     }
 
     /// Whether this account can serve traffic right now.

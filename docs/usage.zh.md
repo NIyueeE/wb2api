@@ -583,15 +583,83 @@ event: response.completed          （response.output 带上每一项）
 
 ## 队列怎么选账号
 
-先筛出能服务这个区域的账号，按优先级分组；在最高那组还有空位的一组里，优先用这个
-对话最近用过的账号，没有才轮询。这个偏好让上游的提示缓存在多轮之间保持热：一个对话
-记住最近三个账号，绑定活两小时，最多 5,000 个对话；失败只会把账号降级，而不是把整
-段历史忘掉。详见[架构](architecture.zh.md#会话亲和)。
+派发先筛出已启用、当前能服务国内（不在风控窗口、不在冷却、令牌有效，且没有被
+模型冷却或满配额窗口排除）的账号。一个账号最多同时挂两个请求
+（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有可用账号都忙时，请求最多异步等
+`WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
 
-一个账号最多同时挂两个请求（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有候选都忙时，请求
-最多异步等 `WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
+### 会话粘滞性与两种排序模式
 
-优先级就是决定"优先用哪个账号"的开关：
+对话的热账号优先。每个对话记住最近三个账号，绑定活两小时（最多 5,000 个对话）；
+最近的账号只要可用且还有空闲名额就赢，**不看**它的优先级或积分到期。它不可用时
+先试下一个记着的账号，然后才轮到冷选择。这就是上游提示缓存能在多轮之间保持热、
+省下积分的原因。会话键是 `x-conversation-id` / `x-session-id` 头（以及
+`conversation-id` / `session-id` 拼法）、`x-claude-code-session-id` /
+`x-deepseek-harness-session-id`、负载或 `metadata` 里的 `conversation_id` /
+`session_id`，或者 `prompt_cache_key`；都没有时，只用第一条 system 和第一条
+user 消息推导，从第一轮起就稳定。失败的账号从绑定里降级，而不是忘掉整段历史。
+
+没有记得的账号能服务时，池子按下面两种模式之一处理新对话：
+
+- **`auto`（默认）**先消耗快到期的积分。可用账号的档位顺序是：
+  1. 有可花积分且知道到期时间的（按绝对 `expireTime` 最近在前）；
+  2. 未知——没有快照，或旧式空快照——扫描器查到余额前先给机会；
+  3. 可花但到期时间无法解析的长期积分；
+  4. 已知为空的账号。
+  `priority` 只在同一到期（或同一未知/长期）档内破平，到期和优先级都相同的账号
+  轮询。只要还有非空候选，已知为空的账号就**不会**被用：有余额的账号只是忙时，
+  请求会等名额（最多 `WB_ACCOUNT_SLOT_WAIT_SECS`），而不是把请求浪费在空账号上。
+  所有候选都已知为空时，仍按正常顺序和粘滞性使用。
+- **`manual`**用运维设置
+  [`priority`](#读取和修改池子)：有闲位的最高优先级组先走，组内轮询，只有上面
+  每组都到在飞上限时才落到下一组。`priority` 夹在 ±100，默认 0。
+
+两种模式共用同一套可用性、在飞名额和粘滞规则。所以在手动模式下改优先级立刻影响
+下一个**新**对话，而已有对话会继续留在热账号上，直到绑定过期或账号不可用。想让
+所有对话立刻按新顺序走，就清空绑定。
+
+自动模式读凭证上的积分快照。后台循环在 `auto` 模式下逐个检查已启用、不在风控中
+的账号：快照缺失，或比 `WB_CREDITS_REFRESH_SECS`（默认 12 小时；`0` 关闭扫描）更
+旧，就刷新；新鲜的快照不动。所以新加的账号下一个 tick 就会被发现；失败后最多等
+15 分钟再试（配置的间隔更短时按更短的来）。账号之间按福利间隔岔开，并且和
+`POST /admin/credits` 共用一把锁。上游回 `402` 时，失败账号停 60 秒、请求换到别的
+账号，并在后台刷新该账号的快照，所以自动排序很快会纠正过期余额。判断到期时按包裹
+里存的截止时间对当前时钟重新计算，不会把快照之后已经到期的积分继续当成可花。
+
+模式和生效顺序不用猜：
+
+```bash
+curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/pool
+```
+
+```json
+{"mode":"auto","modes":["manual","auto"],"sessionBindings":2,
+ "accounts":[
+   {"uid":"demo-uid-0001","priority":0,"fundingTier":"expiring","expiresAt":1797200000},
+   {"uid":"demo-uid-0002","priority":50,"fundingTier":"unknown","expiresAt":null},
+   {"uid":"demo-uid-0003","priority":0,"fundingTier":"permanent","expiresAt":null},
+   {"uid":"demo-uid-0004","priority":100,"fundingTier":"empty","expiresAt":null}]}
+```
+
+`accounts` 列出当前可用账号按当前模式排出的顺序（已知为空的排在最后；只要有非空
+候选，自动模式就会跳过它们）。在线切换模式或清绑定：
+
+```bash
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"mode":"manual"}' \
+  localhost:8788/admin/pool
+
+curl -s -X PATCH -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"clearAffinity":true}' \
+  localhost:8788/admin/pool
+```
+
+切换模式会清空所有对话绑定（免得新策略被旧的热对话稀释）并重置轮询游标；应答会
+报 `changed`、`affinityCleared` 和剩余的 `sessionBindings`。运行时切换不写盘：
+下次启动仍用 `WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）或 `config.json`
+的 `pool_mode`。
+
+手动优先级按账号设置：
 
 ```bash
 curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
@@ -599,16 +667,7 @@ curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
   -d '{"priority":50}'
 ```
 
-数字大的赢，而且只有在它上面的每个账号都占到在飞上限时，才会轮到低一级的组——
-所以把某个账号提到 50，整个轮询就归它，直到它忙不过来，剩下的才接溢出的量。这是
-刻意的：单纯排个序的话，最低优先级的账号照样会分到三分之一的流量，而被偏爱的那些
-在闲着。取值被夹在 ±100 以内，默认 0，和别的字段一样落进凭证文件：
-
-```
-demo-uid-0001 priority 100 ready
-demo-uid-0002 priority 50  ready
-demo-uid-0003 priority 0   ready
-```
+这个值落进凭证文件；手动模式下它决定新对话，自动模式下只在同一到期档内破平。
 
 失败的请求会转向下一个账号，所以一个被限流的凭证不会拖垮整轮——最多试
 `MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌（按账号串行；如果别的请求已经刷过
@@ -620,6 +679,10 @@ demo-uid-0003 priority 0   ready
 因为把同一个请求在池子里换个号再打，正是一次限制变成一片的方式。15 分钟内两个不
 同账号被限制，派发会暂停 30 分钟；其它 `403` 作为请求错误原样返回，不停账号。
 `400` / `404` / `405` / `413` / `415` / `422` 按调用方自己的错误处理，不算凭证失败。
+
+`402` 是账号级的：该账号停 60 秒，请求换到下一个账号，并在后台刷新它的积分快照。
+只有所有尝试都以 `402` 结束时，客户端才收到 `402`，OpenAI 类型/码是
+`insufficient_quota`（Anthropic 类型 `rate_limit_error`）。
 
 ### 限流限的是模型，不是账号
 
@@ -687,14 +750,6 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/quotas
 
 上游从没描述过窗口的模型，这里是缺席而不是零——未知的用量不是空用量。
 
-请求带一个会话键：`x-conversation-id` / `x-session-id` 头（以及
-`conversation-id` / `session-id` 拼法）、`x-claude-code-session-id` /
-`x-deepseek-harness-session-id`、负载或 `metadata` 里的 `conversation_id` /
-`session_id`，或者 `prompt_cache_key`；客户端什么都没给时，只用第一条 system 和
-第一条 user 消息推导。这个键变成上游的 conversation id，也是
-[队列怎么选账号](#队列怎么选账号)里账号亲和的键。它从第一轮起就稳定：后面追加
-的轮次不会改变它。
-
 ## 读积分余额
 
 ```bash
@@ -752,6 +807,11 @@ curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 也会被尝试刷新，所以一次计费 `401` 能把凭证救回来；一轮福利如果赚到了积分，会在
 返回前刷新这个账号的快照，余额路由不会停在福利之前的旧数上。
 
+`auto` 模式下，后台循环还会对已启用、快照缺失或超过 `WB_CREDITS_REFRESH_SECS`
+（默认 12 小时；`0` 关闭）的账号逐个跑同一套检查，失败会更快重试。它和手动刷新
+共用扫描锁，所以后台扫描进行中调用 `POST /admin/credits` 会带着当前快照回
+`busy: true`。`manual` 模式不在后台扫描。
+
 ### 余额由什么组成，以及什么时候过期
 
 ```bash
@@ -788,7 +848,7 @@ curl -s -H 'Authorization: Bearer <token>' \
 或 `expired` 之一。包的排列是按阅读顺序：在用的在前，然后按到期最近的，最后是已
 经过期的。
 
-给任何人看这份数据之前，有三件关于到期的事值得知道：
+给任何人看这份数据之前，有四件关于到期的事值得知道：
 
 - **`expireTime` 是抵扣截止时间，不是计费周期的结束。** 上游两个都报，而免费包
   两者能差八年——周期结束只是计量重置的点。把周期结束当成过期，会让每个免费账号
@@ -798,6 +858,9 @@ curl -s -H 'Authorization: Bearer <token>' \
 - **企业账号没有个人资源包。** 它的额度来自企业用量端点，被合成成带
   `enterprise: true` 的一个包；对企业账号问个人端点会得到 `0/0`，读起来像"积分
   用完了"而不是"问错地方了"。
+- **`daysLeft` 和 `isExpired` 是拉取时的标志。** 自动排序会从 `expireTime` 对当前
+  时钟重新计算每个包的截止时间，所以快照之后跨过截止时间的积分不会被当成可花；后
+  台扫描负责让包列表本身保持最新。
 
 明细路由上的 `?refresh=1` 会先抓一次；不带它就是已存的快照。刷新失败时会保留上一
 份快照并说明——`ok: false` 加原因和上一次的数字——而不是把可用的余额换成零。
@@ -1000,7 +1063,8 @@ podman run -d --rm -p 8788:8788 \
    `GET /admin/login/{state}`，直到 `status` 为 `completed`。
 3. 读 `/v1/models`，选择 `isFree: true` 的模型。真实账号验证只使用免费模型，
    不用付费模型做测试。
-4. 只验证 API 时，启动前设置 `WB_WELFARE_ENABLED=false`。手动调用
+4. 只验证 API 时，启动前设置 `WB_WELFARE_ENABLED=false`；除非就是想验证自动模式
+   的后台计费扫描，否则同时设 `WB_CREDITS_REFRESH_SECS=0`。手动调用
    `POST /admin/welfare` 是单独的决定：签到、旅行和领奖都会改变账号状态。
 5. 凭证、token 和管理会话密钥不要放入仓库、文档或聊天。临时密钥只放在环境变量
    里；验证结束后停止服务并清理。
@@ -1023,6 +1087,10 @@ podman run -d --rm -p 8788:8788 \
 | `401` 带 `missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
 | `401` 带 `missing or invalid admin credential` | 没有会话，且密钥不在 `WB_ADMIN_KEYS` 里 | 用 `POST /admin/session` 登录，或者发管理密钥 |
 | `429` 带 `too many login attempts` | 一分钟内错了五次 | 等 `Retry-After` 那么久再试 |
+| `402` 带 `insufficient_quota` | 尝试过的账号都报积分不足 | 看 `/admin/credits` 并刷新快照；加有余额的账号，或者接受空账号被使用才切 `manual` |
+| 自动模式没有优先选最近到期的账号 | 快照缺失/过期，或后台扫描被关了（`WB_CREDITS_REFRESH_SECS=0`） | 跑 `POST /admin/credits`，看 `/admin/pool` 的 `fundingTier`，或调整刷新间隔 |
+| 空账号明明闲着仍回 `503` 忙 | 自动模式在有非空候选时不会溢出到已知空账号 | 等有余额账号空位、加容量，或者改用 `manual` |
+| 重启后 `PATCH /admin/pool` 的切换没了 | 运行时切换按设计不落盘 | 设 `WB_POOL_MODE` 或 `config.json` 的 `pool_mode` |
 | 改密码时 `401` 带 `the current password is wrong` | 当前密码字段不对 | 发当前真正能登录的那个密码 |
 | `400` 带 `invalid JSON body` | 请求体不是合法 JSON | 检查请求体；错误里写了解析失败的位置 |
 | 启动时说生成了密码但你没看到 | 一次性打印滚过去了 | 删掉 `accounts/auth.json` 再重启，会生成新的 |

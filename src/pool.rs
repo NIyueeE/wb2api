@@ -1,20 +1,188 @@
 //! The account pool: selection, cooldowns and in-flight slots.
 //!
-//! Dispatch picks one account per request. The rules are deliberately simple:
-//! filter to the accounts that can serve this realm, group them by
-//! [`Account::priority`], and round-robin inside the highest group that still
-//! has a free slot, skipping anything cooling down or already in flight. A
-//! request that fails moves to the next account, so one throttled credential
-//! never fails a whole turn.
+//! Dispatch picks one account per request. Two modes share the same slot and
+//! cooldown rules:
+//!
+//! - [`PoolMode::Manual`] groups usable accounts by [`Account::priority`] and
+//!   round-robins inside the highest group that has a free slot.
+//! - [`PoolMode::Auto`] orders first by the soonest expiring credit, then by
+//!   priority as a tie-breaker, so expiring balances are spent before they
+//!   lapse.
+//!
+//! In both modes a conversation prefers the account that recently served it
+//! while that account is usable and has a free slot, so the upstream prompt
+//! cache stays warm. A request that fails moves to the next account, so one
+//! throttled credential never fails a whole turn.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+
 use crate::account::Account;
 use crate::error::{Error, Result};
 use crate::realm::Realm;
 use crate::store::AccountStore;
+
+/// How the pool orders accounts for a new conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoolMode {
+    /// Use the operator's [`Account::priority`] as the primary order.
+    Manual,
+    /// Prefer the account whose spendable credits expire soonest, using
+    /// priority only to break ties inside the same urgency group.
+    #[default]
+    Auto,
+}
+
+impl PoolMode {
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parses `manual` or `auto`, ignoring case and surrounding whitespace.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(Self::Manual),
+            "auto" | "automatic" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// What one account's stored credit snapshot says about urgency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FundingTier {
+    /// A spendable package has a known expiry; the earlier the better.
+    Expiring,
+    /// No snapshot yet (or only a legacy empty one), so let the refresher fill
+    /// it in and give the account a chance in the meantime.
+    Unknown,
+    /// Has spendable credits but no countable expiry (permanent or far-horizon).
+    Permanent,
+    /// The snapshot says no spendable credits remain.
+    Empty,
+}
+
+impl FundingTier {
+    /// The wire spelling for operator views.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expiring => "expiring",
+            Self::Unknown => "unknown",
+            Self::Permanent => "permanent",
+            Self::Empty => "empty",
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Expiring => 0,
+            Self::Unknown => 1,
+            Self::Permanent => 2,
+            Self::Empty => 3,
+        }
+    }
+}
+
+/// The urgency of one account at one instant.
+///
+/// The stored snapshot's `is_expired`/`days_left` fields describe fetch time;
+/// this reads the package deadlines live so an account that lapsed since its
+/// last refresh is not treated as spendable forever.
+#[must_use]
+pub fn funding_tier(account: &Account, now: i64) -> (FundingTier, Option<i64>) {
+    let Some(credits) = account.credits.as_ref() else {
+        return (FundingTier::Unknown, None);
+    };
+    if credits.packages.is_empty() {
+        if credits.remain > 0.0 {
+            return (FundingTier::Permanent, None);
+        }
+        return if credits.updated_at > 0 {
+            (FundingTier::Empty, None)
+        } else {
+            (FundingTier::Unknown, None)
+        };
+    }
+    if !credits.has_spendable_at(now) {
+        return (FundingTier::Empty, None);
+    }
+    match credits.earliest_expiry_at(now) {
+        Some(at) => (FundingTier::Expiring, Some(at)),
+        None => (FundingTier::Permanent, None),
+    }
+}
+
+/// One ready account in the order the pool would try it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankedAccount {
+    /// The account uid.
+    pub uid: String,
+    /// The operator priority.
+    pub priority: i32,
+    /// What the live credit snapshot says about urgency.
+    pub funding_tier: &'static str,
+    /// Unix seconds of the soonest spendable expiry, when one exists.
+    pub expires_at: Option<i64>,
+}
+
+/// The ordering key of one account for one mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RankKey {
+    /// Funding tier rank (only used in auto mode).
+    tier: u8,
+    /// Absolute expiry in Unix seconds (only used in auto mode).
+    expiry: i64,
+    /// The operator priority, descending inside a band.
+    priority: i32,
+}
+
+/// Builds the ordering key for one account.
+fn rank_key(account: &Account, mode: PoolMode, now: i64) -> RankKey {
+    match mode {
+        PoolMode::Manual => RankKey {
+            tier: 0,
+            expiry: 0,
+            priority: account.priority,
+        },
+        PoolMode::Auto => {
+            let (tier, expiry) = funding_tier(account, now);
+            RankKey {
+                tier: tier.rank(),
+                expiry: expiry.unwrap_or(0),
+                priority: account.priority,
+            }
+        }
+    }
+}
+
+/// Orders two accounts for one mode; uid is the stable final tie-breaker.
+fn compare_accounts(mode: PoolMode, a: &Account, b: &Account, now: i64) -> std::cmp::Ordering {
+    let left = rank_key(a, mode, now);
+    let right = rank_key(b, mode, now);
+    match mode {
+        PoolMode::Manual => right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| a.uid.cmp(&b.uid)),
+        PoolMode::Auto => left
+            .tier
+            .cmp(&right.tier)
+            .then_with(|| left.expiry.cmp(&right.expiry))
+            .then_with(|| right.priority.cmp(&left.priority))
+            .then_with(|| a.uid.cmp(&b.uid)),
+    }
+}
 
 /// How many requests one account may have in flight.
 const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
@@ -90,6 +258,21 @@ struct SessionAffinity {
 }
 
 impl SessionAffinity {
+    /// Drops expired entries and conversations that have none left.
+    fn prune(&mut self, now: Instant) {
+        self.bindings.retain(|_, binding| {
+            binding.entries.retain(|entry| entry.expires_at > now);
+            !binding.entries.is_empty()
+        });
+    }
+
+    /// Drops every binding and returns how many conversations held one.
+    fn clear(&mut self) -> usize {
+        let count = self.bindings.len();
+        self.bindings.clear();
+        count
+    }
+
     /// The unexpired accounts of one conversation, most recent first.
     fn recent(&mut self, key: &str, now: Instant) -> Vec<String> {
         let Some(binding) = self.bindings.get_mut(key) else {
@@ -184,6 +367,8 @@ enum TryLease {
 /// The mutable selection state.
 #[derive(Debug, Default)]
 struct PoolState {
+    /// How the pool orders accounts for a new conversation.
+    mode: PoolMode,
     /// How many requests each uid has in flight.
     in_flight: HashMap<String, usize>,
     /// The round-robin cursor, advanced on every pick.
@@ -206,13 +391,70 @@ pub struct AccountPool {
 }
 
 impl AccountPool {
-    /// Builds a pool over an already-loaded store.
+    /// Builds a pool over an already-loaded store in the default mode.
     #[must_use]
     pub fn new(store: AccountStore) -> Self {
+        Self::with_mode(store, PoolMode::default())
+    }
+
+    /// Builds a pool over an already-loaded store in a chosen mode.
+    #[must_use]
+    pub fn with_mode(store: AccountStore, mode: PoolMode) -> Self {
         Self {
             store: Mutex::new(store),
-            state: Mutex::new(PoolState::default()),
+            state: Mutex::new(PoolState {
+                mode,
+                ..PoolState::default()
+            }),
         }
+    }
+
+    /// The current selection mode.
+    #[must_use]
+    pub fn mode(&self) -> PoolMode {
+        self.state
+            .lock()
+            .map_or(PoolMode::default(), |state| state.mode)
+    }
+
+    /// Changes the selection mode, returning whether it changed.
+    ///
+    /// Switching modes clears conversation bindings and resets the rotation
+    /// cursor so the new policy applies to the next conversation; an operator
+    /// who only wants to clear bindings can ask for that separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pool state lock is poisoned.
+    pub fn set_mode(&self, mode: PoolMode) -> Result<bool> {
+        let mut state = self.lock_state()?;
+        let changed = state.mode != mode;
+        if changed {
+            state.mode = mode;
+            state.cursor = 0;
+            state.affinity = SessionAffinity::default();
+        }
+        Ok(changed)
+    }
+
+    /// Clears all conversation bindings, returning how many were held.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pool state lock is poisoned.
+    pub fn clear_affinity(&self) -> Result<usize> {
+        let mut state = self.lock_state()?;
+        state.affinity.prune(Instant::now());
+        Ok(state.affinity.clear())
+    }
+
+    /// How many conversations currently hold a live account binding.
+    #[must_use]
+    pub fn affinity_sessions(&self) -> usize {
+        self.state.lock().map_or(0, |mut state| {
+            state.affinity.prune(Instant::now());
+            state.affinity.bindings.len()
+        })
     }
 
     /// Reads the store.
@@ -290,6 +532,36 @@ impl AccountPool {
             state.in_flight.remove(uid);
         }
         Ok(())
+    }
+
+    /// The effective order of ready accounts for the current mode.
+    ///
+    /// The list contains only accounts that could serve a request right now
+    /// (enabled, not cooling/restricted/expired), sorted by the same comparator
+    /// the dispatcher uses. Operator diagnostics can show the decision without
+    /// guessing from priorities or balances.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the account store lock is poisoned.
+    pub fn ranking(&self) -> Result<Vec<RankedAccount>> {
+        let store = self.store()?;
+        let mode = self.mode();
+        let now = crate::throttle::now_secs();
+        let mut accounts = store.usable(Realm::Cn);
+        accounts.sort_by(|a, b| compare_accounts(mode, a, b, now));
+        Ok(accounts
+            .into_iter()
+            .map(|account| {
+                let (tier, expires_at) = funding_tier(account, now);
+                RankedAccount {
+                    uid: account.uid.clone(),
+                    priority: account.priority,
+                    funding_tier: tier.as_str(),
+                    expires_at,
+                }
+            })
+            .collect())
     }
 
     /// Leases the next usable account for one region.
@@ -508,16 +780,30 @@ impl AccountPool {
                 "every {realm} account is excluded for this request"
             )));
         }
-        // Highest priority first, then by uid so the order is stable across
-        // calls: a rotating order would make the round-robin cursor skip
-        // accounts at random.
-        candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.uid.cmp(&b.uid)));
+        let mode = state.mode;
+        let now_epoch = crate::throttle::now_secs();
+        // Auto mode only falls back to a known-empty account when no candidate
+        // has spendable or unknown credits: spending a request on a known-empty
+        // account is worse than waiting for a funded one, and waiting is what
+        // the caller's slot timeout already provides.
+        if mode == PoolMode::Auto {
+            let any_funded = candidates
+                .iter()
+                .any(|account| funding_tier(account, now_epoch).0 != FundingTier::Empty);
+            if any_funded {
+                candidates
+                    .retain(|account| funding_tier(account, now_epoch).0 != FundingTier::Empty);
+            }
+        }
+        // Mode order, then uid so the order is stable across calls: a rotating
+        // order would make the round-robin cursor skip accounts at random.
+        candidates.sort_by(|a, b| compare_accounts(mode, a, b, now_epoch));
         let preferred = if session_key.is_empty() {
             Vec::new()
         } else {
             state.affinity.recent(session_key, now)
         };
-        let Some(uid) = Self::pick(&candidates, &state, &preferred) else {
+        let Some(uid) = Self::pick(&candidates, &state, &preferred, mode, now_epoch) else {
             return Ok(TryLease::Busy);
         };
         state.cursor = state.cursor.wrapping_add(1);
@@ -538,39 +824,44 @@ impl AccountPool {
         ))
     }
 
-    /// Picks the next account, honouring priority bands.
+    /// Picks the next account, honouring the mode while keeping warm bindings.
     ///
-    /// The cursor walks the highest band that still has a free account, so a
-    /// lower band is used only when every account above it is at its in-flight
-    /// limit. Within a band a conversation's preferred account wins; otherwise
-    /// the rotation is round-robin.
-    fn pick(candidates: &[&Account], state: &PoolState, preferred: &[String]) -> Option<String> {
+    /// A conversation's recent accounts are tried first, outside the ranking
+    /// bands: an account that already holds the prompt can be worth more than
+    /// the newest priority or expiry. Only if none of those is free and allowed
+    /// does the mode ordering decide, round-robin inside each equal band.
+    fn pick(
+        candidates: &[&Account],
+        state: &PoolState,
+        preferred: &[String],
+        mode: PoolMode,
+        now: i64,
+    ) -> Option<String> {
+        let has_room = |account: &Account| {
+            state.in_flight.get(&account.uid).copied().unwrap_or(0) < MAX_IN_FLIGHT_PER_ACCOUNT
+        };
+        for uid in preferred {
+            if let Some(account) = candidates
+                .iter()
+                .find(|account| &account.uid == uid && has_room(account))
+            {
+                return Some(account.uid.clone());
+            }
+        }
         let mut index = 0;
         while index < candidates.len() {
-            let priority = candidates[index].priority;
+            let band_key = rank_key(candidates[index], mode, now);
             let mut end = index;
-            while end < candidates.len() && candidates[end].priority == priority {
+            while end < candidates.len() && rank_key(candidates[end], mode, now) == band_key {
                 end += 1;
             }
             let band = &candidates[index..end];
-            let free: Vec<&&Account> = band
-                .iter()
-                .filter(|account| {
-                    state.in_flight.get(&account.uid).copied().unwrap_or(0)
-                        < MAX_IN_FLIGHT_PER_ACCOUNT
-                })
-                .collect();
+            let free: Vec<&&Account> = band.iter().filter(|account| has_room(account)).collect();
             if !free.is_empty() {
-                for uid in preferred {
-                    if let Some(account) = free.iter().find(|account| &account.uid == uid) {
-                        return Some(account.uid.clone());
-                    }
-                }
                 let start = state.cursor % band.len();
                 for step in 0..band.len() {
                     let account = band[(start + step) % band.len()];
-                    let used = state.in_flight.get(&account.uid).copied().unwrap_or(0);
-                    if used < MAX_IN_FLIGHT_PER_ACCOUNT {
+                    if has_room(account) {
                         return Some(account.uid.clone());
                     }
                 }
@@ -787,13 +1078,46 @@ mod priority_tests {
     use std::sync::Arc;
 
     fn pool_with(accounts: &[Account]) -> Arc<AccountPool> {
+        pool_with_mode(accounts, PoolMode::Manual)
+    }
+
+    fn pool_with_mode(accounts: &[Account], mode: PoolMode) -> Arc<AccountPool> {
         let dir =
             std::env::temp_dir().join(format!("wb2api-prio-{}-{}", std::process::id(), next_id()));
         let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
         for account in accounts {
             let _ = store.upsert(account.clone());
         }
-        Arc::new(AccountPool::new(store))
+        Arc::new(AccountPool::with_mode(store, mode))
+    }
+
+    fn stamp_after_days(days: i64) -> String {
+        (chrono::Local::now() + chrono::Duration::days(days))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    }
+
+    fn with_expiry(uid: &str, priority: i32, expire_time: &str, remain: f64) -> Account {
+        let mut account = account(uid, priority);
+        account.credits = Some(crate::credits::Credits::from_packages(
+            vec![crate::credits::CreditPackage {
+                remain,
+                expire_time: expire_time.to_owned(),
+                ..crate::credits::CreditPackage::default()
+            }],
+            false,
+        ));
+        account
+    }
+
+    fn with_empty_credits(uid: &str, priority: i32) -> Account {
+        let mut account = account(uid, priority);
+        account.credits = Some(crate::credits::Credits::from_packages(Vec::new(), false));
+        account
+    }
+
+    fn with_permanent_credits(uid: &str, priority: i32) -> Account {
+        with_expiry(uid, priority, "", 10.0)
     }
 
     /// A process-unique counter for test directories.
@@ -943,7 +1267,7 @@ mod priority_tests {
     }
 
     #[tokio::test]
-    async fn priority_beats_an_old_binding() {
+    async fn a_warm_binding_beats_priority_for_an_existing_conversation() {
         let pool = pool_with(&[account("low", 0), account("high", 0)]);
         let wait = std::time::Duration::from_millis(50);
         // Give the high account a higher priority and bind the conversation to
@@ -963,7 +1287,233 @@ mod priority_tests {
             .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(lease.uid(), "high", "the priority band still decides");
+        assert_eq!(lease.uid(), "low", "the warm binding keeps the cache");
+
+        // A new conversation still follows the new manual priority.
+        let fresh = pool
+            .lease_for_session(Realm::Cn, wait, "session-2", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fresh.uid(), "high");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_orders_by_expiry_before_priority() {
+        let pool = pool_with_mode(
+            &[
+                with_expiry("later", 100, &stamp_after_days(30), 10.0),
+                with_expiry("sooner", 0, &stamp_after_days(10), 10.0),
+                with_permanent_credits("permanent", 100),
+                account("unknown", 0),
+                with_empty_credits("empty", 100),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        let mut held = Vec::new();
+        let mut seen = Vec::new();
+        // Each account holds two; the order must be expiring (soonest first),
+        // unknown, then permanent, regardless of the higher priorities on later
+        // tiers. Empty accounts are not used while any funded one exists.
+        for _ in 0..8 {
+            let lease = pool
+                .lease(Realm::Cn, wait)
+                .unwrap_or_else(|e| panic!("{e}"));
+            seen.push(lease.uid().to_owned());
+            held.push(lease);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                "sooner",
+                "sooner",
+                "later",
+                "later",
+                "unknown",
+                "unknown",
+                "permanent",
+                "permanent",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_mode_waits_instead_of_spilling_to_a_known_empty_account() {
+        let pool = pool_with_mode(
+            &[
+                with_permanent_credits("funded", 0),
+                with_empty_credits("empty", 100),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(20);
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                pool.lease(Realm::Cn, wait)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            })
+            .collect();
+        let Err(err) = pool.lease(Realm::Cn, wait) else {
+            panic!("an empty account must not be used while a funded one exists");
+        };
+        assert!(
+            matches!(err, Error::NoAccount(ref detail) if detail.contains("busy")),
+            "{err}"
+        );
+        drop(held);
+        let lease = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lease.uid(), "funded");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_round_robins_equal_expiry_and_priority() {
+        let pool = pool_with_mode(
+            &[
+                with_expiry("b", 0, &stamp_after_days(10), 10.0),
+                with_expiry("a", 0, &stamp_after_days(10), 10.0),
+                with_expiry("c", 0, &stamp_after_days(10), 10.0),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let lease = pool
+                .lease(Realm::Cn, wait)
+                .unwrap_or_else(|e| panic!("{e}"));
+            seen.push(lease.uid().to_owned());
+            drop(lease);
+        }
+        assert_ne!(seen[0], seen[1], "{seen:?}");
+        assert_eq!(seen[0], seen[3], "{seen:?}");
+        assert_eq!(seen[1], seen[4], "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_uses_priority_only_inside_the_same_expiry() {
+        let pool = pool_with_mode(
+            &[
+                with_expiry("low", 0, &stamp_after_days(10), 10.0),
+                with_expiry("high", 10, &stamp_after_days(10), 10.0),
+                with_expiry("sooner", -10, &stamp_after_days(5), 10.0),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        // The sooner account wins despite its low priority; inside the 10-day
+        // band the higher priority wins.
+        let first = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first.uid(), "sooner");
+        drop(first);
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                pool.lease(Realm::Cn, wait)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            })
+            .collect();
+        assert!(held.iter().all(|lease| lease.uid() == "sooner"));
+        let next = pool
+            .lease(Realm::Cn, wait)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(next.uid(), "high");
+        drop(held);
+        drop(next);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_keeps_a_warm_binding_over_a_sooner_expiry() {
+        let pool = pool_with_mode(
+            &[
+                with_expiry("warm", 0, &stamp_after_days(30), 10.0),
+                with_expiry("sooner", 100, &stamp_after_days(10), 10.0),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .affinity
+                .bind("session-1", "warm", std::time::Instant::now());
+        }
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lease.uid(), "warm", "cache warmth still wins in auto mode");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_skips_an_empty_binding_when_a_funded_account_exists() {
+        let pool = pool_with_mode(
+            &[
+                with_empty_credits("empty", 100),
+                with_permanent_credits("funded", 0),
+            ],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .affinity
+                .bind("session-1", "empty", std::time::Instant::now());
+        }
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lease.uid(), "funded");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_keeps_stickiness_when_every_account_is_empty() {
+        let pool = pool_with_mode(
+            &[with_empty_credits("a", 0), with_empty_credits("b", 0)],
+            PoolMode::Auto,
+        );
+        let wait = std::time::Duration::from_millis(50);
+        {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .affinity
+                .bind("session-1", "b", std::time::Instant::now());
+        }
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lease.uid(), "b");
+    }
+
+    #[tokio::test]
+    async fn switching_mode_clears_bindings_and_reports_it() {
+        let pool = pool_with(&[account("a", 0), account("b", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        drop(lease);
+        assert_eq!(pool.affinity_sessions(), 1);
+        assert_eq!(pool.mode(), PoolMode::Manual);
+        assert!(pool.set_mode(PoolMode::Auto).unwrap_or(false));
+        assert_eq!(pool.mode(), PoolMode::Auto);
+        assert_eq!(pool.affinity_sessions(), 0);
+        assert!(!pool.set_mode(PoolMode::Auto).unwrap_or(true));
     }
 
     #[test]

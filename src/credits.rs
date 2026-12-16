@@ -19,7 +19,8 @@
 //!   into one package. Asking the personal endpoint for an enterprise account
 //!   returns `0/0`, which reads as "out of credits" rather than "wrong endpoint".
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,25 @@ impl CreditPackage {
         self.remain > 0.0 && !self.is_expired
     }
 
+    /// The package's absolute expiry as Unix seconds, when its stamp parses.
+    ///
+    /// The stored `is_expired`/`days_left` fields are a snapshot at fetch time;
+    /// selection uses this live value so a package that lapsed since the
+    /// snapshot is not treated as spendable forever.
+    #[must_use]
+    pub fn expiry_epoch(&self) -> Option<i64> {
+        parse_stamp(&self.expire_time).map(|at| at.timestamp())
+    }
+
+    /// Whether this package holds spendable credits at `now`.
+    ///
+    /// A package with no parseable deadline is treated as non-expiring, which
+    /// matches how the balance listing labels a permanent grant.
+    #[must_use]
+    pub fn is_spendable_at(&self, now: i64) -> bool {
+        self.remain > 0.0 && self.expiry_epoch().is_none_or(|at| at > now)
+    }
+
     /// Whether the package has no expiry an operator can plan around.
     ///
     /// Either the upstream named no deadline, or the one it named is so far out
@@ -209,6 +229,34 @@ impl Credits {
         self.remain <= 0.0
     }
 
+    /// The soonest expiry among packages that still hold credits at `now`.
+    ///
+    /// Unlike [`Credits::earliest_expiring`], this recomputes expiry from the
+    /// stored timestamp instead of trusting the snapshot's `is_expired` flag.
+    /// `None` means no spendable package has a parseable deadline.
+    #[must_use]
+    pub fn earliest_expiry_at(&self, now: i64) -> Option<i64> {
+        self.packages
+            .iter()
+            .filter(|package| package.is_spendable_at(now))
+            .filter_map(CreditPackage::expiry_epoch)
+            .min()
+    }
+
+    /// Whether any package still holds spendable credits at `now`.
+    ///
+    /// A stored snapshot with packages uses their live expiry check; a snapshot
+    /// with no package list falls back to its `remain` total.
+    #[must_use]
+    pub fn has_spendable_at(&self, now: i64) -> bool {
+        if self.packages.is_empty() {
+            return self.remain > 0.0;
+        }
+        self.packages
+            .iter()
+            .any(|package| package.is_spendable_at(now))
+    }
+
     /// Builds the totals from a parsed package list.
     ///
     /// The percentages are computed here rather than formatted as strings: a
@@ -238,6 +286,94 @@ impl Credits {
             updated_at,
             updated_iso: iso_stamp(updated_at),
             enterprise: false,
+        }
+    }
+}
+
+/// Whether one account's stored credit snapshot is due for a refresh.
+///
+/// A missing snapshot, a zero timestamp (an imported/legacy empty object), or
+/// one older than `refresh_after` is due. The scheduler uses this to keep auto
+/// mode's ranking from running on stale data without refreshing accounts that
+/// were just updated.
+#[must_use]
+pub fn snapshot_due(account: &Account, now: i64, refresh_after: Duration) -> bool {
+    let Some(credits) = account.credits.as_ref() else {
+        return true;
+    };
+    if credits.updated_at <= 0 {
+        return true;
+    }
+    let interval = i64::try_from(refresh_after.as_secs()).unwrap_or(i64::MAX);
+    now.saturating_sub(credits.updated_at) >= interval
+}
+
+/// Serialises credit sweeps across the admin route, the scheduler and
+/// on-demand refreshes.
+///
+/// A background sweep and an operator refresh at the same time would spend two
+/// billing requests per account and race their snapshots; callers take this
+/// lock for the whole sweep.
+#[must_use]
+pub fn sweep_lock() -> &'static tokio::sync::Mutex<()> {
+    static SWEEP: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+    &SWEEP
+}
+
+/// Refreshes and persists one account's credit snapshot.
+///
+/// The account is re-read from the pool under the per-account refresh lock;
+/// only credential fields changed by a token refresh and the new snapshot are
+/// written back, preserving operator switches, welfare timestamps and a
+/// restriction window.
+///
+/// # Errors
+///
+/// Returns an error when the account is unknown, disabled, restricted, has an
+/// unusable token, is cooling when `allow_cooling` is false, the billing request
+/// fails, or the snapshot cannot be persisted. A token rotated before a failed
+/// billing retry is still persisted.
+pub async fn refresh_account_snapshot(
+    pool: &AccountPool,
+    uid: &str,
+    client: &HttpClient,
+    auth: &AuthFlow,
+    allow_cooling: bool,
+) -> Result<Credits> {
+    let mut account = pool
+        .store()?
+        .get(uid)
+        .cloned()
+        .ok_or_else(|| Error::NoAccount(format!("account {uid} is not loaded")))?;
+    let token_usable = !account.token_expired
+        && !account.access_token.is_empty()
+        && !is_api_key(&account.access_token)
+        && (!account.is_expired() || !account.refresh_token.is_empty());
+    if !account.enabled
+        || !token_usable
+        || account.restriction_active()
+        || (!allow_cooling && account.cooldown_active())
+    {
+        return Err(Error::NoAccount(format!(
+            "account {uid} cannot refresh credits right now"
+        )));
+    }
+    let fetched = fetch(&mut account, client, auth, pool).await;
+    let updated = account.clone();
+    match fetched {
+        Ok(snapshot) => {
+            pool.update(uid, |stored| {
+                stored.credits = Some(snapshot.clone());
+                stored.copy_refreshed_state(&updated);
+            })?;
+            Ok(snapshot)
+        }
+        Err(err) => {
+            if let Err(store_err) = pool.update(uid, |stored| stored.copy_refreshed_state(&updated))
+            {
+                tracing::warn!("cannot persist a rotated token for {uid}: {store_err}");
+            }
+            Err(err)
         }
     }
 }
@@ -1106,6 +1242,88 @@ mod tests {
             epoch_text(Some(&serde_json::json!(seconds))).map(|t| t.len()),
             Some(19)
         );
+    }
+
+    fn local_stamp(epoch: i64) -> String {
+        Local
+            .timestamp_opt(epoch, 0)
+            .single()
+            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
+    }
+
+    #[test]
+    fn live_expiry_recomputes_from_the_package_stamp() {
+        let now = now_secs();
+        let expired = CreditPackage {
+            name: "expired".to_owned(),
+            remain: 5.0,
+            expire_time: local_stamp(now - 3600),
+            ..CreditPackage::default()
+        };
+        let sooner = CreditPackage {
+            name: "sooner".to_owned(),
+            remain: 5.0,
+            expire_time: local_stamp(now + 3600),
+            ..CreditPackage::default()
+        };
+        let later = CreditPackage {
+            name: "later".to_owned(),
+            remain: 5.0,
+            expire_time: local_stamp(now + 7200),
+            ..CreditPackage::default()
+        };
+        let credits = Credits::from_packages(vec![expired, later, sooner], false);
+        assert_eq!(credits.earliest_expiry_at(now), Some(now + 3600));
+        assert!(credits.has_spendable_at(now));
+
+        let only_expired = Credits::from_packages(
+            vec![CreditPackage {
+                name: "only".to_owned(),
+                remain: 5.0,
+                expire_time: local_stamp(now - 1),
+                ..CreditPackage::default()
+            }],
+            false,
+        );
+        assert!(!only_expired.has_spendable_at(now));
+        assert_eq!(only_expired.earliest_expiry_at(now), None);
+
+        let permanent = Credits::from_packages(
+            vec![CreditPackage {
+                remain: 5.0,
+                ..CreditPackage::default()
+            }],
+            false,
+        );
+        assert!(permanent.has_spendable_at(now));
+        assert_eq!(permanent.earliest_expiry_at(now), None);
+    }
+
+    #[test]
+    fn a_snapshot_is_due_when_missing_legacy_or_old() {
+        let now = now_secs();
+        let mut account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "accessToken": "t",
+        }));
+        assert!(snapshot_due(&account, now, Duration::from_hours(12)));
+        account.credits = Some(Credits::from_packages(
+            vec![CreditPackage {
+                remain: 5.0,
+                expire_time: local_stamp(now + 10 * 86_400),
+                ..CreditPackage::default()
+            }],
+            false,
+        ));
+        assert!(!snapshot_due(&account, now, Duration::from_hours(12)));
+        assert!(snapshot_due(
+            &account,
+            now + 12 * 3600,
+            Duration::from_hours(12)
+        ));
+        if let Some(credits) = account.credits.as_mut() {
+            credits.updated_at = 0;
+        }
+        assert!(snapshot_due(&account, now, Duration::from_hours(12)));
     }
 
     #[test]

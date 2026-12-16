@@ -22,7 +22,7 @@ use super::AppState;
 use crate::account::Account;
 use crate::auth::LoginStatus;
 use crate::error::Result;
-use crate::pool::AccountPool;
+use crate::pool::{AccountPool, PoolMode};
 use crate::realm::Realm;
 use crate::welfare::WelfareRunner;
 
@@ -49,6 +49,16 @@ pub struct AccountPatch {
     pub tasks_enabled: Option<bool>,
     /// Dispatch preference; a higher number is preferred.
     pub priority: Option<i32>,
+}
+
+/// The body of `PATCH /admin/pool`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PoolPatch {
+    /// `manual` or `auto`.
+    pub mode: Option<String>,
+    /// Clear every conversation binding after applying the mode.
+    #[serde(rename = "clearAffinity", alias = "clear_affinity", default)]
+    pub clear_affinity: Option<bool>,
 }
 
 /// The bounds a priority is clamped to.
@@ -136,6 +146,8 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "maxPayloadBytes": settings.max_payload_bytes,
         "accountSlotWaitSecs": settings.account_slot_wait.as_secs(),
         "modelsCacheTtlSecs": settings.models_cache_ttl.as_secs(),
+        "poolMode": state.pool.mode().as_str(),
+        "creditsRefreshSecs": settings.credits_refresh.as_secs(),
         "welfare": {
             "enabled": settings.welfare_enabled,
             "gapSecs": settings.welfare_gap.as_secs_f64(),
@@ -145,6 +157,87 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
             "catHours": settings.scheduler.cat_hours,
         },
         "accounts": state.pool.list().map_or(0, |list| list.len()),
+    }))
+    .into_response()
+}
+
+/// `GET /admin/pool`: the current selection mode and effective account order.
+pub async fn pool_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let ranking = match state.pool.ranking() {
+        Ok(ranking) => ranking,
+        Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
+    };
+    Json(serde_json::json!({
+        "mode": state.pool.mode().as_str(),
+        "modes": ["manual", "auto"],
+        "sessionBindings": state.pool.affinity_sessions(),
+        "accounts": ranking,
+    }))
+    .into_response()
+}
+
+/// `PATCH /admin/pool`: switch selection mode or clear conversation bindings.
+///
+/// A mode change applies to the running process only; the next start uses
+/// `WB_POOL_MODE` or `config.json`'s `pool_mode`. Switching modes also clears
+/// bindings so the new policy is not diluted by old conversations; an operator
+/// can clear bindings without changing mode with `clearAffinity`.
+pub async fn patch_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(patch): ApiJson<PoolPatch>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return deny();
+    }
+    let wants_clear = patch.clear_affinity.unwrap_or(false);
+    if patch.mode.is_none() && !wants_clear {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "provide mode (manual or auto) or clearAffinity"
+            })),
+        )
+            .into_response();
+    }
+    let before = state.pool.affinity_sessions();
+    let mut changed = false;
+    if let Some(raw) = patch.mode.as_deref() {
+        let Some(mode) = PoolMode::parse(raw) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("unknown pool mode {raw:?}: expected manual or auto")
+                })),
+            )
+                .into_response();
+        };
+        match state.pool.set_mode(mode) {
+            Ok(did_change) => changed = did_change,
+            Err(err) => {
+                return Json(serde_json::json!({"error": err.to_string()})).into_response();
+            }
+        }
+    }
+    if wants_clear && let Err(err) = state.pool.clear_affinity() {
+        return Json(serde_json::json!({"error": err.to_string()})).into_response();
+    }
+    let cleared = if changed || wants_clear { before } else { 0 };
+    let mode = state.pool.mode();
+    if changed || cleared > 0 {
+        tracing::info!(
+            "an operator set the pool mode to {} and cleared {cleared} conversation binding(s)",
+            mode.as_str()
+        );
+    }
+    Json(serde_json::json!({
+        "mode": mode.as_str(),
+        "changed": changed,
+        "affinityCleared": cleared,
+        "sessionBindings": state.pool.affinity_sessions(),
     }))
     .into_response()
 }
