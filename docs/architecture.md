@@ -587,7 +587,9 @@ in-flight slots are process-local.
 
 ## What is deliberately absent
 
-The dashboard, multi-key permissions, media generation, usage ledger and update
+A browser control panel frontend and its static route are not implemented yet;
+the backend contract and open questions are in [Panel contract](panel.md).
+Scoped multi-key permissions, media generation, a usage ledger and an update
 checker of the reference implementation are not implemented. Other providers and
 the international region are out of scope: this project serves China WorkBuddy
 accounts.

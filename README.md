@@ -15,9 +15,11 @@ primary account.
 
 ## Scope
 
-The gateway serves China WorkBuddy accounts only. The dashboard, multi-key
-permissions, media generation, usage ledger, update checker, other providers
-and the international region are out of scope.
+The gateway serves China WorkBuddy accounts only. The browser control panel is
+planned as the primary configuration entry; its backend contract is in
+[docs/panel.md](docs/panel.md), and no frontend code is written yet. Scoped
+multi-key permissions, media generation, a usage ledger, an update checker,
+other providers and the international region stay out of scope.
 
 What the crate does:
 
@@ -52,24 +54,26 @@ What the crate does:
 - **Observable**: the credit balance and its packages, each model's credit
   multiplier, the gateway's own log and its since-start counters, all readable
   over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
-  and a live `/admin/logs/stream`), with an origin policy so a browser panel on
-  another origin can call the gateway (`WB_CORS_ORIGINS`). Accepted chats log
-  their model, account prefix and elapsed time.
+  and a live `/admin/logs/stream`), with an origin policy so a browser panel
+  hosted on another origin can call the gateway (`WB_CORS_ORIGINS`). Accepted
+  chats log their model, account prefix and elapsed time.
 
 ## Project constraints
 
-- All six feature groups serve this China WorkBuddy reverse proxy. Other
-  providers, the international service, a dashboard, media generation,
-  multi-key permissions, a usage ledger and an update checker stay out of
-  scope.
+- All six feature groups serve this China WorkBuddy reverse proxy. The browser
+  control panel is planned (backend contract in [docs/panel.md](docs/panel.md),
+  no frontend code yet). Other providers, the international service, scoped
+  multi-key permissions, media generation, a usage ledger and an update checker
+  stay out of scope.
 - Live validation uses a model that `/v1/models` marks `isFree`. Paid models
   are not used for tests.
 - A real-account check uses the device-code flow on an account you own.
   Static `ck_` / `pt_` API keys are rejected with an explicit error; only OAuth
   credentials are supported. Credentials, tokens and admin sessions stay out
   of the repository, documentation and chat.
-- Configuration is environment variables plus an optional `config.json`;
-  runtime state is JSON under `accounts/`. There is no database.
+- Configuration is operator environment variables and an optional `config.json`,
+  plus panel-managed state (`accounts/panel/settings.json`); runtime state is
+  JSON under `accounts/`. There is no database.
 - The license is MIT. A release exists only when a `v*` tag exists; the
   manifest is `0.1.0` and no release tag has been published.
 
@@ -136,10 +140,10 @@ curl -s -X POST localhost:8788/admin/accounts \
 ```
 
 [Usage](docs/usage.md) walks the whole operator path: the initial password and
-the sessions it mints, the admin routes, the two key sets that guard the two
-halves of the surface, how `/v1/models` picks between the upstream's per-agent
-model lists, a worked example per route family, and what the account queue does
-when a credential fails. [Panel contract](docs/panel.md) is the backend contract
+the sessions it mints, the admin routes, the static and panel-managed API keys
+and admin keys that guard the two halves of the surface, how `/v1/models` picks
+between the upstream's per-agent model lists, a worked example per route family,
+and what the account queue does when a credential fails. [Panel contract](docs/panel.md) is the backend contract
 and open design questions for the browser control panel, which is planned as
 the primary configuration entry.
 

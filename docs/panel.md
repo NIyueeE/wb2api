@@ -167,7 +167,7 @@ before saving. A pool-mode change clears conversation bindings.
 | `POST` | `/admin/login` | start a device-code login |
 | `GET` | `/admin/login/{state}` | poll one login (`pending`, `completed`, `expired`, `failed`) |
 | `DELETE` | `/admin/login/{state}` | cancel one login |
-| `POST` | `/admin/welfare` | run a welfare cycle or selected routines now |
+| `POST` | `/admin/welfare` | run a welfare cycle or selected routines now; reports `completed`, `deferred` and `failed` |
 
 `GET /admin/login` lists `{state, authUrl, realm, platform, ageSecs}`. A login
 state is valid for ten minutes and is held in memory only.

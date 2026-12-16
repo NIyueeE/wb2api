@@ -82,6 +82,6 @@
 | `.editorconfig` | cross-editor formatting basics |
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
 | `docs/` | modular documentation (this directory) |
-| `accounts/` | runtime credentials and `config.json`, git-ignored |
+| `accounts/` | runtime credentials, admin password digest, panel settings and optional `config.json`, git-ignored |
 
 See also: [Architecture](architecture.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)

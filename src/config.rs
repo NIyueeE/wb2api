@@ -1,15 +1,16 @@
-//! Runtime settings, resolved from the environment.
+//! Deployment settings and bootstrap seeds for the control panel.
 //!
 //! The operator-facing surface is intentionally small: where to bind, the two
-//! key sets, browser origins, the advertised model list, the pool mode, whether
-//! automation runs, and the run-wide chat cap. Everything else in [`Settings`]
-//! is an internal constant carried as a field so tests can exercise limits
-//! without a network or a huge body; those internal fields have no environment
-//! variable or `config.json` key and are deliberately not reported as knobs.
+//! static key sets, browser origins, the advertised model list, the pool mode,
+//! whether automation runs, and the run-wide chat cap. Everything else in
+//! [`Settings`] is an internal constant carried as a field so tests can exercise
+//! limits without a network or a huge body; those internal fields have no
+//! environment variable or `config.json` key and are deliberately not reported
+//! as knobs.
 //!
 //! Environment variables win over an optional `config.json` inside the accounts
-//! directory, so secrets can stay in the environment while preferences live in
-//! the file.
+//! directory. For the three panel-managed fields (`models`, `pool_mode`,
+//! `welfare_enabled`) saved panel state wins over both; see [`crate::panel`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,15 +26,16 @@ pub struct Settings {
     pub host: String,
     /// The port the HTTP server binds.
     pub port: u16,
-    /// The directory holding credential files and `config.json`.
+    /// The directory holding credential files, `config.json` and panel state.
     pub accounts_dir: PathBuf,
-    /// Accepted bearer tokens; empty means "no key required".
+    /// Static API bearer tokens; additive with panel-managed keys. Empty with
+    /// no panel-managed key scope means "no key required".
     pub api_keys: Vec<String>,
     /// Accepted bearer tokens on the admin routes; empty means only a session
     /// can open them.
     pub admin_keys: Vec<String>,
-    /// The origins a browser page may call the gateway from; empty means "same
-    /// origin only", which is what a gateway with no panel is.
+    /// The origins a browser page may call the gateway from; empty means
+    /// "same-origin only", which is all a panel served by the gateway needs.
     pub cors_origins: Vec<String>,
     /// The models the public route advertises; empty means "all of them".
     ///
@@ -91,7 +93,8 @@ impl Default for Settings {
 impl Settings {
     /// Reads the environment on top of the defaults.
     ///
-    /// `accounts_dir` is resolved first because `config.json` lives inside it.
+    /// `accounts_dir` is resolved first because `config.json` and panel state
+    /// live inside it.
     #[must_use]
     pub fn from_env() -> Self {
         let accounts_dir = std::env::var_os("WB_ACCOUNTS_DIR")
@@ -99,11 +102,13 @@ impl Settings {
         Self::from_env_with_accounts_dir(accounts_dir)
     }
 
-    /// Reads the environment and the `config.json` from an explicit directory.
+    /// Reads the environment and the `config.json` from an explicit directory,
+    /// then applies saved panel preferences.
     ///
     /// The command line can choose the accounts directory before this runs, so
-    /// the file that is loaded and the directory that later stores credentials
-    /// are always the same one.
+    /// the files that are loaded and the directory that later stores credentials
+    /// are always the same one. Panel-saved values for the three panel-managed
+    /// fields win over the environment/config seeds.
     #[must_use]
     pub fn from_env_with_accounts_dir(accounts_dir: PathBuf) -> Self {
         let mut settings = Self {

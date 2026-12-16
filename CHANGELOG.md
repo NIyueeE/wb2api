@@ -61,8 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alternative. Switching modes (or clearing bindings) starts the new order
   immediately; known-empty accounts are not used in auto while a funded
   candidate exists. `GET/PATCH /admin/pool` inspects the effective order and
-  switches mode, clears bindings or lifts the 30-minute restriction-wave hold at
-  runtime; it also reports that hold alongside the effective order.
+  switches mode (saved to panel state and applied at runtime), clears bindings
+  or lifts the 30-minute restriction-wave hold; it also reports that hold
+  alongside the effective order.
 - **Auto mode keeps credit data fresh and handles `402` as account-scoped.**
   A fixed 12-hour per-account check picks up a newly added account on the next
   tick and retries failures sooner (at most 15 minutes); a `402` response parks

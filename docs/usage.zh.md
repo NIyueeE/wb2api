@@ -49,9 +49,9 @@ API 密钥永远开不了管理路由，管理密钥也永远开不了聊天：�
 
 ## 让浏览器页面调得动网关
 
-控制面板几乎注定和网关不同源——开发服务器、静态托管，有时候还是一个
-`file://` 页面——而浏览器不会让这样的页面读取跨源响应，除非网关明确说可以。
-允许哪些页面，是一项配置：
+计划中的控制面板由网关同源托管，但如果把它放在别处——开发服务器、静态托管，
+有时候还是一个 `file://` 页面——它和网关就是不同源，浏览器不会让这样的页面读取
+跨源响应，除非网关明确说可以。允许哪些页面，是一项配置：
 
 ```bash
 WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
@@ -1136,8 +1136,6 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # 或者 ANTHROPIC_API_KEY
 ```
 
 模型 id 是上游自己的，所以从 `/v1/models` 读，别照着某家的命名猜。Anthropic
-SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。Anthropic
-SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。Anthropic
 SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 
 ## 在容器里跑
@@ -1149,8 +1147,8 @@ podman run -d --rm -p 8788:8788 \
   -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
 
 管理密码是在容器里第一次启动时生成的，所以要用它之前先从日志里读——
-`podman logs <container>`。挂上 accounts 目录能让它跨重启存活；一个没有卷的新容
-器会生成一个新的。
+`podman logs <container>`。挂上 accounts 目录能让密码、面板设置与托管 Key 跨重启
+存活；一个没有卷的新容器会生成一个新的。
 ```
 
 两个细节要紧。`WB_HOST=0.0.0.0` 是发布端口能连上进程的前提，因为默认绑的是容器

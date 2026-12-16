@@ -82,6 +82,6 @@
 | `.editorconfig` | 跨编辑器格式化基础 |
 | `.agents/skills/` | 项目级 skill 根：每个 `<name>/SKILL.md`（或 `<name>.md`）会被本仓库的会话发现；`.gitkeep` 让空目录被跟踪 |
 | `docs/` | 模块化文档（本目录） |
-| `accounts/` | 运行时凭证与 `config.json`，已被 git 忽略 |
+| `accounts/` | 运行时凭证、管理口令摘要、面板设置与可选 `config.json`，已被 git 忽略 |
 
 另见：[架构](architecture.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)

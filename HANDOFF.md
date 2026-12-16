@@ -20,12 +20,15 @@ something the next session needs to know.
 
 ## Working agreements
 
-These were settled during the 2026-12-16 hardening and live-validation work:
+These were settled during the 2026-12-16 hardening and live-validation work;
+the scope was later extended for the planned control panel:
 
 - The product is a minimal China WorkBuddy reverse proxy. The six feature
-  groups serve it; other providers, the international service, a dashboard,
-  media generation, multi-key permissions, a usage ledger and an update checker
-  are out of scope.
+  groups serve it; the browser control panel is planned as the primary
+  configuration entry (backend contract in [docs/panel.md](docs/panel.md),
+  frontend not started yet). Other providers, the international service,
+  scoped multi-key permissions, media generation, a usage ledger and an update
+  checker are out of scope.
 - Live validation uses a model marked `isFree` in `/v1/models`. Paid models are
   never used for tests. A real-account check uses the device-code flow on an
   account the operator owns.

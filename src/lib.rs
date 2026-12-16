@@ -28,8 +28,8 @@
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
 //! | [`api`] | the HTTP router: `OpenAI` / Claude endpoints plus `/admin` |
-//! | [`welfare`] | the daily welfare cycle (check-in, tasks, travel) |
-//! | [`scheduler`] | the background loop that drives [`welfare`] |
+//! | [`welfare`] | the daily welfare cycle, routines and Beijing-day due state |
+//! | [`scheduler`] | the background due loop, token refresh and auto credit sweep |
 //!
 //! # Extension points
 //!

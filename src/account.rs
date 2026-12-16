@@ -77,10 +77,10 @@ pub struct Account {
     /// Unix seconds at which the account was added.
     #[serde(default)]
     pub added_at: f64,
-    /// Local timestamp of the last successful check-in.
+    /// Beijing date of the last successful check-in (`YYYY-MM-DD`).
     #[serde(default)]
     pub last_checkin: String,
-    /// Local timestamp of the last successful activity report.
+    /// Beijing date of the last successful activity report (`YYYY-MM-DD`).
     #[serde(default)]
     pub last_activity_report: String,
     /// Internal daily welfare progress: finished routines and retry backoff

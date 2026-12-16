@@ -59,10 +59,11 @@ cancelled, and the process prints `wb2api: stopped`.
 
 ## Let a browser page call the gateway
 
-A control panel is a separate origin from the gateway almost by definition — a
-dev server, a static host, sometimes a `file://` page — and a browser refuses to
-let such a page read a cross-origin answer unless the gateway says it may. The
-list of pages that may is configured:
+The planned control panel is meant to be served by the gateway on the same
+origin, but a panel hosted elsewhere — a dev server, a static host, sometimes a
+`file://` page — is a different origin from the gateway, and a browser refuses
+to let such a page read a cross-origin answer unless the gateway says it may.
+The list of pages that may is configured:
 
 ```bash
 WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
@@ -1317,8 +1318,8 @@ podman run -d --rm -p 8788:8788 \
 
 The admin password is minted on the first start inside the container, so read it
 from the logs — `podman logs <container>` — before you need it. Mounting the
-accounts directory keeps it across restarts; a fresh container with no volume
-mints a new one.
+accounts directory keeps the password, panel settings and managed keys across
+restarts; a fresh container with no volume mints a new one.
 ```
 
 Two details matter. `WB_HOST=0.0.0.0` is required for a published port to reach

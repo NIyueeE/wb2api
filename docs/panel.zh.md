@@ -145,7 +145,7 @@
 | `POST` | `/admin/login` | 发起设备码登录 |
 | `GET` | `/admin/login/{state}` | 轮询一个登录（`pending`、`completed`、`expired`、`failed`） |
 | `DELETE` | `/admin/login/{state}` | 取消登录 |
-| `POST` | `/admin/welfare` | 立即跑一轮福利或指定例程 |
+| `POST` | `/admin/welfare` | 立即跑一轮福利或指定例程；返回 `completed`、`deferred`、`failed` |
 
 `GET /admin/login` 列出 `{state, authUrl, realm, platform, ageSecs}`。登录 state
 有效十分钟，且只在内存中。
