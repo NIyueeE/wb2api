@@ -136,7 +136,7 @@ code-level.**
   being prepared.
 - Before tagging, move that content into a dated section:
   `## [x.y.z] - YYYY-MM-DD` (the git tag is the same version with a `v`
-  prefix, e.g. `v0.2.0`).
+  prefix, e.g. `v0.1.0`).
 - Pushing a `v*` tag triggers `.github/workflows/release.yml`, which:
   1. proves the tag commit is on `main`, verifies `Cargo.lock` with `--locked`,
      and re-runs `just verify` and `just deps`,

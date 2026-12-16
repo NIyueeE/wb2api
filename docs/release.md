@@ -2,8 +2,9 @@
 
 > English | [简体中文](release.zh.md)
 
-The manifest version is `0.1.0`, and this checkout has no release tag yet.
-Cutting a release is a review plus a tag push:
+Releases are tag-driven. This checkout has no release tag yet; the first tag
+can only be `v0.1.0`, matching `Cargo.toml`. Cutting a release is a review
+plus a tag push:
 
 ```bash
 just tag                 # release review, then create the local vX.Y.Z tag
