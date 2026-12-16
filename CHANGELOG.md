@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Welfare automation is now a Beijing-time due scheduler, not a fixed hour
+  table.** The scheduler wakes once a minute (and immediately on startup) and
+  runs whatever is still due for the current Beijing day: attempts from 00:05
+  to 23:30, failures retried after 5m/15m/30m/1h and then every 2h until the
+  cutoff, and a new day resets progress without replaying a missed one. Progress
+  (`day`, completed routines, per-routine retry attempts) is persisted in an
+  internal `welfare` block on each account file and survives restarts, token
+  refresh and re-login. `black_cat` keeps the upstream 23:00–08:00 night window;
+  growth runs ordinary tasks by day and is reported as `deferred` when only
+  that night task remains, while unfinished tasks are `failed` and retried.
+  `POST /admin/welfare` now reports `completed`, `deferred` and `failed` names;
+  a claiming run writes the same progress, `claim: false` does not. Tokens are
+  refreshed when they enter the five-minute expiry margin (15-minute retry)
+  instead of at a 02:00 keepalive hour. All date/time decisions, credit stamps,
+  log display and throttle reset times use a fixed Beijing (UTC+8) clock, so a
+  scratch container without tzdata no longer drifts by eight hours. The old
+  configurable hour-window machinery is gone; the policy is internal and adds
+  no environment/config/panel field.
 - **The admin API is ready for a panel-first installation.** A fresh start
   needs no config file: the panel can sign in, change the bootstrap password,
   add/import accounts, create/list/revoke managed API keys, and read or update
@@ -32,9 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   canonical spelling, `advertised_models` kept as an alias), and
   `GET /admin/config` reports only those settings plus counts. Internal pacing,
   slot waiting, the 16 MiB body cap, catalogue TTL, admin session lifetime,
-  credit-refresh interval and welfare hour windows are fixed constants: they
-  have no environment variable or config key and no longer appear as reported
-  knobs. The two upstream-host overrides remain env-only test seams.
+  credit-refresh interval and welfare scheduling policy are internal constants:
+  they have no environment variable or config key and no longer appear as
+  reported knobs. The two upstream-host overrides remain env-only test seams.
 - **The account pool now has `manual` and `auto` modes, with `auto` as the
   default.** Manual orders new conversations by operator priority; auto drains
   the soonest-expiring spendable credits first, using priority only as a

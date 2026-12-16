@@ -531,7 +531,7 @@ pub async fn login_cancel(
     Json(serde_json::json!({"cancelled": cancelled})).into_response()
 }
 
-/// `POST /admin/welfare`: run one cycle now, without waiting for the window.
+/// `POST /admin/welfare`: run one cycle now, outside the daily schedule.
 ///
 /// With no `uid` this walks every task-enabled China account, staggered, exactly
 /// as the background scheduler does — including the part where each routine
@@ -615,9 +615,18 @@ async fn run_one(
     plan: &crate::welfare::WelfarePlan,
 ) -> serde_json::Value {
     let outcome = crate::welfare::run_account(pool, runner, account, plan).await;
+    let names = |routines: &[crate::welfare::Routine]| {
+        routines
+            .iter()
+            .map(crate::welfare::Routine::name)
+            .collect::<Vec<_>>()
+    };
     let mut body = serde_json::json!({
         "uid": outcome.uid,
         "ok": outcome.ok,
+        "completed": names(&outcome.completed),
+        "deferred": names(&outcome.deferred),
+        "failed": names(&outcome.failed),
         "earnedCredit": outcome.earned_credit,
         "logs": outcome.logs,
     });

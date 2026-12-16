@@ -1093,9 +1093,8 @@ mod priority_tests {
     }
 
     fn stamp_after_days(days: i64) -> String {
-        (chrono::Local::now() + chrono::Duration::days(days))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string()
+        crate::clock::stamp_from_epoch(crate::clock::beijing_now().timestamp() + days * 86_400)
+            .unwrap_or_default()
     }
 
     fn with_expiry(uid: &str, priority: i32, expire_time: &str, remain: f64) -> Account {

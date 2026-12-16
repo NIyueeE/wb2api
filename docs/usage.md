@@ -289,9 +289,10 @@ stored as an empty account. Static `ck_` / `pt_` API keys are refused with a
 clear `400`: only device-code or exported OAuth credentials are supported.
 
 Re-importing or signing in again for an existing uid keeps the operator's
-`enabled`, `tasksEnabled`, `priority`, restriction window, credit snapshot and
-welfare timestamps; only the credential and identity fields are replaced. To
-enable or disable an account, use `PATCH`.
+`enabled`, `tasksEnabled`, `priority`, restriction window, credit snapshot,
+welfare timestamps and the internal daily `welfare` progress; only the
+credential and identity fields are replaced. To enable or disable an account,
+use `PATCH`.
 
 ## Read and change the pool
 
@@ -533,8 +534,8 @@ with keys shown as counts rather than values:
  "welfareEnabled":true}
 ```
 
-Internal paces, limits and welfare windows are deliberately absent: they are not
-knobs, so the endpoint does not present them as one.
+Internal paces, limits and the welfare schedule policy are deliberately absent:
+they are not knobs, so the endpoint does not present them as one.
 
 ## Call the endpoints
 
@@ -1075,28 +1076,47 @@ usable balance with zeros.
 
 ## Run the welfare cycle
 
-The background loop runs inside `serve` and wakes once a minute. Each fixed
-local-time window names its own routines rather than one lumped cycle:
+The background loop runs inside `serve`, wakes once a minute, and also does one
+due pass at startup. It uses a fixed **Beijing (UTC+8)** clock, independent of
+the host or container timezone (a scratch image without tzdata would otherwise
+be UTC). There is no hour table and no schedule setting: the scheduler derives
+what to run from per-account progress stored in the internal `welfare` block of
+the credential file.
 
-| Local hours | Routines |
-|-------------|----------|
-| 0 and 8 | check-in, activity report, growth tasks |
-| 1 and 9 | cat travel, buddy box, streak butler |
-| 1 | growth tasks, so the night-owl task gets its window even when no check-in hour does |
-| 2 | refresh tokens that need it, for every account |
+Daily scheduling works like this:
 
-A routine that succeeded is remembered for the rest of the local day and skipped
-by later windows; a routine that failed stays eligible, which is what puts the
-second check-in and travel slots to work as retries. Any matching window also
-refreshes an expiring token, and keepalive covers every account even when its
-task switch is off. The per-day memory is process-local: a restart inside the
-same window can repeat a successful routine once. Each account is staggered by
-two seconds and upstream calls are spaced by the fixed one-second anti-bot gap.
+- Attempts are allowed from 00:05 to 23:30 Beijing time. The 00:05 guard avoids
+  racing the upstream's 00:00 reset; the 23:30 cutoff leaves a margin before the
+  next reset.
+- A routine is due when its Beijing day has not recorded it as done and its
+  retry time has passed. At startup, or on any tick, a late process catches up
+  immediately instead of waiting for another slot.
+- A failed routine retries after 5 minutes, 15 minutes, 30 minutes, one hour,
+  then every two hours, until the cutoff. A new Beijing day resets the progress;
+  a missed day is not replayed because the upstream has already reset it.
+- A success is remembered on the account file across restarts. The upstream is
+  still the final truth: routines check their own state or are idempotent, so an
+  already claimed reward counts as success rather than a duplicate.
+- A token that enters its five-minute refresh margin is refreshed in the same
+  due pass, with a 15-minute retry after a failure. That covers every account
+  (when the welfare loop is enabled), even one whose task switch is off.
+- Each account is staggered by two seconds and upstream calls are spaced by the
+  fixed one-second anti-bot gap.
+
+The one real upstream clock window is the night-only `black_cat` growth task:
+it only counts between 23:00 and 08:00 Beijing time. Growth still runs for its
+ordinary tasks during the day; when only night-only work remains outside that
+window, the routine is reported as `deferred` and the account becomes due again
+at the next 23:00 opening (with the 23:00–23:30 fallback on the same day). A
+growth routine that leaves work unclaimed or unfinished is reported as `failed`
+and retried with the normal backoff. Deferred is not a failure.
+
 `WB_WELFARE_ENABLED=false` or `PATCH /admin/settings {"welfareEnabled":false}`
-turns the welfare routines off immediately without touching the API; the panel
-saves that choice. Auto mode's credit sweep still follows `WB_POOL_MODE`. The
-hours are internal product behaviour, not settings; trigger a cycle by hand if
-you need it outside the windows.
+pauses the loop immediately without touching the API; the panel saves that
+choice. Re-enabling it the same day catches up from the persisted progress.
+Auto mode's credit sweep still follows `WB_POOL_MODE`. Schedule times and retry
+constants are internal product behaviour, not settings; trigger a cycle by hand
+if you need one outside the daily window.
 
 `tasksEnabled` selects the accounts the cycle may touch; `enabled` controls API
 dispatch only, so a dispatch-disabled account can still run its daily welfare
@@ -1112,7 +1132,7 @@ only that expert. The mini-program-only task set is not implemented, and an
 unknown task code that the live list returns is logged and skipped rather than
 guessed.
 
-To drive one cycle by hand — before the window opens, or to check what an
+To drive one cycle by hand — outside the daily schedule, or to check what an
 account would get:
 
 ```bash
@@ -1138,10 +1158,16 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 ```
 
 ```json
-{"data":[{"uid":"demo-uid-0001","ok":true,"earnedCredit":400,
+{"data":[{"uid":"demo-uid-0001","ok":true,
+          "completed":["checkin"],"deferred":[],"failed":[],
+          "earnedCredit":400,
           "logs":["开始为账号 演示账号 运行福利自动化...","签到成功，连签 5 天","…"]}],
  "routines":["checkin"]}
 ```
+
+A manual claim run writes the same progress, so the scheduler does not repeat
+it later that day; `claim: false` is a report and leaves daily progress
+untouched. A manual run still respects the night window for `black_cat`.
 
 The cycle is a fixed sequence — check-in, activity report, growth tasks, cat
 travel, buddy boxes, streak butler — and `routine` names the parts to run, as a
@@ -1153,12 +1179,15 @@ with that list rather than falling back to the whole cycle, because a caller
 that typed `chekin` wants the check-in and silently running all six would spend
 its welfare on the wrong thing.
 
-One cycle reports the streak, lights and claims the growth tasks, walks the cat
-travel, opens the buddy boxes and asks the streak butler, then writes
-`lastCheckin` and `lastActivityReport` back to the credential file so the next
-cycle can tell "already done" from "not yet". Only China accounts with
-`tasksEnabled` are touched, and every routine swallows its own errors: one failed
-task never stops the rest of the cycle.
+One claiming cycle reports the streak, lights and claims the growth tasks, walks
+the cat travel, opens the buddy boxes and asks the streak butler, then writes
+`lastCheckin`, `lastActivityReport` and the internal `welfare` progress back to
+the credential file so the next cycle can tell "already done" from "not yet".
+Only China accounts with `tasksEnabled` are touched, and every routine swallows
+its own errors: one failed task never stops the rest of the cycle. In the
+`/admin/welfare` answer, `completed`, `deferred` and `failed` name the routines
+that finished, wait for the night window, or need a retry respectively; `ok` is
+false only when something failed.
 
 The daily check-in exists only in the China region, and it runs against the
 billing host rather than the conversation host. `WB_CN_BILLING_UPSTREAM` can
@@ -1337,6 +1366,8 @@ Use an account you own, not a primary account.
 | a `PATCH /admin/pool` mode switch is gone after restart | it was saved to an unwritable panel state, or the request was not a successful PATCH | check logs; `PATCH /admin/pool` saves `accounts/panel/settings.json` |
 | an environment change to `WB_MODELS`/`WB_POOL_MODE`/`WB_WELFARE_ENABLED` has no effect | panel-saved state wins over environment/config seeds | change the value in the panel, or remove the block from `accounts/panel/settings.json` |
 | the API stays closed after revoking the last managed key | revoking every managed key closes the API by design | create a new key, or add a static `WB_API_KEYS` key |
+| `/admin/welfare` lists `"deferred":["growth"]` | only the night task remains and the 23:00–08:00 Beijing window is closed | wait for the 23:00 Beijing opening or the next 00:05 pass; this is not a failure |
+| a welfare routine has not succeeded before the day ends | retries reached the internal 23:30 Beijing cutoff | progress resets on the next Beijing day; a manual run can still try immediately |
 | `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
 | `400` with `invalid JSON body` | the request body was not valid JSON | check the body; the error names the parse failure |
 | the startup says a password was generated and you missed it | the one-time print scrolled past | delete `accounts/auth.json` and restart; a new one is minted |

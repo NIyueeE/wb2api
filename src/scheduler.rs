@@ -1,30 +1,43 @@
 //! The background loop that drives the welfare cycle.
 //!
-//! The loop wakes once a minute and runs only the routines whose hour window
-//! matches, so an operator gets a predictable daily cadence without a cron entry.
-//! Accounts are staggered by a couple of seconds: a burst of simultaneous
-//! requests from one host is exactly the shape the upstream's anti-bot floor
-//! looks for.
+//! The loop wakes once a minute and runs whatever is due for the current
+//! **Beijing** day. There is no fixed hour table: a routine is due when its
+//! Beijing day has reset, it has not succeeded today, and its retry backoff has
+//! elapsed. A process that starts after midnight catches up immediately instead
+//! of waiting for another slot; failures retry with backoff until the daily
+//! cutoff. The only upstream clock window kept is the night-only `black_cat`
+//! task, handled by the welfare runner and the schedule state.
+//!
+//! Accounts are staggered by a couple of seconds and upstream calls by the
+//! runner's one-second gap: a burst of simultaneous requests from one host is
+//! exactly the shape the upstream's anti-bot floor looks for. Progress is stored
+//! on each account file, so a restart resumes rather than repeating or losing
+//! the day.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, FixedOffset};
 use tokio_util::sync::CancellationToken;
 
 use crate::account::Account;
-use crate::config::{SchedulerSettings, Settings};
+use crate::clock;
+use crate::config::Settings;
 use crate::error::Result;
 use crate::http::HttpClient;
 use crate::pool::{AccountPool, PoolMode};
-use crate::welfare::{Routine, WelfarePlan, WelfareRunner};
+use crate::welfare::schedule;
+use crate::welfare::{WelfarePlan, WelfareRunner};
 
 /// How often the loop wakes.
 const TICK: Duration = Duration::from_secs(60);
 /// The pause between two accounts.
 const ACCOUNT_STAGGER: Duration = Duration::from_secs(2);
-/// How soon a failed credit refresh may be retried inside the auto sweep.
+/// How soon a failed auto credit refresh may be retried inside the sweep.
 const FAILED_REFRESH_RETRY: Duration = Duration::from_mins(15);
+/// How soon a failed background token refresh may be retried.
+const FAILED_TOKEN_REFRESH_RETRY: Duration = Duration::from_mins(15);
 
 /// The background welfare loop.
 #[derive(Debug)]
@@ -33,27 +46,18 @@ pub struct Scheduler {
     settings: Arc<Settings>,
     /// The pool the loop reads accounts from.
     pool: Arc<AccountPool>,
-    /// The routines each account has completed today.
-    ///
-    /// The loop wakes every minute and a day has several windows. A routine
-    /// that succeeded is skipped for the rest of the day; a routine that failed
-    /// stays eligible for the next window, which is where the retry comes from.
-    progress: Mutex<HashMap<String, DayProgress>>,
     /// When each account last had an auto-mode credit refresh attempted.
     ///
     /// A successful attempt clears its entry (the snapshot timestamp then
     /// decides when it is stale); a failed one is retried after a short delay
     /// so a transient billing failure does not wait the full refresh interval.
     last_credit_attempts: Mutex<HashMap<String, Instant>>,
-}
-
-/// The routines one account has finished on one local day.
-#[derive(Debug, Clone, Default)]
-struct DayProgress {
-    /// The local date, `YYYY-MM-DD`.
-    date: String,
-    /// The routines that succeeded on that date.
-    done: Vec<Routine>,
+    /// When each account last had a background token-refresh attempt.
+    ///
+    /// A token near expiry is refreshed on the next tick rather than a fixed
+    /// hour; a failure waits a short backoff instead of hammering the auth
+    /// endpoint on every minute.
+    last_token_refresh_attempts: Mutex<HashMap<String, Instant>>,
 }
 
 impl Scheduler {
@@ -63,15 +67,16 @@ impl Scheduler {
         Self {
             settings,
             pool,
-            progress: Mutex::new(HashMap::new()),
             last_credit_attempts: Mutex::new(HashMap::new()),
+            last_token_refresh_attempts: Mutex::new(HashMap::new()),
         }
     }
 
     /// Runs the loop until `shutdown` is cancelled.
     ///
-    /// The welfare rhythm stays hourly, and auto mode's credit sweep shares the
-    /// same minute tick so a stale balance is refreshed without another task.
+    /// The welfare rhythm is a Beijing-time due scan; auto mode's credit sweep
+    /// shares the same minute tick so a stale balance is refreshed without
+    /// another task.
     ///
     /// # Errors
     ///
@@ -79,8 +84,9 @@ impl Scheduler {
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
         if self.settings.welfare_enabled() {
             tracing::info!(
-                "the welfare loop is running; check-in hours {:?}",
-                self.settings.scheduler.checkin_hours
+                "the welfare loop is running on a Beijing-time due schedule (daily cutoff {:02}:{:02})",
+                schedule::DAILY_DEADLINE_MINUTE / 60,
+                schedule::DAILY_DEADLINE_MINUTE % 60
             );
         } else {
             tracing::info!("the welfare loop is disabled (WB_WELFARE_ENABLED=false)");
@@ -89,6 +95,12 @@ impl Scheduler {
         // missing snapshot; put the first sweep before the minute wait.
         if let Err(err) = self.refresh_credits_if_due().await {
             tracing::warn!("the initial credit refresh failed: {err}");
+        }
+        // A process started mid-day has to catch up now, not after one tick.
+        if self.settings.welfare_enabled()
+            && let Err(err) = self.cycle().await
+        {
+            tracing::warn!("an initial welfare cycle failed: {err}");
         }
         loop {
             tokio::select! {
@@ -109,73 +121,87 @@ impl Scheduler {
         }
     }
 
-    /// Runs one cycle over every account.
+    /// Runs one due pass over the pool.
     ///
-    /// Each window names its own routines: check-in hours run the check-in,
-    /// activity report and growth tasks; travel hours run travel, the blind box
-    /// and the streak butler; cat hours give the night-owl growth task its
-    /// window. A routine that already succeeded today is skipped, and a routine
-    /// that failed stays eligible for the next window. Keepalive runs for every
-    /// account regardless of whether its tasks are enabled.
+    /// A token near expiry is refreshed first; then each account with due
+    /// routines gets only the still-due subset. The invariant is that every
+    /// call to this method re-derives the work from the current Beijing clock
+    /// and the persisted per-account progress, so a delayed tick, a restart, or
+    /// a long previous cycle cannot lose a day by missing an exact hour.
     async fn cycle(&self) -> Result<()> {
-        let hour = current_hour();
-        let windows = &self.settings.scheduler;
-        let run_checkin = windows.checkin_hours.contains(&hour);
-        let run_travel = windows.travel_hours.contains(&hour);
-        let run_keepalive = windows.keepalive_hours.contains(&hour);
-        let run_cat = windows.cat_hours.contains(&hour);
-        if !run_checkin && !run_travel && !run_keepalive && !run_cat {
-            return Ok(());
-        }
-
         let accounts = self.pool.list()?;
         if accounts.is_empty() {
-            tracing::debug!("no accounts; skipping the cycle");
+            return Ok(());
+        }
+        let now = clock::beijing_now();
+        let has_work = accounts
+            .iter()
+            .any(|account| self.token_refresh_due(account) || welfare_work_pending(account, &now));
+        if !has_work {
             return Ok(());
         }
         let _cycle = crate::welfare::RUN_LOCK.lock().await;
-        let routines = routines_for(run_checkin, run_travel, run_cat);
+        // Re-read under the run lock: a manual welfare call or another tick may
+        // have just persisted progress for some accounts.
+        let accounts = self.pool.list()?;
+        let live: HashSet<String> = accounts.iter().map(|account| account.uid.clone()).collect();
         let client = HttpClient::new()?;
-        let runner = WelfareRunner::with_gap(client, self.settings.welfare_gap);
-        let today = current_date();
-        for (index, mut account) in accounts.into_iter().enumerate() {
-            if index > 0 {
+        let runner = WelfareRunner::with_gap(client.clone(), self.settings.welfare_gap);
+        let mut worked = false;
+        for mut account in accounts {
+            let now = clock::beijing_now();
+            let refresh_due = self.token_refresh_due(&account);
+            let due_before_refresh = welfare_work_pending(&account, &now);
+            if !refresh_due && !due_before_refresh {
+                continue;
+            }
+            if worked {
                 tokio::time::sleep(ACCOUNT_STAGGER).await;
             }
-            // A token that is about to expire gets refreshed in whichever
-            // window happens to catch it; keepalive hours do this even for
-            // accounts whose tasks are off.
-            if account.needs_refresh() {
-                self.refresh(&mut account).await;
+            worked = true;
+            if refresh_due {
+                self.refresh(&mut account, &client).await;
             }
-            if routines.is_empty() {
+            let now = clock::beijing_now();
+            let day = clock::day_key(&now);
+            if !schedule::attempt_window_open(&now) || !account.task_ready() {
                 continue;
             }
-            if let Some(wait) = self.pool.restriction_hold_remaining() {
-                tracing::debug!(
-                    "skipping welfare while the upstream restriction hold has {}s left",
-                    wait.as_secs()
-                );
+            let due = account.welfare.due_routines(&day, now.timestamp());
+            if due.is_empty() {
                 continue;
             }
-            let uid = account.uid.clone();
-            if !account.task_ready() {
-                tracing::debug!("skipping {}: tasks disabled or credential not usable", uid);
-                continue;
-            }
-            let todo = self.todo_for(&uid, &today, &routines);
-            if todo.is_empty() {
-                tracing::debug!("{uid} already completed its routines today");
-                continue;
-            }
-            let plan = WelfarePlan::subset(true, todo);
+            let plan = WelfarePlan::subset(true, due);
             let outcome = crate::welfare::run_account(&self.pool, &runner, account, &plan).await;
-            self.record_progress(&uid, &today, &outcome.completed);
+            tracing::debug!(
+                "welfare pass for {}: completed {:?}, deferred {:?}, failed {:?}",
+                outcome.uid,
+                outcome.completed,
+                outcome.deferred,
+                outcome.failed
+            );
+        }
+        if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+            attempts.retain(|uid, _| live.contains(uid));
         }
         Ok(())
     }
 
-    /// Refreshes stale credit snapshots while auto mode is active.
+    /// Whether one account's token is near expiry and has no recent attempt.
+    fn token_refresh_due(&self, account: &Account) -> bool {
+        if !account.needs_refresh() {
+            return false;
+        }
+        self.last_token_refresh_attempts
+            .lock()
+            .is_ok_and(|attempts| {
+                attempts
+                    .get(&account.uid)
+                    .is_none_or(|at| at.elapsed() >= FAILED_TOKEN_REFRESH_RETRY)
+            })
+    }
+
+    /// One pass of the auto-mode credit sweep.
     ///
     /// One pass runs at most every tick, but each account is governed by its
     /// own snapshot timestamp: a newly added account with no snapshot is picked
@@ -274,127 +300,44 @@ impl Scheduler {
         Ok(())
     }
 
-    /// The routines still due for one account today.
-    fn todo_for(&self, uid: &str, today: &str, routines: &[Routine]) -> Vec<Routine> {
-        let Ok(progress) = self.progress.lock() else {
-            return routines.to_vec();
-        };
-        progress
-            .get(uid)
-            .filter(|entry| entry.date == today)
-            .map_or_else(
-                || routines.to_vec(),
-                |entry| {
-                    routines
-                        .iter()
-                        .filter(|routine| !entry.done.contains(routine))
-                        .copied()
-                        .collect()
-                },
-            )
-    }
-
-    /// Records the routines that completed on one local day.
-    fn record_progress(&self, uid: &str, today: &str, completed: &[Routine]) {
-        let Ok(mut progress) = self.progress.lock() else {
-            return;
-        };
-        let entry = progress.entry(uid.to_owned()).or_default();
-        if entry.date != today {
-            today.clone_into(&mut entry.date);
-            entry.done.clear();
-        }
-        for routine in completed {
-            if !entry.done.contains(routine) {
-                entry.done.push(*routine);
-            }
-        }
-    }
-
     /// Refreshes one account's token, persisting the rotation.
-    async fn refresh(&self, account: &mut Account) {
-        let Ok(client) = HttpClient::new() else {
-            return;
-        };
-        let flow = crate::auth::AuthFlow::new(client);
+    async fn refresh(&self, account: &mut Account, client: &HttpClient) {
+        let uid = account.uid.clone();
+        if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+            attempts.insert(uid.clone(), Instant::now());
+        }
+        let flow = crate::auth::AuthFlow::new(client.clone());
         match flow
-            .refresh_for(&self.pool, &account.uid, &account.access_token)
+            .refresh_for(&self.pool, &uid, &account.access_token)
             .await
         {
             Ok(updated) => {
-                tracing::info!("refreshed the token of {}", account.uid);
+                tracing::info!("refreshed the token of {uid}");
                 *account = updated;
+                if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+                    attempts.remove(&uid);
+                }
             }
-            Err(err) => tracing::warn!("the token refresh failed for {}: {err}", account.uid),
+            Err(err) => tracing::warn!("the token refresh failed for {uid}: {err}"),
         }
     }
 }
 
-/// The routines a set of matching windows asks for.
-///
-/// The order follows the cycle: check-in group, travel group, then growth for
-/// the night window, with duplicates removed so a routine that belongs to two
-/// windows runs once per day.
-fn routines_for(checkin: bool, travel: bool, cat: bool) -> Vec<Routine> {
-    let mut routines = Vec::new();
-    let mut push = |routine: Routine| {
-        if !routines.contains(&routine) {
-            routines.push(routine);
-        }
-    };
-    if checkin {
-        for routine in [Routine::Checkin, Routine::Activity, Routine::Growth] {
-            push(routine);
-        }
+/// Whether an account has any welfare routine due in the current Beijing day.
+fn welfare_work_pending(account: &Account, now: &DateTime<FixedOffset>) -> bool {
+    if !account.task_ready() || !schedule::attempt_window_open(now) {
+        return false;
     }
-    if travel {
-        for routine in [Routine::Travel, Routine::Box, Routine::Butler] {
-            push(routine);
-        }
-    }
-    if cat {
-        push(Routine::Growth);
-    }
-    routines
-}
-
-/// The current local hour.
-fn current_hour() -> u32 {
-    chrono::Local::now()
-        .format("%H")
-        .to_string()
-        .parse()
-        .unwrap_or(0)
-}
-
-/// The local date, the cadence key for the daily welfare cycle.
-fn current_date() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// Builds the default hour windows for a fresh install.
-#[must_use]
-pub fn default_windows() -> SchedulerSettings {
-    SchedulerSettings::default()
+    let day = clock::day_key(now);
+    !account
+        .welfare
+        .due_routines(&day, now.timestamp())
+        .is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_default_windows_are_inside_a_day() {
-        let windows = default_windows();
-        for hour in windows
-            .checkin_hours
-            .iter()
-            .chain(windows.travel_hours.iter())
-            .chain(windows.keepalive_hours.iter())
-            .chain(windows.cat_hours.iter())
-        {
-            assert!(*hour < 24, "{hour} is not an hour");
-        }
-    }
 
     #[test]
     fn the_tick_is_a_minute() {
@@ -413,6 +356,65 @@ mod tests {
             crate::store::AccountStore::open(&dir).unwrap_or_default(),
         ));
         Scheduler::new(std::sync::Arc::new(Settings::default()), pool)
+    }
+
+    fn account() -> Account {
+        Account::from_json(&serde_json::json!({
+            "uid": "sched-1",
+            "realm": "cn",
+            "product": "workbuddy",
+            "accessToken": "tok",
+            "refreshToken": "ref",
+            "expiresAt": 4_102_444_800_i64,
+        }))
+    }
+
+    fn at(hour: u32, minute: u32) -> DateTime<FixedOffset> {
+        clock::from_parts(2026, 12, 17, hour, minute, 0)
+            .unwrap_or_else(|| panic!("valid Beijing timestamp"))
+    }
+
+    #[test]
+    fn a_midday_start_has_due_welfare_outside_the_old_windows() {
+        let account = account();
+        let now = at(10, 0);
+        assert!(welfare_work_pending(&account, &now));
+        let day = clock::day_key(&now);
+        let mut done = account.clone();
+        done.welfare.day = day.clone();
+        done.welfare.done = crate::welfare::Routine::ALL
+            .iter()
+            .map(|routine| routine.name().to_owned())
+            .collect();
+        assert!(!welfare_work_pending(&done, &now));
+        // Before the 00:05 guard nothing starts; at the guard it is due again.
+        let before_guard = clock::from_parts(2026, 12, 18, 0, 4, 0)
+            .unwrap_or_else(|| panic!("valid Beijing timestamp"));
+        assert!(!welfare_work_pending(&account, &before_guard));
+        let guard = clock::from_parts(2026, 12, 18, 0, 5, 0)
+            .unwrap_or_else(|| panic!("valid Beijing timestamp"));
+        assert!(welfare_work_pending(&account, &guard));
+    }
+
+    #[test]
+    fn a_failed_token_refresh_waits_before_being_retried() {
+        let scheduler = test_scheduler();
+        let mut account = account();
+        account.expires_at = crate::throttle::now_secs() + 60;
+        assert!(scheduler.token_refresh_due(&account));
+        if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
+            attempts.insert(account.uid.clone(), Instant::now());
+        }
+        assert!(!scheduler.token_refresh_due(&account));
+    }
+
+    #[tokio::test]
+    async fn an_empty_pool_is_a_quiet_cycle() {
+        let scheduler = test_scheduler();
+        scheduler
+            .cycle()
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
     }
 
     #[tokio::test]
@@ -446,50 +448,5 @@ mod tests {
                 .is_empty(),
             "an empty auto sweep records no account attempts"
         );
-    }
-
-    #[test]
-    fn each_window_names_only_its_own_routines() {
-        assert_eq!(
-            routines_for(true, false, false),
-            vec![Routine::Checkin, Routine::Activity, Routine::Growth]
-        );
-        assert_eq!(
-            routines_for(false, true, false),
-            vec![Routine::Travel, Routine::Box, Routine::Butler]
-        );
-        assert_eq!(routines_for(false, false, true), vec![Routine::Growth]);
-        assert_eq!(
-            routines_for(true, true, true),
-            vec![
-                Routine::Checkin,
-                Routine::Activity,
-                Routine::Growth,
-                Routine::Travel,
-                Routine::Box,
-                Routine::Butler,
-            ]
-        );
-        assert_eq!(routines_for(false, false, false), [] as [Routine; 0]);
-    }
-
-    #[test]
-    fn a_failed_routine_stays_due_for_the_next_window() {
-        let scheduler = test_scheduler();
-        let routines = routines_for(true, false, false);
-        assert_eq!(scheduler.todo_for("u1", "2026-01-01", &routines), routines);
-        // Check-in and activity succeeded, growth failed: only growth remains.
-        scheduler.record_progress("u1", "2026-01-01", &[Routine::Checkin, Routine::Activity]);
-        assert_eq!(
-            scheduler.todo_for("u1", "2026-01-01", &routines),
-            vec![Routine::Growth]
-        );
-        scheduler.record_progress("u1", "2026-01-01", &[Routine::Growth]);
-        assert_eq!(
-            scheduler.todo_for("u1", "2026-01-01", &routines),
-            [] as [Routine; 0]
-        );
-        // A new day resets the record.
-        assert_eq!(scheduler.todo_for("u1", "2026-01-02", &routines), routines);
     }
 }

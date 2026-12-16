@@ -27,8 +27,9 @@ What the crate does:
   `GET /admin/login/{state}`), because the service stays up. Static `ck_` /
   `pt_` API keys are not supported.
 - **Automated welfare**: daily check-in, activity reporting, growth tasks,
-  cat travel, buddy boxes and the streak butler, driven by a background
-  scheduler with operator-configurable hour windows, plus a one-shot
+  cat travel, buddy boxes and the streak butler, driven by a Beijing-time due
+  scheduler with persisted per-account progress, backoff retries and an
+  explicit night-window rule instead of fixed hour slots; plus a one-shot
   `POST /admin/welfare` for running a cycle by hand.
 - **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming

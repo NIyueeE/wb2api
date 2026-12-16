@@ -264,12 +264,12 @@ fn now_millis() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-/// A timestamp as a local wall-clock string.
+/// A timestamp as a Beijing wall-clock string.
 fn iso(millis: i64) -> String {
     chrono::DateTime::from_timestamp_millis(millis).map_or_else(
         || millis.to_string(),
         |at| {
-            chrono::DateTime::<chrono::Local>::from(at)
+            crate::clock::from_utc(at)
                 .format("%H:%M:%S%.3f")
                 .to_string()
         },

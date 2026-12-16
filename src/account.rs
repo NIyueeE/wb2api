@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, IdentityRequest, Product};
 use crate::realm::Realm;
+use crate::welfare::WelfareProgress;
 
 /// Which upstream an outbound call is aimed at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,10 @@ pub struct Account {
     /// Local timestamp of the last successful activity report.
     #[serde(default)]
     pub last_activity_report: String,
+    /// Internal daily welfare progress: finished routines and retry backoff
+    /// for the current Beijing day. Absent on old files and fresh accounts.
+    #[serde(default, skip_serializing_if = "WelfareProgress::is_empty")]
+    pub welfare: WelfareProgress,
     /// The last upstream error, for the CLI listing.
     #[serde(default)]
     pub last_error: String,
@@ -132,6 +137,7 @@ impl Account {
             added_at: 0.0,
             last_checkin: String::new(),
             last_activity_report: String::new(),
+            welfare: WelfareProgress::default(),
             last_error: String::new(),
             cooldown_until: 0.0,
             restricted_until: 0.0,
@@ -409,9 +415,9 @@ impl Account {
         !Self::today(&self.last_activity_report)
     }
 
-    /// Whether a timestamp is missing or not from today.
+    /// Whether a timestamp is missing or not from today (Beijing date).
     fn today(stamp: &str) -> bool {
-        !stamp.is_empty() && stamp.starts_with(&today_string())
+        !stamp.is_empty() && stamp.starts_with(&crate::clock::beijing_today())
     }
 
     /// Marks a failure: records the reason and parks the account for `cooldown`.
@@ -535,11 +541,6 @@ fn now_secs() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Today's date in the local timezone, as `YYYY-MM-DD`.
-fn today_string() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
-}
-
 /// The claims of a JWT, decoded without verification.
 ///
 /// The token arrives over TLS from the official endpoint, so the gateway only
@@ -655,6 +656,40 @@ mod tests {
         assert_eq!(restored.product, "workbuddy");
         assert!(restored.enabled);
         assert!(restored.tasks_enabled);
+    }
+
+    #[test]
+    fn welfare_progress_round_trips_and_old_files_default_empty() {
+        let original = Account::from_json(&serde_json::json!({
+            "uid": "u9",
+            "realm": "cn",
+            "accessToken": "tok",
+            "welfare": {
+                "day": "2026-12-17",
+                "done": ["checkin"],
+                "attempts": {"growth": {"lastAt": 1, "failures": 1, "nextAt": 2}}
+            }
+        }));
+        assert_eq!(original.welfare.day, "2026-12-17");
+        assert!(
+            original
+                .welfare
+                .is_done("2026-12-17", crate::welfare::Routine::Checkin)
+        );
+        let restored = Account::from_json(&original.to_json());
+        assert_eq!(restored.welfare.day, "2026-12-17");
+        assert_eq!(
+            restored
+                .welfare
+                .attempts
+                .get("growth")
+                .map(|attempt| attempt.failures),
+            Some(1)
+        );
+        let old = Account::from_json(&serde_json::json!({
+            "uid": "u10", "realm": "cn", "accessToken": "tok",
+        }));
+        assert!(old.welfare.is_empty());
     }
 
     #[test]
@@ -784,7 +819,9 @@ mod tests {
     #[test]
     fn checkin_is_skipped_after_it_ran_today() {
         let mut done = account();
-        done.last_checkin = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        done.last_checkin = crate::clock::beijing_now()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
         assert!(!done.can_checkin());
     }
 

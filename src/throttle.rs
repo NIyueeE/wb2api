@@ -276,16 +276,9 @@ pub fn now_secs() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-/// An epoch as a local wall-clock string.
+/// An epoch as a Beijing wall-clock string.
 fn iso(secs: i64) -> String {
-    chrono::DateTime::from_timestamp(secs, 0).map_or_else(
-        || secs.to_string(),
-        |at| {
-            chrono::DateTime::<chrono::Local>::from(at)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        },
-    )
+    crate::clock::stamp_from_epoch(secs).unwrap_or_else(|| secs.to_string())
 }
 
 /// The live model cooldowns, keyed by account and model.

@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::account::{Account, HeaderPurpose};
+use crate::clock;
 use crate::error::Result;
 use crate::http::HttpClient;
 
@@ -158,7 +159,7 @@ impl Checkin {
         match checkin_activity(&status) {
             CheckinActivity::Ready => {}
             CheckinActivity::Already => {
-                account.last_checkin = today_string();
+                account.last_checkin = clock::beijing_today();
                 return Ok(RoutineOutcome {
                     ok: true,
                     message: "签到: 今日已签到".to_owned(),
@@ -204,7 +205,7 @@ impl Checkin {
         };
         let state = checkin_state(code, &message);
         if state.counts() {
-            account.last_checkin = today_string();
+            account.last_checkin = clock::beijing_today();
         }
         Ok(RoutineOutcome {
             ok: state.counts(),
@@ -288,7 +289,7 @@ impl ActivityReport {
                 ..RoutineOutcome::default()
             });
         }
-        account.last_activity_report = today_string();
+        account.last_activity_report = clock::beijing_today();
         let days = self.streak_days(account).await;
         let message = match days {
             Some(0) => "对话活跃上报成功（连登天数仍为 0，可能被上游静默丢弃）".to_owned(),
@@ -599,9 +600,7 @@ impl StreakButler {
             .and_then(|data| data.get("cells"))
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
-        let yesterday = chrono::Local::now()
-            .checked_sub_days(chrono::Days::new(1))
-            .map_or_default(|day| day.format("%Y-%m-%d").to_string());
+        let yesterday = clock::beijing_yesterday();
         let missed = cells.iter().any(|cell| {
             cell.get("date").and_then(Value::as_str) == Some(yesterday.as_str())
                 && cell.get("score").and_then(Value::as_u64) == Some(0)
@@ -735,11 +734,6 @@ impl StreakButler {
         let _ = log;
         drawn
     }
-}
-
-/// Today's date in the local timezone, as `YYYY-MM-DD`.
-fn today_string() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 #[cfg(test)]

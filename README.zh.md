@@ -24,8 +24,9 @@
   （`POST /admin/login`、`GET /admin/login/{state}`），因为服务不停。不支持
   静态 `ck_` / `pt_` API Key。
 - **自动领取福利**：每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
-  盲盒与连登管家，由后台调度器按可配置时段窗口驱动；另有一次性
-  `POST /admin/welfare` 供手动跑一轮。
+  盲盒与连登管家；后台调度器按北京时间到期状态驱动，进度落盘、失败退避重试并显式
+  处理夜间任务窗口，不再依赖固定时段表；另有一次性 `POST /admin/welfare` 供手动
+  跑一轮。
 - **API 端点**：`GET /v1/models`、`POST /v1/chat/completions`、
   `POST /v1/messages`（含 `count_tokens`）与 `POST /v1/responses`，流式与非流
   式皆可，底层是带故障转移、优先级和会话亲和（同一对话优先回同一账号）的账号池。

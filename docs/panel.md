@@ -44,7 +44,10 @@ and is created on the first panel change.
 For the panel-managed fields the resolution order is: built-in default, then
 `config.json`, then environment (the bootstrap seed), then saved panel state.
 A value saved by the panel therefore survives a restart and wins over the seed.
-Deployment fields are never written by the panel.
+Deployment fields are never written by the panel. Welfare schedule times (the
+00:05 reset guard, 23:30 cutoff, retry backoff and the 23:00–08:00 night window)
+are internal Beijing-time policy, not panel fields; the panel only exposes the
+`welfareEnabled` switch.
 
 State layout under the accounts directory:
 

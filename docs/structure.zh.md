@@ -16,6 +16,7 @@
 | `src/pool.rs` | 手动/自动选号、会话亲和、冷却、风控暂停与在飞名额 |
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
+| `src/clock.rs` | 固定北京时间（UTC+8）辅助函数，不依赖宿主机时区 |
 | `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
 | `src/panel.rs` | 面板管理的设置与 API Key，保存于 `accounts/panel/settings.json` |
 | `src/credits.rs` | 积分快照：解析、汇总、实时到期、扫描锁与刷新 |
@@ -48,7 +49,8 @@
 | `src/welfare/tasks.rs` | 任务目录及其调用 |
 | `src/welfare/events.rs` | 点亮任务的事件 payload |
 | `src/welfare/routines.rs` | 签到、活跃、旅行、盲盒、连登管家 |
-| `src/scheduler.rs` | 后台循环、按窗口分派的例程、每日完成记忆与自动积分扫描 |
+| `src/welfare/schedule.rs` | 北京日福利进度、重试退避、夜间窗口开启时间与每日边界 |
+| `src/scheduler.rs` | 按到期状态运行的后台循环、动态令牌刷新与自动积分扫描 |
 | `tests/cli.rs` | 二进制冒烟测试 |
 | `tests/api.rs` | 基于桩上游通道的路由测试 |
 | `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |

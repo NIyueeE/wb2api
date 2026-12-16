@@ -16,6 +16,7 @@
 | `src/pool.rs` | manual/auto selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |
+| `src/clock.rs` | fixed Beijing (UTC+8) wall-clock helpers, independent of the host timezone |
 | `src/password.rs` | the admin password: PBKDF2 digest, verification, change |
 | `src/panel.rs` | panel-managed settings and API keys in `accounts/panel/settings.json` |
 | `src/credits.rs` | the credit snapshot: parsing, totals, live expiry, sweep lock and refresh |
@@ -48,7 +49,8 @@
 | `src/welfare/tasks.rs` | the task catalogue and its calls |
 | `src/welfare/events.rs` | the event payloads that light a task |
 | `src/welfare/routines.rs` | check-in, activity, travel, box, butler |
-| `src/scheduler.rs` | the background loop, per-window routines, per-day completion memory and auto credit sweep |
+| `src/welfare/schedule.rs` | Beijing-day welfare progress, retry backoff, night-window opening and the daily cutoffs |
+| `src/scheduler.rs` | the due-state background loop, dynamic token refresh and auto credit sweep |
 | `tests/cli.rs` | binary smoke tests |
 | `tests/api.rs` | router tests over a stub upstream channel |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |

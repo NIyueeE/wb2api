@@ -8,6 +8,7 @@
 //!
 //! | Module | Responsibility |
 //! |--------|----------------|
+//! | [`clock`] | fixed Beijing wall-clock helpers (UTC+8) |
 //! | [`config`] | runtime settings, resolved from the environment |
 //! | [`credits`] | the credit balance, its packages and their expiry |
 //! | [`error`] | the error type and its client-facing mappings |
@@ -48,6 +49,7 @@ pub mod account;
 pub mod api;
 pub mod auth;
 pub mod catalog;
+pub mod clock;
 pub mod config;
 pub mod credits;
 pub mod error;

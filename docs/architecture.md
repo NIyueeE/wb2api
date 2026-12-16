@@ -67,8 +67,8 @@ into what the client asked for.
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `stats` | the since-start request, token and account counters |
 | `throttle` | the per-account, per-model cooldowns a rate limit creates |
-| `welfare` | the daily cycle and its routines |
-| `scheduler` | the background loop, per-window routines, per-day completion memory and the auto-mode credit sweep |
+| `welfare` | the daily cycle, its routines and the due/retry state in `welfare::schedule` |
+| `scheduler` | the background due loop (Beijing time), token refresh and the auto-mode credit sweep |
 
 ## What the upstream makes stricter
 
@@ -151,6 +151,47 @@ mode clears bindings, resets the rotation cursor and saves the mode to the panel
 state, so it survives a restart and wins over the environment/config seed from
 then on. `GET /admin/config` reports the running mode plus the other
 operator-facing settings.
+
+## Welfare scheduling
+
+Welfare is driven by per-account due state, not by a table of fixed hours. The
+scheduler wakes once a minute, and immediately on startup, and asks what is due
+for the current **Beijing** day: a routine that has not succeeded today and
+whose retry backoff has elapsed. A process started at 10:00 catches up at once;
+one started before the upstream's 00:00 reset waits for the 00:05 guard instead
+of racing it. A failed routine retries at 5 minutes, 15 minutes, 30 minutes, one
+hour and then every two hours until the 23:30 cutoff; a new Beijing day resets
+the state. Nothing from a missed day is replayed, because the upstream has
+already reset it.
+
+The state lives in an internal `welfare` block on the account file (the current
+Beijing `day`, completed routine names, and per-routine retry attempts), so a
+restart resumes rather than repeating successes or forgetting failures. The
+upstream remains the final truth: every routine checks its own prior state or is
+idempotent, so an already claimed reward is a success rather than a duplicate.
+The block is preserved across token refreshes and re-logins. It is internal
+behaviour, not configuration: there is no environment variable, `config.json`
+key or `/admin/settings` field for schedule times.
+
+The one real upstream clock constraint is the night window (23:00–08:00 Beijing)
+for `black_cat`. Growth runs for ordinary tasks during the day; when only a
+night-only task remains outside that window, the routine is reported as deferred
+and the account is due again at the next 23:00 opening. A growth routine that
+leaves tasks unclaimed or unfinished is reported as failed and retried like any
+other routine. Deferred work is not a failure: `/admin/welfare` reports
+`completed`, `deferred` and `failed` routine names separately.
+
+A token that enters its refresh margin is refreshed in the same due pass, with
+a 15-minute retry backoff after a failure, rather than at a fixed keepalive
+hour. The same pass keeps the two-second account stagger and the one-second
+upstream call gap. A manual `POST /admin/welfare` bypasses the daily schedule and
+still respects the night window; a claiming run writes the same progress, while
+`claim: false` is a report and does not mark routines done.
+
+All of this runs on a fixed Beijing (`UTC+8`) clock implemented in
+[`clock`], never on the host or container timezone: a scratch image without
+tzdata would otherwise silently shift every day boundary and the night window.
+Credit expiry stamps, log display and throttle reset times use the same clock.
 
 ## Conversation affinity
 
@@ -419,10 +460,11 @@ panel-editable.
 
 ### Internal constants, not settings
 
-Numbers that an operator should not have to reason about are fixed in code. They
-are fields on the settings struct only so tests can exercise limits without a
-network or a giant body, and they have no `WB_*` variable, no `config.json` key
-and no `/admin/config` field:
+Numbers that an operator should not have to reason about are fixed in code. Some
+remain fields on the settings struct only so tests can exercise limits without a
+network or a giant body; the welfare schedule policy lives as constants in its
+own module. None has a `WB_*` variable, a `config.json` key or an
+`/admin/config` field:
 
 - two in-flight requests per account, a 20-second wait for a free account slot,
   and a one-second pacing gap between upstream calls;
@@ -430,9 +472,10 @@ and no `/admin/config` field:
   admin-session lifetime;
 - a 12-hour auto-mode credit snapshot check (failed checks retry after at most
   15 minutes), disabled in manual mode;
-- the welfare hour windows: check-in, activity and growth at 00:00 and 08:00;
-  travel, box and butler at 01:00 and 09:00; growth at 01:00; keep-alive at
-  02:00 local time.
+- the welfare schedule policy: Beijing time, the 00:05 reset guard, the 23:30
+  daily cutoff, the 5m/15m/30m/1h/2h retry backoff, the 23:00–08:00 night window
+  for night-only growth tasks, and the 15-minute token-refresh retry; daily
+  progress is stored on the account file, not in configuration.
 
 The reference project exposed most of these as knobs; this gateway treats them
 as product behaviour so the operator only decides where it listens, who may call
@@ -491,7 +534,9 @@ git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
 `enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and
-an old file without it follows `enabled`. `priority` is clamped to ±100 and is
+an old file without it follows `enabled`. The optional internal `welfare` block
+records the current Beijing day, completed routines and retry attempts; a file
+without it starts with empty progress and the upstream state fills the gap. `priority` is clamped to ±100 and is
 the primary order in manual mode; in auto mode it only breaks ties within the
 same credit urgency, and in both modes an existing conversation keeps its warm
 binding while usable.
@@ -500,7 +545,8 @@ it survives restarts, refreshes and re-logins, and only a real success or its
 expiry clears it. A refresh writes back only the credential fields it changed,
 so an operator edit made while the refresh was in flight is not overwritten.
 Re-login or re-import of an existing uid keeps the operator's switches,
-priority, restriction window, credit snapshot and welfare timestamps. A
+priority, restriction window, credit snapshot, welfare timestamps and the
+internal daily `welfare` progress block. A
 credential loaded from a differently named file is updated in place instead of
 creating a second file for the same uid.
 

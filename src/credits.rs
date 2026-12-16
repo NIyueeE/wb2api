@@ -22,7 +22,6 @@
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -215,7 +214,7 @@ pub struct Credits {
     pub packages: Vec<CreditPackage>,
     /// Unix seconds at which this snapshot was taken.
     pub updated_at: i64,
-    /// The snapshot's local timestamp, for a listing.
+    /// The snapshot's Beijing timestamp, for a listing.
     pub updated_iso: String,
     /// Whether the numbers came from the enterprise endpoint.
     #[serde(default)]
@@ -790,10 +789,7 @@ fn epoch_seconds(value: Option<&serde_json::Value>) -> Option<i64> {
 /// Turns an epoch value into the upstream's timestamp spelling.
 fn epoch_text(value: Option<&serde_json::Value>) -> Option<String> {
     let seconds = epoch_seconds(value)?;
-    Local
-        .timestamp_opt(seconds, 0)
-        .single()
-        .map(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
+    crate::clock::stamp_from_epoch(seconds)
 }
 
 /// Turns a millisecond epoch into the upstream's timestamp spelling.
@@ -810,7 +806,7 @@ fn expiry_numbers(expire_time: &str) -> (Option<f64>, bool) {
     let Some(deadline) = parse_stamp(expire_time) else {
         return (None, false);
     };
-    let now = Local::now();
+    let now = crate::clock::beijing_now();
     let seconds = deadline.signed_duration_since(now).as_seconds_f64();
     if seconds > EXPIRY_SENTINEL_DAYS * SECONDS_PER_DAY {
         return (None, false);
@@ -818,16 +814,9 @@ fn expiry_numbers(expire_time: &str) -> (Option<f64>, bool) {
     (Some(round2(seconds / SECONDS_PER_DAY)), seconds < 0.0)
 }
 
-/// Parses one of the upstream's timestamp spellings into a local instant.
-fn parse_stamp(text: &str) -> Option<chrono::DateTime<Local>> {
-    let cleaned = text.trim().replace('T', " ");
-    let cleaned = &cleaned[..cleaned.len().min(19)];
-    if cleaned.len() < 19 {
-        return None;
-    }
-    NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|at| Local.from_local_datetime(&at).single())
+/// Parses one of the upstream's timestamp spellings into Beijing time.
+fn parse_stamp(text: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    crate::clock::parse_stamp(text)
 }
 
 /// Orders the packages the way an operator reads them.
@@ -966,12 +955,9 @@ fn now_secs() -> i64 {
         .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// A local timestamp for a Unix instant.
+/// A Beijing timestamp for a Unix instant.
 fn iso_stamp(seconds: i64) -> String {
-    Local
-        .timestamp_opt(seconds, 0)
-        .single()
-        .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
+    crate::clock::stamp_from_epoch(seconds).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1023,14 +1009,8 @@ mod tests {
     fn the_deduction_deadline_wins_over_the_cycle_end() {
         // The free package's cycle end is eight years out; the deduction
         // deadline is next month.
-        let soon = Local
-            .timestamp_opt(now_secs() + 20 * 86_400, 0)
-            .single()
-            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string());
-        let far = Local
-            .timestamp_opt(now_secs() + 8 * 365 * 86_400, 0)
-            .single()
-            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string());
+        let soon = crate::clock::stamp_from_epoch(now_secs() + 20 * 86_400).unwrap_or_default();
+        let far = crate::clock::stamp_from_epoch(now_secs() + 8 * 365 * 86_400).unwrap_or_default();
         let parsed = package(&serde_json::json!({
             "PackageName": "免费包",
             "CycleEndTime": far,
@@ -1244,11 +1224,8 @@ mod tests {
         );
     }
 
-    fn local_stamp(epoch: i64) -> String {
-        Local
-            .timestamp_opt(epoch, 0)
-            .single()
-            .map_or_default(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
+    fn beijing_stamp(epoch: i64) -> String {
+        crate::clock::stamp_from_epoch(epoch).unwrap_or_default()
     }
 
     #[test]
@@ -1257,19 +1234,19 @@ mod tests {
         let expired = CreditPackage {
             name: "expired".to_owned(),
             remain: 5.0,
-            expire_time: local_stamp(now - 3600),
+            expire_time: beijing_stamp(now - 3600),
             ..CreditPackage::default()
         };
         let sooner = CreditPackage {
             name: "sooner".to_owned(),
             remain: 5.0,
-            expire_time: local_stamp(now + 3600),
+            expire_time: beijing_stamp(now + 3600),
             ..CreditPackage::default()
         };
         let later = CreditPackage {
             name: "later".to_owned(),
             remain: 5.0,
-            expire_time: local_stamp(now + 7200),
+            expire_time: beijing_stamp(now + 7200),
             ..CreditPackage::default()
         };
         let credits = Credits::from_packages(vec![expired, later, sooner], false);
@@ -1280,7 +1257,7 @@ mod tests {
             vec![CreditPackage {
                 name: "only".to_owned(),
                 remain: 5.0,
-                expire_time: local_stamp(now - 1),
+                expire_time: beijing_stamp(now - 1),
                 ..CreditPackage::default()
             }],
             false,
@@ -1309,7 +1286,7 @@ mod tests {
         account.credits = Some(Credits::from_packages(
             vec![CreditPackage {
                 remain: 5.0,
-                expire_time: local_stamp(now + 10 * 86_400),
+                expire_time: beijing_stamp(now + 10 * 86_400),
                 ..CreditPackage::default()
             }],
             false,

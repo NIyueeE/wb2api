@@ -49,6 +49,23 @@ These were settled during the 2026-12-16 hardening and live-validation work:
 
 ## Current state (2026-12-17)
 
+- **Welfare automation is now a Beijing-time due state machine with persisted
+  progress.** The scheduler wakes every minute and once at startup; it allows
+  attempts from 00:05 to 23:30 Beijing, runs only routines not yet done for the
+  current Beijing day whose backoff has elapsed, and retries failures at
+  5m/15m/30m/1h then every 2h until the cutoff. Progress (`day`, `done`,
+  per-routine `attempts`) lives in an internal `welfare` block on each account
+  file and survives restarts, token refresh and re-login; a new day resets it
+  without replaying a missed one. `black_cat` keeps the upstream 23:00–08:00
+  window: growth runs ordinary tasks by day, reports `deferred` when only that
+  night task remains, and reports `failed` when work is unfinished; the
+  `/admin/welfare` answer now lists `completed`, `deferred` and `failed`, and
+  claiming manual runs write the same progress (`claim: false` does not). Tokens
+  are refreshed at the five-minute expiry margin with a 15-minute retry instead
+  of a 02:00 keepalive hour. Credit stamps, account day checks, log display and
+  throttle times all use the fixed UTC+8 `clock`; no schedule setting was added.
+  **Tests: 476 unit + 103 router + 5 CLI.** The old hour-window machinery is
+  removed; `SchedulerSettings` no longer exists.
 - **The admin API is ready to serve as the panel-first configuration entry.**
   A bare start can sign in, change the bootstrap password, add/import accounts,
   mint/list/revoke managed API keys (`GET/POST /admin/api-keys`,
@@ -61,9 +78,9 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   listings; revoking the last one closes the API instead of reopening it.
   `GET /admin/login` lists pending device logins, `GET /admin/session` reports
   `mustChange`, `/admin/config` reports version and `apiKeys` state, and admin
-  errors use proper `400/401/404/429/500/502` statuses. **Tests: 465 unit +
-  103 router + 5 CLI.** No frontend code has been started; the design and open
-  questions are in [docs/panel.md](docs/panel.md).
+  errors use proper `400/401/404/429/500/502` statuses. Tests at the end of
+  that pass: 465 unit + 103 router + 5 CLI. No frontend code has been started;
+  the design and open questions are in [docs/panel.md](docs/panel.md).
 - **The exposed configuration was trimmed to operator policy.** The only
   operator environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
   `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,
@@ -72,9 +89,9 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   `advertised_models` as an alias). `WB_CN_CHAT_UPSTREAM` and
   `WB_CN_BILLING_UPSTREAM` remain env-only test seams. Internal pacing, slot
   waits, the 16 MiB body cap, catalogue TTL, admin session lifetime, auto
-  credit-check interval and welfare hour windows are fixed constants with no
-  env/config key and no `/admin/config` field. `/admin/config` now reports only
-  the operator settings plus account/key counts.
+  credit-check interval and the welfare schedule policy are internal constants
+  with no env/config key and no `/admin/config` field. `/admin/config` now
+  reports only the operator settings plus account/key counts.
   `/admin/pool` also reports the restriction-wave hold and accepts
   `clearRestrictionHold` to lift it. Tests at the end of that pass: 461 unit +
   98 router + 5 CLI.
@@ -108,9 +125,9 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   `WB_MAX_CONCURRENT_CHAT` semaphore, and answers family-shaped `400`/`413`.
   Responses now emits real output items in `response.completed`, supports custom
   tools, namespaces, images, replayed items and a compactable `compaction`
-  item. Welfare runs the routines each window owns, remembers successes per
-  day while retrying failures, serialises cycles, fixes activity-task expert
-  ids, catalogues the PC activity tasks and refreshes credits after earning.
+  item. Welfare serialises cycles, fixes activity-task expert ids, catalogues
+  the PC activity tasks and refreshes credits after earning; its schedule is now
+  the Beijing-time due state machine described above rather than fixed windows.
   Credits, the catalogue and account storage reject numeric-string zeroes,
   protect known-paid rates, refresh single-flight, preserve operator state, and
   keep one file per uid; admin answers are `no-store`, a wrong current password
@@ -273,9 +290,9 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   `PATCH`/`clearAffinity` toggled correctly.
 - **Only operator policy is configuration; the rest is product behaviour.** A
   personal gateway should not make its owner tune anti-bot pacing, cache TTLs,
-  slot waits, session lifetime, credit-check cadence or welfare hour windows.
-  Those are fixed internal constants (still fields on `Settings` so tests can
-  drive limits without a network or a giant body) and are absent from
+  slot waits, session lifetime, credit-check cadence or the welfare schedule
+  policy. Those are fixed internal constants or module policy (test-only seams
+  remain fields on `Settings` where useful) and are absent from
   `config.json`, `WB_*` variables and `/admin/config`. The operator keeps the
   choices that actually depend on their deployment: bind address, credentials,
   CORS origins, advertised models, the run-wide chat cap, pool mode, and
@@ -283,6 +300,20 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   accidental misconfiguration; the reference's many knobs were deliberately not
   copied. `config.json` now uses canonical lower-case keys, with
   `advertised_models` retained only as a compatibility alias for `models`.
+- **Welfare runs on due state, not a clock table.** The old 00/08, 01/09 and
+  02 hours were retry/stagger conveniences, not upstream rules; missing one
+  window lost the day. The only real clock constraints are the upstream's
+  Beijing-day reset and the 23:00–08:00 night window for `black_cat`. The
+  scheduler therefore computes per-account due state against fixed UTC+8
+  (never host-local, which a scratch image would make UTC): 00:05 reset guard,
+  23:30 cutoff, 5m/15m/30m/1h/2h backoff, and a night-window deferral that is
+  not counted as failure. Progress is persisted on the account because a
+  restart must resume, not repeat or forget; upstream state remains the final
+  truth because routines check themselves and are idempotent. A token near
+  expiry is refreshed in the same due pass with its own retry instead of a
+  fixed keepalive hour. Schedule policy stays internal: no `WB_*`, config or
+  panel field. This also fixed host-timezone drift in credit stamps, logs and
+  throttle reset display by routing them through the same Beijing clock.
 - **Panel state is the primary configuration store; env/config seed it.** The
   panel-first workflow uses `accounts/panel/settings.json` for managed API keys
   and panel-managed preferences (`models`, `pool_mode`, `welfare_enabled`).
@@ -469,7 +500,9 @@ serialised refresh with stale-token reuse; x-api-key/bearer spellings and
 auth-before-body; request-body limit and global concurrency; Responses custom
 tools, namespaces, image replay, compaction items and terminal `output`; SSE
 keepalive and idle read timeout; catalogue TTL/single-flight/known-paid guard;
-per-window welfare routines and per-day success memory; activity-task fixed
+welfare scheduling with per-day progress, retry backoff and the night-only task
+window (later redesigned from fixed hour windows to a Beijing due state machine);
+activity-task fixed
 expert ids; credit numeric-string parsing and post-welfare snapshot refresh; and
 the missing PC growth tasks. Live checks on 2026-12-17 covered `/v1/models`,
 non-streaming and streaming Chat Completions, Messages, Responses streaming,
@@ -534,6 +567,13 @@ Residual differences are listed under Open threads rather than hidden.
   questions (same-origin hosting, an explicit open-API switch, admin-key
   management, key lifecycle, password recovery) are listed there for the next
   discussion. Do not start frontend code until those are settled.
+- **The 23:00–24:00 fallback for `black_cat` is reasoned, not live-observed.**
+  The due scheduler treats 23:00–23:30 on the same Beijing day as a second
+  opening for a growth routine whose night-only work was deferred in the
+  morning. The 23:00–08:00 window itself is documented and tested; whether an
+  event reported at 23:0x counts for that same day rather than the next one
+  should be confirmed once on a live account. If it does not, drop the evening
+  fallback while keeping the 00:05–07:55 window.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
 - **Mini-program growth tasks are not implemented.** The live account exposed
@@ -836,4 +876,33 @@ upstream:
   routines were used.
 - **No frontend code was written.** The contract and discussion list are in
   [docs/panel.md](docs/panel.md) / [docs/panel.zh.md](docs/panel.zh.md).
+
+## Verification record (2026-12-17 Beijing-time due welfare scheduler)
+
+- **The local check chain is green on the due-scheduler tree.** Tests: **476
+  unit + 103 router + 5 CLI**, all passing, with the same strict fmt/docs/
+  machete/clippy/audit/deny chain.
+- **The unit suite covers the new schedule contract without a network.**
+  `clock` tests prove UTC 16:30 maps to Beijing 00:30 next day and upstream
+  stamps round-trip through the fixed `+08:00` offset; `welfare::schedule`
+  tests pin the 00:05/23:30 attempt window, 23:00–08:00 night window, next
+  opening at 23:00 or the 00:05 guard, the 5m/15m/30m/1h/2h backoff progression,
+  per-routine due/backoff/night-deferral state and day reset; scheduler tests
+  cover a midday due account and token-refresh retry suppression; account/store
+  tests prove the internal `welfare` block round-trips, defaults empty on old
+  files and survives a re-login/upsert.
+- **A live stub run proved the scheduler actually fires, persists and backs
+  off under a UTC host timezone.** With `TZ=UTC`, a temporary account whose
+  `WB_CN_CHAT_UPSTREAM` / `WB_CN_BILLING_UPSTREAM` pointed at a local stub
+  returning 401, and `WB_POOL_MODE=manual`, startup logged the Beijing-time due
+  schedule and ran the initial due pass. The account file recorded
+  `welfare.day = 2026-12-17` (Beijing date) while the UTC log wall clock was
+  still `2026-12-16T23:07`; the stub saw 10 requests; `butler` was stored in
+  `done`; the other five routines stored `failures: 1` with `nextAt = lastAt +
+  300`. Restarting the same directory inside that five-minute backoff made
+  **zero** additional stub requests and left the progress unchanged.
+- **No real account, model or welfare call was used in this validation.** The
+  temporary account, stub and logs were removed; the servers were stopped. The
+  23:00–24:00 `black_cat` fallback remains a reasoned policy (see Open threads),
+  not a live-observed upstream fact.
 

@@ -8,12 +8,16 @@
 
 pub mod events;
 pub mod routines;
+pub mod schedule;
 pub mod tasks;
+
+pub use schedule::{WelfareAttempt, WelfareProgress};
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::account::Account;
+use crate::clock;
 use crate::error::Result;
 use crate::http::HttpClient;
 use crate::welfare::routines::{ActivityReport, BuddyBox, CatTravel, Checkin, StreakButler};
@@ -43,9 +47,13 @@ pub struct WelfareReport {
     pub earned_credit: u32,
     /// Whether every routine that had work to do succeeded.
     pub ok: bool,
-    /// The routines that completed, so the scheduler can skip only those on a
-    /// later window of the same day.
+    /// The routines that finished all their work for this cycle.
     pub completed: Vec<Routine>,
+    /// The routines whose remaining work is only possible in a later allowed
+    /// window, such as the night-only growth task.
+    pub deferred: Vec<Routine>,
+    /// The routines that failed or left work unfinished and should be retried.
+    pub failed: Vec<Routine>,
 }
 
 /// One routine of the welfare cycle.
@@ -154,6 +162,10 @@ pub struct WelfareOutcome {
     pub ok: bool,
     /// The routines that completed in this cycle.
     pub completed: Vec<Routine>,
+    /// Routines whose remaining work waits for a later allowed window.
+    pub deferred: Vec<Routine>,
+    /// Routines that failed or left work unfinished.
+    pub failed: Vec<Routine>,
     /// The credits that landed.
     pub earned_credit: u32,
     /// One line per routine, in the order they ran.
@@ -181,11 +193,17 @@ pub async fn run_account(
             uid,
             ok: true,
             completed: plan.routines.clone(),
+            deferred: Vec::new(),
+            failed: Vec::new(),
             earned_credit: 0,
             logs: vec!["该账号没有个人成长/福利体系（企业号或 API Key），跳过".to_owned()],
             error: None,
         };
     }
+    // The day is fixed when the attempt starts: a cycle that crosses midnight
+    // still records its work against the day it was due for, and the next tick
+    // sees the new Beijing date and starts fresh.
+    let started_day = clock::beijing_today();
     match runner.run(&mut account, plan).await {
         Ok(report) => {
             // Welfare is the main source of new credits, so a cycle that earned
@@ -217,6 +235,16 @@ pub async fn run_account(
                 if fetch_credits {
                     stored.copy_refreshed_state(&account);
                 }
+                if plan.claim {
+                    schedule::record_progress(
+                        &mut stored.welfare,
+                        &started_day,
+                        &clock::beijing_now(),
+                        &report.completed,
+                        &report.deferred,
+                        &report.failed,
+                    );
+                }
             }) {
                 tracing::warn!("cannot persist the welfare state of {uid}: {err}");
             }
@@ -232,10 +260,13 @@ pub async fn run_account(
                     tracing::info!("[{uid}] {line}");
                 }
             }
+            let ok = report.failed.is_empty();
             WelfareOutcome {
                 uid,
-                ok: report.ok,
+                ok,
                 completed: report.completed,
+                deferred: report.deferred,
+                failed: report.failed,
                 earned_credit: report.earned_credit,
                 logs: report.logs,
                 error: None,
@@ -247,12 +278,47 @@ pub async fn run_account(
                 uid,
                 ok: false,
                 completed: Vec::new(),
+                deferred: Vec::new(),
+                failed: plan.routines.clone(),
                 earned_credit: 0,
                 logs: Vec::new(),
                 error: Some(err.to_string()),
             }
         }
     }
+}
+
+/// What one routine produced in this cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutineStatus {
+    /// Finished all work it can do today.
+    Completed,
+    /// Remaining work is only possible in a later allowed window.
+    Deferred,
+    /// Failed or left work unfinished; retry with backoff.
+    Failed,
+}
+
+impl RoutineStatus {
+    /// Maps the routines' historical `ok` flag onto a status.
+    fn from_ok(ok: bool) -> Self {
+        if ok { Self::Completed } else { Self::Failed }
+    }
+}
+
+/// What one growth task produced.
+///
+/// Ordered by severity so aggregating a task list is a `max`: an incomplete
+/// task outranks a deferred night task, and both outrank a task that is done
+/// or permanently skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TaskState {
+    /// Claimed, skipped permanently, or not claimable by design.
+    Done,
+    /// Only a night-window task remains.
+    Deferred,
+    /// Work failed or progress did not land; retry later.
+    Incomplete,
 }
 
 /// Runs the welfare cycle for one account.
@@ -310,7 +376,7 @@ impl WelfareRunner {
             .push(format!("开始为账号 {label} 运行福利自动化..."));
 
         for routine in &plan.routines {
-            let ok = match routine {
+            let status = match routine {
                 Routine::Checkin => self.checkin(account, &mut report).await,
                 Routine::Activity => self.activity(account, &mut report).await,
                 Routine::Growth => self.growth(account, plan.claim, &mut report).await,
@@ -318,10 +384,13 @@ impl WelfareRunner {
                 Routine::Box => self.buddy_box(account, &mut report).await,
                 Routine::Butler => self.butler(account, &mut report).await,
             };
-            if ok {
-                report.completed.push(*routine);
-            } else {
-                report.ok = false;
+            match status {
+                RoutineStatus::Completed => report.completed.push(*routine),
+                RoutineStatus::Deferred => report.deferred.push(*routine),
+                RoutineStatus::Failed => {
+                    report.failed.push(*routine);
+                    report.ok = false;
+                }
             }
         }
 
@@ -329,102 +398,111 @@ impl WelfareRunner {
     }
 
     /// The daily check-in.
-    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
+    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
         let checkin = Checkin::new(self.client.clone());
-        let ok = match checkin.run(account).await {
+        let status = match checkin.run(account).await {
             Ok(outcome) => {
                 report.logs.push(outcome.message);
-                outcome.ok
+                RoutineStatus::from_ok(outcome.ok)
             }
             Err(err) => {
                 report.logs.push(format!("! 签到失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         };
         self.pause().await;
-        ok
+        status
     }
 
     /// The activity report, when the account is due for one.
-    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
+    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
         if !account.can_report_activity() {
-            return true;
+            return RoutineStatus::Completed;
         }
         let activity = ActivityReport::new(self.client.clone());
-        let ok = match activity.run(account, &self.growth).await {
+        let status = match activity.run(account, &self.growth).await {
             Ok(outcome) => {
                 report.logs.push(outcome.message);
-                outcome.ok
+                RoutineStatus::from_ok(outcome.ok)
             }
             Err(err) => {
                 report.logs.push(format!("! 活跃上报失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         };
         self.pause().await;
-        ok
+        status
     }
 
     /// The growth tasks: accept, light, claim.
-    async fn growth(&self, account: &mut Account, claim: bool, report: &mut WelfareReport) -> bool {
+    async fn growth(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         match self.growth_tasks(account, claim, report).await {
-            Ok(earned) => {
+            Ok((earned, state)) => {
                 report.earned_credit += earned;
-                true
+                match state {
+                    TaskState::Done => RoutineStatus::Completed,
+                    TaskState::Deferred => RoutineStatus::Deferred,
+                    TaskState::Incomplete => RoutineStatus::Failed,
+                }
             }
             Err(err) => {
                 report.logs.push(format!("! 成长任务失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         }
     }
 
     /// The cat travel.
-    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
+    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
         let travel = CatTravel::new(self.client.clone());
-        let ok = match travel.run(account).await {
+        let status = match travel.run(account).await {
             Ok(outcome) => {
                 report.logs.push(format!("猫猫日常: {}", outcome.message));
                 report.earned_credit += outcome.credit;
-                outcome.ok
+                RoutineStatus::from_ok(outcome.ok)
             }
             Err(err) => {
                 report.logs.push(format!("! 猫猫旅行失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         };
         self.pause().await;
-        ok
+        status
     }
 
     /// The buddy blind boxes.
-    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
+    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
         let box_routine = BuddyBox::new(self.client.clone());
-        let ok = match box_routine.run(account).await {
+        let status = match box_routine.run(account).await {
             Ok(outcome) => {
                 report.logs.push(format!("Buddy 盲盒: {}", outcome.message));
-                outcome.ok
+                RoutineStatus::from_ok(outcome.ok)
             }
             Err(err) => {
                 report.logs.push(format!("! Buddy 盲盒失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         };
         self.pause().await;
-        ok
+        status
     }
 
     /// The streak butler.
-    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
+    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
         let butler = StreakButler::new(self.client.clone());
         match butler.run(account).await {
             Ok(outcome) => {
                 report.logs.push(format!("连登管家: {}", outcome.message));
-                outcome.ok
+                RoutineStatus::from_ok(outcome.ok)
             }
             Err(err) => {
                 report.logs.push(format!("! 连登管家失败: {err}"));
-                false
+                RoutineStatus::Failed
             }
         }
     }
@@ -435,20 +513,23 @@ impl WelfareRunner {
         account: &mut Account,
         claim: bool,
         report: &mut WelfareReport,
-    ) -> Result<u32> {
+    ) -> Result<(u32, TaskState)> {
         let tasks = self.growth.tasks(account).await?;
         if tasks.is_empty() {
             report
                 .logs
                 .push("未能获取到任务清单，请检查网络或账号状态".to_owned());
-            return Ok(0);
+            return Ok((0, TaskState::Incomplete));
         }
         let mut earned = 0;
+        let mut state = TaskState::Done;
 
         // The `auto` tasks need no acceptance and gate everything else, so they
         // go first.
         for task in tasks.iter().filter(|task| task.task_type == "auto") {
-            earned += self.progress_one(account, task, claim, report).await;
+            let (credit, task_state) = self.progress_one(account, task, claim, report).await;
+            earned += credit;
+            state = state.max(task_state);
         }
 
         // Accept everything that is still unaccepted.
@@ -486,11 +567,14 @@ impl WelfareRunner {
             report
                 .logs
                 .push(format!("! 仍有 {pending} 个任务未接取，本轮跳过这些任务"));
+            state = state.max(TaskState::Incomplete);
         }
         for task in tasks.iter().filter(|task| task.task_type != "auto") {
-            earned += self.progress_one(account, task, claim, report).await;
+            let (credit, task_state) = self.progress_one(account, task, claim, report).await;
+            earned += credit;
+            state = state.max(task_state);
         }
-        Ok(earned)
+        Ok((earned, state))
     }
 
     /// Lights one task and claims its reward when it is ready.
@@ -500,29 +584,29 @@ impl WelfareRunner {
         task: &GrowthTask,
         claim: bool,
         report: &mut WelfareReport,
-    ) -> u32 {
+    ) -> (u32, TaskState) {
         let Some(spec) = crate::welfare::tasks::spec_for(&task.code) else {
             report
                 .logs
                 .push(format!("⏭ 未识别的成长任务 [{}]，跳过", task.code));
-            return 0;
+            return (0, TaskState::Done);
         };
         if !spec.unforgeable_reason.is_empty() {
             report.logs.push(format!(
                 "⏭ 任务 [{}] 需真实操作完成: {}, 跳过",
                 spec.name, spec.unforgeable_reason
             ));
-            return 0;
+            return (0, TaskState::Done);
         }
         if task.status == "claimed" {
-            return 0;
+            return (0, TaskState::Done);
         }
         if task.current >= task.target || task.status == "completed" {
             if !claim {
                 report
                     .logs
                     .push(format!("⏸ 任务 [{}] 已达成，等待手动领取", spec.name));
-                return 0;
+                return (0, TaskState::Done);
             }
             return self.claim(account, task, report).await;
         }
@@ -535,7 +619,7 @@ impl WelfareRunner {
                 "⏭ 任务 [{}] 需真实操作完成: {} (深链 {})，跳过事件伪造",
                 spec.name, deep_link, task.jump_url
             ));
-            return 0;
+            return (0, TaskState::Done);
         }
         if crate::welfare::tasks::NIGHT_TASK_CODES.contains(&task.code.as_str())
             && !in_night_window()
@@ -544,13 +628,13 @@ impl WelfareRunner {
                 "🌙 任务 [{}] 仅 23:00-08:00 上报计数，当前不在窗口，跳过",
                 spec.name
             ));
-            return 0;
+            return (0, TaskState::Deferred);
         }
         if task.status == "not_accepted" && task.task_type != "auto" {
             report
                 .logs
                 .push(format!("⏭ 任务 [{}] 仍未接取，跳过", spec.name));
-            return 0;
+            return (0, TaskState::Incomplete);
         }
 
         let need = (task.target - task.current).max(1);
@@ -587,13 +671,13 @@ impl WelfareRunner {
                 "? 任务 [{}] 已上报但进度 {landed}/{} 未达成，领奖顺延",
                 spec.name, task.target
             ));
-            return 0;
+            return (0, TaskState::Incomplete);
         }
         if !claim {
             report
                 .logs
                 .push(format!("⏸ 任务 [{}] 已点亮，等待手动领取", spec.name));
-            return 0;
+            return (0, TaskState::Done);
         }
         self.claim(account, task, report).await
     }
@@ -604,7 +688,7 @@ impl WelfareRunner {
         account: &mut Account,
         task: &GrowthTask,
         report: &mut WelfareReport,
-    ) -> u32 {
+    ) -> (u32, TaskState) {
         let name = crate::welfare::tasks::spec_for(&task.code)
             .map_or_else(|| task.code.clone(), |spec| spec.name.to_owned());
         match self.growth.claim(account, &task.code).await {
@@ -613,17 +697,17 @@ impl WelfareRunner {
                     "✓ 任务 [{name}] 领奖成功: +{} 积分",
                     outcome.credit
                 ));
-                outcome.credit
+                (outcome.credit, TaskState::Done)
             }
             Ok(outcome) => {
                 report
                     .logs
                     .push(format!("! 任务 [{name}] 领奖失败: {}", outcome.message));
-                0
+                (0, TaskState::Incomplete)
             }
             Err(err) => {
                 report.logs.push(format!("! 任务 [{name}] 领奖失败: {err}"));
-                0
+                (0, TaskState::Incomplete)
             }
         }
     }
@@ -714,12 +798,10 @@ fn kind_for(code: &str) -> TaskKind {
     crate::welfare::tasks::spec_for(code).map_or(TaskKind::Chat, |spec| spec.kind)
 }
 
-/// Whether the local hour is inside the 23:00–08:00 window.
+/// Whether the current Beijing hour is inside the 23:00–08:00 window.
 #[must_use]
 pub fn in_night_window() -> bool {
-    let hour = chrono::Local::now().format("%H").to_string();
-    let hour: u32 = hour.parse().unwrap_or(12);
-    !(8..23).contains(&hour)
+    schedule::in_night_window_at(&clock::beijing_now())
 }
 
 /// Re-exported so the scheduler can name the report type.
@@ -734,8 +816,8 @@ mod tests {
 
     #[test]
     fn the_night_window_covers_the_small_hours() {
-        // The window is 23:00–08:00 local; the assertion only pins the boundary
-        // arithmetic, because the current hour depends on when the test runs.
+        // The window is 23:00–08:00 Beijing; schedule tests pin the exact clock
+        // boundaries, while this keeps the historical arithmetic honest.
         for hour in [23u32, 0, 7] {
             assert!(!(8..23).contains(&hour), "{hour} must be inside the window");
         }

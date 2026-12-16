@@ -18,36 +18,6 @@ use std::time::Duration;
 
 use crate::pool::PoolMode;
 
-/// The background welfare loop's fixed hour windows.
-///
-/// Each field lists the local hours (0–23) at which the matching routine may
-/// run. These are internal defaults, not operator configuration: the operator
-/// pauses the routines with `WB_WELFARE_ENABLED=false`, lets auto mode's credit
-/// sweep follow `WB_POOL_MODE`, or triggers a cycle by hand with
-/// `POST /admin/welfare`.
-#[derive(Debug, Clone)]
-pub struct SchedulerSettings {
-    /// Hours at which the daily check-in and activity report may run.
-    pub checkin_hours: Vec<u32>,
-    /// Hours at which the cat travel and buddy box may run.
-    pub travel_hours: Vec<u32>,
-    /// Hours at which token keep-alive may run.
-    pub keepalive_hours: Vec<u32>,
-    /// Hours at which the night-owl growth task may run.
-    pub cat_hours: Vec<u32>,
-}
-
-impl Default for SchedulerSettings {
-    fn default() -> Self {
-        Self {
-            checkin_hours: vec![0, 8],
-            travel_hours: vec![1, 9],
-            keepalive_hours: vec![2],
-            cat_hours: vec![1],
-        }
-    }
-}
-
 /// Everything the gateway needs to run.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -93,8 +63,6 @@ pub struct Settings {
     /// written with [`Settings::set_welfare_enabled`]. Public only because
     /// `Settings` uses struct-update construction in tests; use the methods.
     pub welfare_switch: Arc<AtomicBool>,
-    /// Internal: the fixed hour windows of the welfare loop.
-    pub scheduler: SchedulerSettings,
 }
 
 impl Default for Settings {
@@ -116,7 +84,6 @@ impl Default for Settings {
             credits_refresh: Duration::from_hours(12),
             session_ttl: crate::session::DEFAULT_SESSION_TTL,
             welfare_switch: Arc::new(AtomicBool::new(true)),
-            scheduler: SchedulerSettings::default(),
         }
     }
 }
@@ -425,10 +392,6 @@ mod tests {
             ("session_ttl_secs", serde_json::json!(1)),
             ("welfare_gap_secs", serde_json::json!(0.0)),
             ("credits_refresh_secs", serde_json::json!(1)),
-            ("checkin_hours", serde_json::json!([3])),
-            ("travel_hours", serde_json::json!([3])),
-            ("keepalive_hours", serde_json::json!([3])),
-            ("cat_hours", serde_json::json!([3])),
         ] {
             settings.set(key, &value);
         }
@@ -437,19 +400,6 @@ mod tests {
         assert_eq!(settings.session_ttl, before.session_ttl);
         assert_eq!(settings.welfare_gap, before.welfare_gap);
         assert_eq!(settings.credits_refresh, before.credits_refresh);
-        assert_eq!(
-            settings.scheduler.checkin_hours,
-            before.scheduler.checkin_hours
-        );
-        assert_eq!(
-            settings.scheduler.travel_hours,
-            before.scheduler.travel_hours
-        );
-        assert_eq!(
-            settings.scheduler.keepalive_hours,
-            before.scheduler.keepalive_hours
-        );
-        assert_eq!(settings.scheduler.cat_hours, before.scheduler.cat_hours);
     }
 
     #[test]

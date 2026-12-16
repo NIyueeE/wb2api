@@ -165,6 +165,7 @@ impl AccountStore {
             stored.added_at = existing.added_at;
             stored.last_checkin = existing.last_checkin;
             stored.last_activity_report = existing.last_activity_report;
+            stored.welfare = existing.welfare;
             if stored.credits.is_none() {
                 stored.credits = existing.credits;
             }
@@ -424,6 +425,8 @@ mod tests {
                 stored.priority = 7;
                 stored.restricted_until = 4_000_000_000.0;
                 stored.last_checkin = "2026-01-01".to_owned();
+                stored.welfare.day = "2026-12-17".to_owned();
+                stored.welfare.done.push("checkin".to_owned());
             })
             .unwrap_or_else(|e| panic!("{e}"));
         let mut fresh = account("a1");
@@ -439,6 +442,15 @@ mod tests {
             "a fresh login must not erase an upstream restriction"
         );
         assert_eq!(stored.map(|a| a.last_checkin.as_str()), Some("2026-01-01"));
+        assert_eq!(
+            stored.map(|a| a.welfare.day.as_str()),
+            Some("2026-12-17"),
+            "a fresh login must not erase the day's welfare progress"
+        );
+        assert!(
+            stored.is_some_and(|a| a.welfare.done.iter().any(|name| name == "checkin")),
+            "welfare successes must survive a re-login"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
