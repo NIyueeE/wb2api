@@ -397,7 +397,6 @@ mod tests {
         assert_eq!(get("Origin"), Some("https://www.codebuddy.cn"));
         assert_eq!(get("Authorization"), Some("Bearer tok"));
         assert_eq!(get("X-Requested-With"), Some("XMLHttpRequest"));
-        assert_eq!(auth_headers(Realm::Intl, None).len(), 6);
     }
 
     #[test]

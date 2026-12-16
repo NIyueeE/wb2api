@@ -11,7 +11,7 @@
 //! | [`config`] | runtime settings, resolved from the environment |
 //! | [`credits`] | the credit balance, its packages and their expiry |
 //! | [`error`] | the error type and its client-facing mappings |
-//! | [`realm`] | the two upstream regions and their endpoints |
+//! | [`realm`] | the China upstream endpoints and their pinnable bases |
 //! | [`identity`] | outbound client identities (desktop / `VSCode` / `CLI`) |
 //! | [`account`] | the credential model, JWT claims, outbound headers |
 //! | [`store`] | the on-disk account store |
@@ -34,8 +34,9 @@
 //! - [`upstream::ChatChannel`] is the only seam an additional upstream exit
 //!   (another vendor, another protocol) has to implement; the API layer never
 //!   names a concrete channel.
-//! - [`realm::Realm`] and [`identity::Product`] are closed enums backed by data
-//!   tables, so a new region or identity is one table row plus one match arm.
+//! - [`identity::Product`] is a closed enum backed by a data table, so another
+//!   China `WorkBuddy` client identity is one table row plus one match arm. The
+//!   region itself is intentionally fixed to China.
 //! - [`welfare::tasks`] keeps a declarative task catalogue; a new growth task is
 //!   a row, and [`welfare::events`] maps its kind onto an event payload.
 //! - [`api::admin`] is where an operator's actions live. They are routes rather

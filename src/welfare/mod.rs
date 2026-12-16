@@ -15,7 +15,6 @@ use std::time::Duration;
 use crate::account::Account;
 use crate::error::Result;
 use crate::http::HttpClient;
-use crate::realm::Realm;
 use crate::welfare::routines::{ActivityReport, BuddyBox, CatTravel, Checkin, StreakButler};
 use crate::welfare::tasks::{GrowthClient, GrowthTask, TaskKind};
 
@@ -258,13 +257,6 @@ impl WelfareRunner {
         report
             .logs
             .push(format!("开始为账号 {label} 运行福利自动化..."));
-
-        if account.realm_enum() != Realm::Cn {
-            report
-                .logs
-                .push("国际版账号不适用国内成长任务中心".to_owned());
-            return Ok(report);
-        }
 
         for routine in &plan.routines {
             match routine {
@@ -613,23 +605,6 @@ mod tests {
                     .any(|(known, _)| known == code)
             );
         }
-    }
-
-    #[tokio::test]
-    async fn an_international_account_is_skipped() {
-        let Ok(client) = HttpClient::new() else {
-            return;
-        };
-        let runner = WelfareRunner::with_gap(client, Duration::ZERO);
-        let mut account = Account::from_json(&serde_json::json!({
-            "uid": "u1", "realm": "intl", "accessToken": "t",
-        }));
-        let report = match runner.run(&mut account, &WelfarePlan::full(true)).await {
-            Ok(report) => report,
-            Err(err) => panic!("{err}"),
-        };
-        assert!(report.logs.iter().any(|line| line.contains("国际版")));
-        assert_eq!(report.earned_credit, 0);
     }
 
     #[test]

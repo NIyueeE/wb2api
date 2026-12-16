@@ -648,28 +648,25 @@ fn admits(allow: &[String], id: &str) -> bool {
 /// live fetch always wins, and the upstream adds and retires models without
 /// notice, so the date it was taken is the date it should be refreshed from.
 #[must_use]
-pub fn bundled(realm: Realm) -> Vec<ModelEntry> {
-    match realm {
-        Realm::Intl => Vec::new(),
-        Realm::Cn => BUNDLED_CN
-            .iter()
-            .map(|row| ModelEntry {
-                id: row.id.to_owned(),
-                name: row.name.to_owned(),
-                description: String::new(),
-                vision: row.vision,
-                tool_calls: row.tool_calls,
-                reasoning: row.reasoning,
-                context_length: Some(row.context_length),
-                max_output_tokens: Some(row.max_output_tokens),
-                // The rate travels with the snapshot: a cold start that can name
-                // its models but not price them is a poor substitute for one that
-                // can do both. A row whose catalogue entry published no rate
-                // reports none, which is not the same as free.
-                credits: CreditRate::parse(row.credits),
-            })
-            .collect(),
-    }
+pub fn bundled(_realm: Realm) -> Vec<ModelEntry> {
+    BUNDLED_CN
+        .iter()
+        .map(|row| ModelEntry {
+            id: row.id.to_owned(),
+            name: row.name.to_owned(),
+            description: String::new(),
+            vision: row.vision,
+            tool_calls: row.tool_calls,
+            reasoning: row.reasoning,
+            context_length: Some(row.context_length),
+            max_output_tokens: Some(row.max_output_tokens),
+            // The rate travels with the snapshot: a cold start that can name
+            // its models but not price them is a poor substitute for one that
+            // can do both. A row whose catalogue entry published no rate
+            // reports none, which is not the same as free.
+            credits: CreditRate::parse(row.credits),
+        })
+        .collect()
 }
 
 /// One row of the bundled snapshot.
@@ -1250,10 +1247,6 @@ mod tests {
                 .iter()
                 .any(|entry| entry.id == "deepseek-v4.1-flash"),
             "the ids are the ones the live catalogue returns"
-        );
-        assert!(
-            bundled(Realm::Intl).is_empty(),
-            "the international snapshot is not bundled"
         );
     }
 

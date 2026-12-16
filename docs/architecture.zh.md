@@ -35,7 +35,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 |------|------|
 | `config` | 设置：环境变量优先，可选 `config.json` |
 | `error` | 错误类型及其 OpenAI / Anthropic 错误体映射 |
-| `realm` | 两个区域及其端点，含可固定的国内版 base |
+| `realm` | 国内上游端点及其可固定的 base |
 | `identity` | 桌面端 / VSCode / CLI 三套出站头族 |
 | `account` | 凭证模型、JWT 声明读取、出站头集 |
 | `store` | `accounts/` 下每个账号一个 JSON 文件 |
@@ -245,9 +245,9 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 }
 ```
 
-`realm` 取 `cn` 或 `intl`；`product` 取 `workbuddy`、`vscode` 或 `cli`。解析不了
-的文件只会带着警告被跳过，不会让网关起不来；目录本身已被 git 忽略。
-`expiresAt` 按 Unix 秒存储；登录和刷新应答给的是毫秒，入库时会换算。
+`realm` 固定为 `cn`，其他值都会归一到它；`product` 取 `workbuddy`、`vscode`
+或 `cli`。解析不了的文件只会带着警告被跳过，不会让网关起不来；目录本身已被 git
+忽略。`expiresAt` 按 Unix 秒存储；登录和刷新应答给的是毫秒，入库时会换算。
 
 ## 失败策略
 

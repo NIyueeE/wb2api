@@ -302,9 +302,7 @@ impl Account {
             headers.push(("X-Enterprise-Id".to_owned(), self.enterprise_id.clone()));
             headers.push(("X-Tenant-Id".to_owned(), self.enterprise_id.clone()));
         }
-        if realm == Realm::Cn {
-            headers.push(("X-Product".to_owned(), "SaaS".to_owned()));
-        }
+        headers.push(("X-Product".to_owned(), "SaaS".to_owned()));
         if !self.device_token.is_empty() {
             headers.push(("X-Device-Token".to_owned(), self.device_token.clone()));
         }
@@ -322,7 +320,7 @@ impl Account {
     /// Whether the daily check-in has not run today.
     #[must_use]
     pub fn can_checkin(&self) -> bool {
-        self.realm_enum().has_checkin() && !Self::today(&self.last_checkin)
+        !Self::today(&self.last_checkin)
     }
 
     /// Whether the activity report has not run today.
@@ -532,7 +530,7 @@ mod tests {
     fn a_missing_token_yields_an_empty_account() {
         let restored = Account::from_json(&serde_json::json!({"nonsense": true}));
         assert_eq!(restored.uid, "");
-        assert_eq!(restored.realm, "intl");
+        assert_eq!(restored.realm, "cn");
     }
 
     #[test]
@@ -642,13 +640,14 @@ mod tests {
     }
 
     #[test]
-    fn checkin_depends_on_the_realm() {
+    fn an_unknown_realm_is_normalised_to_china() {
         let cn = account();
         assert!(cn.can_checkin());
         let intl = Account::from_json(&serde_json::json!({
             "uid": "u4", "realm": "intl", "accessToken": "t",
         }));
-        assert!(!intl.can_checkin());
+        assert_eq!(intl.realm, "cn");
+        assert!(intl.can_checkin());
     }
 
     #[test]

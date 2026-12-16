@@ -8,7 +8,7 @@
 | `src/lib.rs` | crate 根：模块清单、再导出、扩展点说明 |
 | `src/config.rs` | 环境变量优先的设置，可选 `config.json` |
 | `src/error.rs` | 错误类型及其 OpenAI / Anthropic 映射 |
-| `src/realm.rs` | 两个区域、它们的端点，以及可固定的国内版 base |
+| `src/realm.rs` | 国内上游端点，以及可固定的 base |
 | `src/identity.rs` | 桌面端 / VSCode / CLI 三套出站头族 |
 | `src/account.rs` | 凭证模型、JWT 声明、出站头集 |
 | `src/store.rs` | `accounts/` 下每个账号一个 JSON 文件 |

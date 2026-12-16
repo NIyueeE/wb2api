@@ -29,6 +29,9 @@ something the next session needs to know.
   per account per day, millisecond `expiresAt` values normalize to seconds, and
   an account whose own quota window is full is skipped before leasing. The
   clippy regression introduced after the previous verification record is fixed.
+- **The project is China-only.** International region branches, endpoints and
+  tests are removed; a credential's `realm` is normalised to `cn`. All six
+  feature groups target workbuddy.cn, not a multi-region or multi-provider hub.
 - **All three target features are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
@@ -72,9 +75,9 @@ something the next session needs to know.
 - **The on-disk credential shape is camelCase**, matching what the official
   desktop client and the reference implementation write, so an exported
   credential drops straight into `accounts/`.
-- **The China billing host is not overridable.** `WB_CN_CHAT_UPSTREAM` moves the
-  conversation host only, exactly as the reference's variable does. The check-in
-  still goes to `www.codebuddy.cn`.
+- **The China hosts are overridable.** `WB_CN_CHAT_UPSTREAM` moves the
+  conversation host and `WB_CN_BILLING_UPSTREAM` moves the billing host, which
+  lets a local stub cover both conversation and welfare traffic.
 - **A `401` refreshes once before rotating away.** An expired access token is not
   a dead credential, so the same account is retried after a refresh; only a
   failed refresh marks it dead.
@@ -292,13 +295,6 @@ something the next session needs to know.
 
 ## Open threads
 
-- **The `intl` welfare path is minimal.** The daily active-session routine the
-  reference runs for international accounts is not implemented; only the shared
-  growth endpoints work there.
-- **The API routes always dispatch the default China realm.** `ChatRequest.realm`
-  is not set by the public endpoints and the catalogue routes use
-  `Realm::default()`, so an international account is not routable through
-  `/v1/*` yet. The international catalog also has no bundled cold-start snapshot.
 - **Static API keys (`ck_` / `pt_`) are recognised but not usable.** The
   identity headers send `X-API-Key` when the token has that prefix, but there is
   no import path for one and the credits endpoints are not wired.
@@ -410,7 +406,7 @@ The three features were each driven end to end against a local stub upstream:
 - **The local checks are green on the current tree.** `just check` ran the
   pre-commit and pre-push chains: `cargo fmt`, secret scan, docs gate, `cargo
   machete`, strict clippy, `cargo audit`, `cargo deny check` and the test suite.
-  Tests: **362 unit + 85 router + 5 CLI**, all passing.
+  Tests: **356 unit + 85 router + 5 CLI**, all passing.
 - **The WorkBuddy hardening pass borrowed from
   `hawklithm/workbuddy2api`** (cloned under the git-ignored `reference/`):
   merged browser/CLI chat headers, response-header-only timeout, in-stream

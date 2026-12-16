@@ -70,31 +70,7 @@ pub struct Endpoint {
 /// The endpoint table. The China desktop and `CLI` identities ride
 /// `copilot.tencent.com`; the `VSCode` identity rides `www.workbuddy.cn` because
 /// that is where the extension points.
-const ENDPOINTS: [(Realm, Product, Endpoint); 6] = [
-    (
-        Realm::Intl,
-        Product::Desktop,
-        Endpoint {
-            chat: "https://www.workbuddy.ai",
-            domain: "www.workbuddy.ai",
-        },
-    ),
-    (
-        Realm::Intl,
-        Product::Vscode,
-        Endpoint {
-            chat: "https://www.workbuddy.ai",
-            domain: "www.workbuddy.ai",
-        },
-    ),
-    (
-        Realm::Intl,
-        Product::Cli,
-        Endpoint {
-            chat: "https://www.workbuddy.ai",
-            domain: "www.workbuddy.ai",
-        },
-    ),
+const ENDPOINTS: [(Realm, Product, Endpoint); 3] = [
     (
         Realm::Cn,
         Product::Desktop,
@@ -137,8 +113,8 @@ pub fn endpoint_for(realm: Realm, product: Product) -> Endpoint {
         });
     let mut endpoint = found.map_or(
         Endpoint {
-            chat: "https://www.workbuddy.ai",
-            domain: "www.workbuddy.ai",
+            chat: "https://copilot.tencent.com",
+            domain: "copilot.tencent.com",
         },
         |(_, _, e)| *e,
     );
@@ -151,10 +127,8 @@ pub fn endpoint_for(realm: Realm, product: Product) -> Endpoint {
 /// The desktop client version for one region.
 #[must_use]
 pub fn desktop_version(realm: Realm) -> &'static str {
-    match realm {
-        Realm::Cn => "5.8.3",
-        Realm::Intl => "5.9.4",
-    }
+    let _ = realm;
+    "5.8.3"
 }
 
 /// The desktop client user agent for one region.
@@ -164,10 +138,7 @@ pub fn desktop_version(realm: Realm) -> &'static str {
 #[must_use]
 pub fn desktop_ua(realm: Realm) -> String {
     let version = desktop_version(realm);
-    match realm {
-        Realm::Cn => format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.161.0"),
-        Realm::Intl => format!("WorkBuddy/{version} workbuddy-ai/{version} CLI/2.165.0"),
-    }
+    format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.161.0")
 }
 
 /// The `VSCode` extension version.
@@ -448,11 +419,6 @@ fn vscode_headers(
         writer.set("monitor_promptPrepareStartTime", now.clone());
         writer.set("monitor_httpSendTime", now);
     }
-    // Only the international endpoint sends `X-Private-Data`; the China
-    // endpoint does not, and the extension omits it there.
-    if request.realm != Realm::Cn {
-        writer.set("X-Private-Data", "true".to_owned());
-    }
     writer.set_all(vscode_trace_headers());
     *out = writer.into_vec();
 }
@@ -633,9 +599,7 @@ mod tests {
         for product in Product::ALL {
             assert_eq!(Product::parse(product.as_str()), product);
         }
-        for realm in Realm::ALL {
-            assert_eq!(Realm::parse(realm.as_str()), realm);
-        }
+        assert_eq!(Realm::parse(Realm::Cn.as_str()), Realm::Cn);
     }
 
     #[test]
@@ -649,8 +613,8 @@ mod tests {
             "copilot.tencent.com"
         );
         assert_eq!(
-            endpoint_for(Realm::Intl, Product::Cli).chat,
-            "https://www.workbuddy.ai"
+            endpoint_for(Realm::Cn, Product::Cli).chat,
+            "https://copilot.tencent.com"
         );
     }
 
@@ -732,14 +696,12 @@ mod tests {
     }
 
     #[test]
-    fn vscode_sends_private_data_on_intl_and_the_model_id_when_known() {
+    fn vscode_sends_the_model_id_when_known() {
         let request = IdentityRequest {
-            realm: Realm::Intl,
             model: "deepseek-v4-flash",
             ..base_request(Product::Vscode)
         };
         let headers = build_identity_headers(&request);
-        assert_eq!(header(&headers, "X-Private-Data"), Some("true"));
         assert_eq!(header(&headers, "X-Model-ID"), Some("deepseek-v4-flash"));
     }
 

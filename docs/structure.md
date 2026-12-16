@@ -8,7 +8,7 @@
 | `src/lib.rs` | crate root: module list, re-exports, extension-point notes |
 | `src/config.rs` | environment-first settings with an optional `config.json` |
 | `src/error.rs` | the error type and its OpenAI / Anthropic mappings |
-| `src/realm.rs` | the two regions, their endpoints and the pinnable China base |
+| `src/realm.rs` | the China upstream endpoints and their pinnable bases |
 | `src/identity.rs` | the desktop / VSCode / CLI outbound header families |
 | `src/account.rs` | the credential model, JWT claims, header sets |
 | `src/store.rs` | one JSON file per account under `accounts/` |

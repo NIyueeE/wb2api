@@ -372,16 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_only_ever_returns_its_own_realm() {
-        let pool = pool_with(&[account("cn1", "cn"), account("intl1", "intl")]);
-        let wait = std::time::Duration::from_millis(50);
-        let lease = pool
-            .lease(Realm::Intl, wait)
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(lease.uid(), "intl1");
-    }
-
-    #[test]
     fn a_ruled_out_account_is_skipped_without_being_parked() {
         // The predicate is what lets a caller step over an account without
         // spending a request: the account stays in the rotation for everything
@@ -422,11 +412,10 @@ mod tests {
     }
 
     #[test]
-    fn the_candidates_of_a_realm_are_only_that_realms() {
-        let pool = pool_with(&[account("cn1", "cn"), account("intl1", "intl")]);
+    fn candidates_include_every_enabled_account() {
+        let pool = pool_with(&[account("cn1", "cn"), account("cn2", "cn")]);
         let cn = pool.candidates(Realm::Cn).unwrap_or_default();
-        assert_eq!(cn.len(), 1);
-        assert_eq!(cn[0].uid, "cn1");
+        assert_eq!(cn.len(), 2);
     }
 
     #[test]
@@ -436,15 +425,6 @@ mod tests {
             .lease(Realm::Cn, std::time::Duration::from_millis(10))
             .err();
         assert!(err.is_some_and(|e| e.to_string().contains("POST /admin/login")));
-    }
-
-    #[test]
-    fn a_realm_with_no_accounts_names_the_realm() {
-        let pool = pool_with(&[account("cn1", "cn")]);
-        let err = pool
-            .lease(Realm::Intl, std::time::Duration::from_millis(10))
-            .err();
-        assert!(err.is_some_and(|e| e.to_string().contains("intl")));
     }
 
     #[test]

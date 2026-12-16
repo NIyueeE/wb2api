@@ -1,65 +1,39 @@
-//! The two upstream regions and the endpoints each one answers on.
+//! The China upstream and the endpoints it answers on.
 
 use std::sync::OnceLock;
 
-/// A workbuddy region.
+/// The China region.
 ///
-/// The two regions share the protocol but not the hosts, the outbound identity
-/// or the welfare surface, so almost every decision downstream starts here.
+/// The project is deliberately China-only; the type stays as the single place
+/// that names the region so account files and the API routes keep one shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Realm {
     /// The China region (`workbuddy.cn` / `copilot.tencent.com`).
     #[default]
     Cn,
-    /// The international region (`workbuddy.ai`).
-    Intl,
 }
 
 impl Realm {
-    /// All regions, in the order the gateway prefers them.
-    pub const ALL: [Self; 2] = [Self::Cn, Self::Intl];
-
     /// The wire name of this region.
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cn => "cn",
-            Self::Intl => "intl",
-        }
+        "cn"
     }
 
-    /// Parses a wire name; anything unknown reads as the international region.
+    /// Parses a wire name; everything reads as China, the only supported region.
     #[must_use]
-    pub fn parse(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "cn" | "china" | "国内" => Self::Cn,
-            _ => Self::Intl,
-        }
-    }
-
-    /// Whether this region runs the daily check-in programme.
-    #[must_use]
-    pub fn has_checkin(self) -> bool {
-        matches!(self, Self::Cn)
-    }
-
-    /// Whether this region has the personal growth (welfare) system.
-    #[must_use]
-    pub fn has_growth(self) -> bool {
-        true
+    pub fn parse(_value: &str) -> Self {
+        Self::Cn
     }
 
     /// The base URL for conversation traffic.
     #[must_use]
     pub fn chat_upstream(self) -> &'static str {
-        match self {
-            Self::Intl => "https://www.workbuddy.ai",
-            // The China desktop build rides `copilot.tencent.com`, which resets
-            // the TLS handshake from some non-mainland exits; `www.workbuddy.cn`
-            // serves the same API and stays reachable. An operator who needs the
-            // original host can pin it once at startup.
-            Self::Cn => cn_chat_base(),
-        }
+        // The China desktop build rides `copilot.tencent.com`, which resets the
+        // TLS handshake from some non-mainland exits; `www.workbuddy.cn` serves
+        // the same API and stays reachable. An operator who needs the original
+        // host can pin it once at startup.
+        cn_chat_base()
     }
 
     /// The base URL for billing traffic.
@@ -70,55 +44,37 @@ impl Realm {
     /// startup, so a login cannot land on one host and a balance on another.
     #[must_use]
     pub fn billing_upstream(self) -> &'static str {
-        match self {
-            Self::Intl => "https://www.workbuddy.ai",
-            Self::Cn => cn_billing_base(),
-        }
+        cn_billing_base()
     }
 
     /// The web origin used for browser-shaped calls (and the claim fallback).
     #[must_use]
     pub fn web_origin(self) -> &'static str {
-        match self {
-            Self::Intl => "https://www.workbuddy.ai",
-            Self::Cn => "https://www.workbuddy.cn",
-        }
+        "https://www.workbuddy.cn"
     }
 
     /// The `Origin` / `Referer` value for browser-shaped calls.
     #[must_use]
     pub fn origin(self) -> &'static str {
-        match self {
-            Self::Intl => "https://www.workbuddy.ai",
-            Self::Cn => "https://www.codebuddy.cn",
-        }
+        "https://www.codebuddy.cn"
     }
 
     /// The `X-Domain` value.
     #[must_use]
     pub fn domain(self) -> &'static str {
-        match self {
-            Self::Intl => "www.workbuddy.ai",
-            Self::Cn => "copilot.tencent.com",
-        }
+        "copilot.tencent.com"
     }
 
     /// The `Accept-Language` value.
     #[must_use]
     pub fn accept_language(self) -> &'static str {
-        match self {
-            Self::Intl => "en-US",
-            Self::Cn => "zh-CN",
-        }
+        "zh-CN"
     }
 
     /// The `X-Auth-Refresh-Source` value.
     #[must_use]
     pub fn refresh_source(self) -> &'static str {
-        match self {
-            Self::Intl => "plugin",
-            Self::Cn => "workbuddy",
-        }
+        "workbuddy"
     }
 }
 
@@ -187,29 +143,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_names_round_trip() {
-        for realm in Realm::ALL {
-            assert_eq!(Realm::parse(realm.as_str()), realm);
-        }
-    }
-
-    #[test]
-    fn unknown_names_fall_back_to_intl() {
-        assert_eq!(Realm::parse("codearts"), Realm::Intl);
-        assert_eq!(Realm::parse(""), Realm::Intl);
-    }
-
-    #[test]
-    fn only_china_runs_checkin() {
-        assert!(Realm::Cn.has_checkin());
-        assert!(!Realm::Intl.has_checkin());
+    fn wire_names_round_trip_to_china() {
+        assert_eq!(Realm::parse("cn"), Realm::Cn);
+        assert_eq!(Realm::parse("intl"), Realm::Cn);
+        assert_eq!(Realm::parse(""), Realm::Cn);
     }
 
     #[test]
     fn endpoints_are_region_specific() {
-        assert_eq!(Realm::Intl.chat_upstream(), "https://www.workbuddy.ai");
-        assert_eq!(Realm::Intl.billing_upstream(), "https://www.workbuddy.ai");
-        assert_eq!(Realm::Intl.domain(), "www.workbuddy.ai");
         assert_eq!(Realm::Cn.billing_upstream(), "https://www.codebuddy.cn");
         assert_eq!(Realm::Cn.web_origin(), "https://www.workbuddy.cn");
         assert_eq!(Realm::Cn.domain(), "copilot.tencent.com");

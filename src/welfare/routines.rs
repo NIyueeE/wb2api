@@ -10,7 +10,6 @@ use serde_json::Value;
 use crate::account::{Account, HeaderPurpose};
 use crate::error::Result;
 use crate::http::HttpClient;
-use crate::realm::Realm;
 
 /// How the upstream classified a check-in answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,13 +101,6 @@ impl Checkin {
     /// Returns an error only when the request itself fails; a refusal is
     /// reported in the outcome.
     pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
-        if account.realm_enum() != Realm::Cn {
-            return Ok(RoutineOutcome {
-                ok: false,
-                message: "签到仅支持国内版账号".to_owned(),
-                ..RoutineOutcome::default()
-            });
-        }
         if !account.can_checkin() {
             return Ok(RoutineOutcome {
                 ok: true,
@@ -693,24 +685,5 @@ mod tests {
         assert!(CheckinState::Already.counts());
         assert!(!CheckinState::Pending.counts());
         assert!(!CheckinState::Failed.counts());
-    }
-
-    #[test]
-    fn the_checkin_refuses_a_non_china_account() {
-        let Ok(client) = HttpClient::new() else {
-            return;
-        };
-        let checkin = Checkin::new(client);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap_or_else(|err| panic!("runtime: {err}"));
-        let mut account = Account::from_json(&serde_json::json!({
-            "uid": "u1", "realm": "intl", "accessToken": "t",
-        }));
-        let outcome = runtime.block_on(checkin.run(&mut account));
-        match outcome {
-            Ok(outcome) => assert!(!outcome.ok),
-            Err(err) => panic!("{err}"),
-        }
     }
 }

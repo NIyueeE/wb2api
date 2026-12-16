@@ -109,9 +109,6 @@ impl Scheduler {
             if index > 0 {
                 tokio::time::sleep(ACCOUNT_STAGGER).await;
             }
-            if account.realm_enum() != crate::realm::Realm::Cn {
-                continue;
-            }
             if !account.enabled {
                 continue;
             }

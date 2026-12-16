@@ -332,23 +332,17 @@ mod tests {
     }
 
     #[test]
-    fn usable_filters_by_realm_and_readiness() {
+    fn usable_filters_by_readiness() {
         let dir = unique_dir("usable");
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
         store
             .upsert(account("cn1"))
             .unwrap_or_else(|e| panic!("{e}"));
-        store
-            .upsert(Account::from_json(&serde_json::json!({
-                "uid": "intl1", "realm": "intl", "accessToken": "t",
-            })))
-            .unwrap_or_else(|e| panic!("{e}"));
         let mut parked = account("cn2");
         parked.enabled = false;
         store.upsert(parked).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(store.usable(crate::realm::Realm::Cn).len(), 1);
-        assert_eq!(store.usable(crate::realm::Realm::Intl).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

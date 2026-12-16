@@ -38,7 +38,7 @@ into what the client asked for.
 |--------|------|
 | `config` | settings, resolved from the environment with an optional `config.json` |
 | `error` | the error type and its OpenAI / Anthropic body mappings |
-| `realm` | the two regions and their endpoints, including the pinnable China base |
+| `realm` | the China upstream endpoints and their pinnable bases |
 | `identity` | the desktop / VSCode / CLI outbound header families |
 | `account` | the credential model, JWT claim reading, header sets |
 | `store` | one JSON file per account under `accounts/` |
@@ -284,11 +284,11 @@ official desktop client writes:
 }
 ```
 
-`realm` is `cn` or `intl`; `product` is `workbuddy`, `vscode` or `cli`. A file
-that cannot be parsed is skipped with a warning rather than stopping the
-gateway, and the directory itself is git-ignored. `expiresAt` is stored in Unix
-seconds; the login and refresh answers deliver milliseconds, which are converted
-on the way in.
+`realm` is `cn`; every other value is normalised to it. `product` is
+`workbuddy`, `vscode` or `cli`. A file that cannot be parsed is skipped with a
+warning rather than stopping the gateway, and the directory itself is
+git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
+answers deliver milliseconds, which are converted on the way in.
 
 ## Failure policy
 

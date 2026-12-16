@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The gateway is China-only.** International region branches, endpoints,
+  catalogue fallback and their tests were removed, and an account `realm` from
+  an imported credential is normalised to `cn`. The six feature groups target
+  workbuddy.cn; no other region or provider is part of the product.
 - **The scheduler gives each account one welfare cycle per local day.** The loop
   wakes every minute, so an hour window used to repeat every routine sixty
   times. A matching window now opens the day's cycle once; the check-in routine

@@ -20,7 +20,6 @@ use crate::credits;
 use crate::credits::CreditPackage;
 use crate::error::Result;
 use crate::pool::AccountPool;
-use crate::realm::Realm;
 
 /// The query of `GET /admin/credits/{uid}`.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -117,7 +116,7 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         if index > 0 {
             tokio::time::sleep(state.settings.welfare_gap).await;
         }
-        if account.realm_enum() != Realm::Cn || !account.is_ready() {
+        if !account.is_ready() {
             continue;
         }
         match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
