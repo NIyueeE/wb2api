@@ -19,7 +19,7 @@
 | `src/credits.rs` | the credit snapshot: parsing, totals, expiry |
 | `src/session.rs` | the in-memory sessions and the login rate budget |
 | `src/catalog.rs` | the model catalogue and its bundled fallback |
-| `src/upstream/mod.rs` | the `ChatChannel` trait — the vendor seam |
+| `src/upstream/mod.rs` | the `ChatChannel` trait: the test and replacement channel seam |
 | `src/upstream/body.rs` | outbound body building and sanitisation |
 | `src/upstream/open.rs` | the `WorkBuddy` channel with account failover |
 | `src/upstream/sse.rs` | frame reading and the non-streaming fold |
@@ -70,13 +70,13 @@
 | `AGENTS.md` | rules for AI coding agents (and humans) |
 | `CONTRIBUTING.md` | how to contribute |
 | `SECURITY.md` | vulnerability reporting policy |
-| `LICENSE` (+ `LICENSE-MIT` / `LICENSE-APACHE`) | MIT OR Apache-2.0 |
+| `LICENSE` | MIT |
 | `Containerfile` | scratch image; the `BIN` build arg comes from `just image` |
 | `.dockerignore` | image build context: only the binary and `Containerfile` |
 | `tests/check-docs.sh` | self-test: a broken docs mirror must fail |
 | `.editorconfig` | cross-editor formatting basics |
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |
 | `docs/` | modular documentation (this directory) |
-| `accounts/` | runtime credentials and `config.json` — git-ignored |
+| `accounts/` | runtime credentials and `config.json`, git-ignored |
 
 See also: [Architecture](architecture.md) · [Checks](checks.md) · [Lint policy](lint-policy.md) · [Release](release.md)

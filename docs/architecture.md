@@ -212,15 +212,14 @@ silently showing everything — the failure mode has to be the visible one.
 
 Four seams carry most future work:
 
-1. **A new upstream exit.** Implement [`upstream::ChatChannel`] and hand it to
-   [`api::AppState::new`]. No route changes: the API layer never names a
-   concrete channel. `FailingChannel` in the same module is a worked example of
-   the smallest possible implementation.
+1. **A test or replacement chat channel.** Implement
+   [`upstream::ChatChannel`] and hand it to [`api::AppState::new`]. No route
+   changes: the API layer never names a concrete channel. `FailingChannel` in
+   the same module is a worked example of the smallest possible implementation.
 
-2. **A new region or identity.** [`realm::Realm`] and [`identity::Product`] are
-   closed enums backed by data tables (`_ENDPOINTS`, the UA and version
-   constants). A new region is one table row plus one match arm per method that
-   differs.
+2. **A new China client identity.** [`identity::Product`] is a closed enum
+   backed by the endpoint, UA and version tables. Another official WorkBuddy
+   client is one table row plus one match arm. The region stays China.
 
 3. **A new growth task.** Add a row to [`welfare::tasks::TASK_SPECS`] and, if it
    needs a new event shape, one arm in [`welfare::events::build_events`]. The
@@ -306,10 +305,10 @@ request skips it and the CLI's `accounts` listing says why.
 
 ## What is deliberately absent
 
-The dashboard, multi-key permissions, media generation, the CodeArts exit, the
-usage ledger and the update checker of the reference implementation are not
-implemented. The [`upstream::ChatChannel`] seam and the declarative task
-catalogue exist so those can be added without reshaping what is here.
+The dashboard, multi-key permissions, media generation, usage ledger and update
+checker of the reference implementation are not implemented. Other providers and
+the international region are out of scope: this project serves China WorkBuddy
+accounts.
 
 The reference implementation's *operator* surface is deliberately different,
 though. It ships one-shot commands (`login`, `accounts`, `refresh`, `welfare`)

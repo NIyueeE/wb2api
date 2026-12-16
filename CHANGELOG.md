@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The project license is now MIT.** `Cargo.toml`, `LICENSE`, the READMEs, the
+  release archive list and the structure docs now name MIT as the only project
+  license. The separate `LICENSE-MIT` and `LICENSE-APACHE` files were removed.
 - **The gateway is China-only.** International region branches, endpoints,
   catalogue fallback and their tests were removed, and an account `realm` from
   an imported credential is normalised to `cn`. The six feature groups target

@@ -5,24 +5,23 @@
 `wb2api` 派生自
 [`rust-agents-template`](https://github.com/NIyueeE/rust-agents-template)，
 本仓库运行的严格 lint、分层 git hook、CI/CD 与发布流水线都来自它。本页记录
-派生时改了什么，读者因此能分清「模板机器」与「项目代码」——同一套做法也可以
-再用一次。
+派生时改了什么，把模板机器和项目代码分开，方便同一套做法再用一次。
 
 ## 派生时改了什么
 
 | # | 文件 | 改动 |
 |---|------|------|
 | 1 | `Cargo.toml` | `name` → `wb2api`，新的 `description` / `repository`，`version` 重置为 `0.1.0`。`[lints]` 与 `[profile.release]` 沿用模板，未动。 |
-| 2 | `deny.toml` | license 白名单加 `CDLA-Permissive-2.0`：`reqwest` 的 `rustls-tls` 特性会带入 `webpki-roots`，它以数据许可发布内置的 Mozilla CA 根库。随后 `unused-allowed-license` 从 `allow` 改为 `deny`，并删掉两条什么都没覆盖的白名单项（`BSD-2-Clause`、`CC0-1.0`）：没人用的许可就是给未来某个同许可依赖留的常驻通行证。 |
+| 2 | `deny.toml` | license 白名单加 `CDLA-Permissive-2.0`：`reqwest` 的 `rustls-tls` 特性会带入 `webpki-roots`，它以数据许可发布内置的 Mozilla CA 根库。随后 `unused-allowed-license` 从 `allow` 改为 `deny`，并删掉两条什么都没覆盖的白名单项（`BSD-2-Clause`、`CC0-1.0`）：没人用的许可就是给未来某个同许可依赖留的常驻通行证。advisories ignore 记下 RUSTSEC-2026-0543：`chrono` 已无人维护，也没有修复版本。 |
 | 3 | `justfile` | `image` 配方改为对二进制本身冒烟，而不是模板的那句问候语。最早只断言二进制名；这比模板的检查更弱——任何会打印自己名字的二进制都能过——所以现在跑 `--version` 并把输出钉在清单声明的版本上。 |
 | 4 | `githooks/check-docs` | 随上面的 `justfile` 改动同步对应断言，仍然证明该配方真的运行了二进制。 |
 | 5 | `tests/cli.rs` | 冒烟测试改为断言 `--help` 成功且输出含二进制名。 |
 | 6 | `README.md` / `README.zh.md` | 项目标题、徽章、clone URL、范围与文档索引。 |
 | 7 | `CHANGELOG.md` | 历史重置，项目从 `## [Unreleased]` 起步。 |
-| 8 | `LICENSE` / `LICENSE-MIT` / `LICENSE-APACHE` | 版权持有人。 |
+| 8 | `LICENSE` | MIT 许可与版权持有人。 |
 | 9 | `.gitignore` | 增加 `/accounts/`（运行时凭证）与 `/reference/`（上游参考工程的本地 clone）。 |
 
-其余全部是模板原样：`rust-toolchain.toml`、`deny.toml` 中除那一条许可之外的
+其余全部是模板原样：`rust-toolchain.toml`、`deny.toml` 中除上面列出之外的
 策略、`Containerfile`、`.editorconfig`、`githooks/*`（除那一处断言）、
 `.github/**`（workflow、composite action、`targets.json`、`dependabot.yml`）与
 `tests/check-docs.sh`。

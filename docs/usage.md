@@ -672,9 +672,9 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
 {"data":[{"uid":"demo-uid-0001","model":"glm-5.3","secondsLeft":119}],"count":1}
 ```
 
-That is the registry the dispatcher is reading, so what the route shows is what
-dispatch is acting on. A window installed from a header the upstream has since
-changed its mind about can be lifted without a restart:
+The route reads the same registry the dispatcher consults, so it shows the
+windows dispatch is acting on. A window installed from a header the upstream
+later changed its mind about can be lifted without a restart:
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
@@ -975,8 +975,8 @@ account serves at most two requests at a time. `avgMs` is whole milliseconds.
 Three things are deliberately true of these numbers:
 
 - **They are since-start and in memory.** A restart zeroes them, and nothing is
-  written to disk, so a panel cannot ask what happened yesterday. That is the
-  log's job: `/admin/logs` is where the longer memory lives.
+  written to disk, so a panel cannot ask what happened yesterday. Use
+  `/admin/logs` for the longer memory.
 - **A model row exists only when the upstream reported a usage figure.** A turn
   that produced nothing reports `0/0`, and a row of zeros would read as a
   failure rather than as an empty answer. The account row counts every request

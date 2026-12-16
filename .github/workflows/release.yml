@@ -211,7 +211,7 @@ jobs:
           ref: ${{ github.ref }}
           token: ${{ secrets.GITHUB_TOKEN }}
           checksum: sha256
-          include: LICENSE,LICENSE-MIT,LICENSE-APACHE,README.md,CHANGELOG.md
+          include: LICENSE,README.md,CHANGELOG.md
 
   sbom:
     name: generate SBOM

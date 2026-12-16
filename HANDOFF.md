@@ -32,13 +32,19 @@ something the next session needs to know.
 - **The project is China-only.** International region branches, endpoints and
   tests are removed; a credential's `realm` is normalised to `cn`. All six
   feature groups target workbuddy.cn, not a multi-region or multi-provider hub.
-- **All three target features are implemented and verified.** Account login
+- **The project license is MIT only.** The manifest, `LICENSE`, both READMEs,
+  the release archive list and the structure docs say MIT. The separate
+  `LICENSE-MIT` and `LICENSE-APACHE` files were removed; dependency licenses are
+  unaffected.
+- **The core feature groups are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
   or by `scheduler`), and the API endpoints (`GET /v1/models`,
   `POST /v1/chat/completions`, `POST /v1/messages`,
-  `POST /v1/messages/count_tokens`; streaming and non-streaming). The binary has
-  one command, `serve`, whose only arguments are the bind options.
+  `POST /v1/messages/count_tokens`, `POST /v1/responses`; streaming and
+  non-streaming). Operator routes, observability and the admin security surface
+  sit on top. The binary has one command, `serve`, whose only arguments are the
+  bind options.
 - **The chain is proven end to end.** `wb2api serve` was driven against a local
   stub upstream: `/v1/models` returned the catalogue parsed from the stub's
   `/v3/config`, a non-streaming chat folded the upstream SSE into one
@@ -51,13 +57,14 @@ something the next session needs to know.
   `ardeyouxipianyi/workbuddy2api-hub`** (cloned into `reference/`, git-ignored).
   Header families, endpoint paths, event payloads, task catalogue and id pools
   come from that project's `wb_identity.py`, `wb_accounts.py`, `wb_tasks.py` and
-  `wb_proxy.py`. Where the reference carried per-issue patches, this
-  implementation keeps the underlying rule and drops the patch.
-- **Two deviations from the template, both documented in
-  `docs/using-this-template.md`:** the `deny.toml` license allowlist gained
-  `CDLA-Permissive-2.0` for `webpki-roots` (pulled in by `reqwest`'s
-  `rustls-tls`), and the `justfile` image smoke test greps the binary name
-  instead of the template's greeting.
+  `wb_proxy.py`. The later hardening pass cross-checked the China protocol
+  against `hawklithm/workbuddy2api` (also under the git-ignored `reference/`).
+  Where a reference carried per-issue patches, this implementation keeps the
+  underlying rule and drops the patch.
+- **Project-specific template deviations are listed in
+  `docs/using-this-template.md`.** That page is the source for the manifest,
+  license, image-smoke-test and directory changes made after deriving this
+  repository.
 - **Dependencies are added only when their consumer lands**, so
   `cargo machete` stays honest. `flate2` arrived with the gzip body the CLI and
   VSCode identities send; `tokio-util` with the scheduler's cancellation token.
@@ -256,42 +263,35 @@ something the next session needs to know.
   sign-in returned 17 models, 16 of them carrying a `credits` string (`x0.00` for
   the free ones, `x1.62` for kimi-k3-1) and only `auto` without one. The rate column
   is therefore real data rather than a mostly-empty field, and the "unknown is not
-  free" rule earns its keep on exactly one model. **The bundled snapshot is stale
-  as a result**: it lists `glm-5v-turbo`, `glm-5.0-turbo`, `kimi-k2-thinking`,
-  `hunyuan-*` and `default-1.2`, none of which the live catalogue returns, and it
-  misses ten ids the live one does (`auto`, `hy4free`, `hy4std`, `hy3-x`,
-  `space-bunny`, `minimax-m3.1-flash`, `kimi-k3.1-pro`, `step-5-preview`,
-  `mimo-v2.6-pro`). It is a cold-start floor and a live fetch always wins, so this
-  is cosmetic — but refreshing it from a live catalogue is a data-only change worth
-  doing before a release.
+  free" rule earns its keep on exactly one model. The bundled snapshot is now
+  the 17 models that live fetch returned on 2026-11-10, including their rates
+  and token limits. It remains a cold-start floor; a live fetch always wins.
 - **A live sign-in exercised the whole non-conversation surface.** Device-code
   login, the catalogue, token rotation, the credit sweep and its package detail,
   the API-key balance, the throttle registry and the model-list endpoints all ran
-  against the real upstream. No chat, no welfare cycle: the operator's account had
-  already done its daily work, and a conversation was the one thing not worth the
-  risk. The package detail came back with nine exhausted packages (0/0 each), the
-  `daysLeft` arithmetic landing 16–30 days out and the 2035 package reading `null`
-  through the 730-day sentinel — which is the field working on real data rather
-  than a fixture.
+  against the real upstream. That pass had no chat and no welfare cycle: the
+  operator's account had already done its daily work, and a conversation was not
+  worth the risk at that point. The package detail came back with nine exhausted
+  packages (0/0 each), the `daysLeft` arithmetic landing 16 to 30 days out and
+  the 2035 package reading `null` through the 730-day sentinel, so the field was
+  working on real data rather than a fixture.
 
-- **The rate-limit picture is now three signals, and the cheapest one was the
-  one nobody read.** A `429` records a per-account, per-model cooldown; the body's
+- **The rate-limit picture uses three signals, and the cheapest one was
+  previously unread.** A `429` records a per-account, per-model cooldown; the body's
   own reset instant — English *or* Chinese phrasing, in the body's UTC offset —
   replaces the fixed minute; and the `quota` block every answer carries names the
-  share spent and the instant it comes back, at zero extra cost. The reference
-  reads the first two and ignores the third, so the quota registry is the one place
-  this gateway knows something the reference does not. Verified live: two models
-  called minutes apart reported reset instants hours apart, and the epoch parsed
-  out of a Chinese `429` body matched the `reset_at` the upstream had already sent
-  in a usage block. Only a window the upstream declared **full** is acted on — a
-  high one is not the upstream saying no, and acting on it would be this gateway
-  inventing a limit.
+  share spent and the instant it comes back, at zero extra cost. The older
+  reference ignored the third. Verified live: two models called minutes apart
+  reported reset instants hours apart, and the epoch parsed out of a Chinese
+  `429` body matched the `reset_at` the upstream had already sent in a usage
+  block. Only a window the upstream declared **full** is acted on; a high window
+  is not the upstream saying no, and acting on it would have this gateway invent
+  a limit.
 - **The 4-request burst on a free model produced no 429**, so the live
-  refusal path is still verified only against the stub. That is the honest state:
-  the registry stayed empty because nothing was limited, which is the correct
-  answer rather than a silent pass. Getting a real 429 on purpose would mean
-  hammering a paid model until the upstream refuses, which is the one thing not
-  worth doing to an account somebody owns.
+  refusal path is still verified only against the stub. The registry stayed
+  empty because nothing was limited, so there is no silent pass to hide. Getting
+  a real 429 on purpose would mean hammering a paid model until the upstream
+  refuses, which is not worth doing to an account somebody owns.
 
 ## Open threads
 
@@ -382,7 +382,8 @@ alternating between two accounts, a third file being ignored until restart,
 answering once no account was usable. `docs/usage.md` and its mirror are the
 record of it.
 
-The three features were each driven end to end against a local stub upstream:
+The original three features were each driven end to end against a local stub
+upstream:
 
 - **Login** — `wb2api login --realm cn` printed the authorization URL, polled the
   token endpoint, read the nickname, and wrote a camelCase credential file that

@@ -4,39 +4,33 @@
 > 网关，附带每日福利自动领取。
 
 [![CI](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
 
 `wb2api` 用 Rust 重新实现 workbuddy.cn（国内版）反代的核心逻辑：设备流账号
-登录、每日福利自动领取，以及 OpenAI / Claude Messages 兼容端点。本项目仅用于
-协议学习与个人自用，请使用自己拥有的账号，不要使用主账号。
+登录、每日福利自动领取，以及 OpenAI / Claude Messages 兼容端点。请使用自己
+拥有的账号，不要使用主账号。
 
 ## 范围
 
-已实现：设备流账号登录（含刷新令牌轮换）、每日福利周期（签到、活跃上报、成长
-任务、猫猫旅行、Buddy 盲盒、连登管家），以及流式与非流式都支持的 OpenAI /
-Claude 兼容端点。
-
-刻意未实现：看板、多 API Key 权限分发、媒体生成、CodeArts 出口、用量流水与
-更新检查。[`ChatChannel`](src/upstream/mod.rs) 接缝与声明式任务目录的存在，
-正是为了让这些后续能加进来而不用重构现有代码——详见
-[架构](docs/architecture.zh.md)。
+网关只服务国内版 WorkBuddy 账号。看板、多 API Key 权限分发、媒体生成、用量
+流水、更新检查、其他 provider 和国际版都不在范围内。
 
 本工程做的事：
 
-- **账号登录** —— 对接 workbuddy.cn 插件端点的设备流 OAuth，支持刷新令牌
+- **账号登录**：对接 workbuddy.cn 插件端点的设备流 OAuth，支持刷新令牌
   轮换，凭证以 JSON 文件落盘。发起与轮询都走 HTTP
   （`POST /admin/login`、`GET /admin/login/{state}`），因为服务不停。
-- **自动领取福利** —— 每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
+- **自动领取福利**：每日签到、对话活跃上报、成长任务、猫猫旅行、Buddy
   盲盒与连登管家，由后台调度器按可配置时段窗口驱动；另有一次性
   `POST /admin/welfare` 供手动跑一轮。
-- **API 端点** —— `GET /v1/models`、`POST /v1/chat/completions`、
+- **API 端点**：`GET /v1/models`、`POST /v1/chat/completions`、
   `POST /v1/messages`（含 `count_tokens`）与 `POST /v1/responses`，流式与非流
   式皆可，底层是带故障转移和优先级的账号池。
-- **运维路由** —— `/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
+- **运维路由**：`/admin/*` 实时管理池子：导入、列表、启停、退役与刷新账
   号，都不用重启进程；门口是第一次启动生成并只打印一次的那个口令。
-- **看得见** —— 积分余额及其资源包、每个模型的积分倍率、网关自己的日志，以及自启动
+- **看得见**：积分余额及其资源包、每个模型的积分倍率、网关自己的日志，以及自启动
   以来的计数器，都能通过 HTTP 读（`/admin/credits`、`/admin/models`、
   `/admin/logs`、`/admin/stats`，还有实时的 `/admin/logs/stream`）；另有来源策
   略，让另一个源上的浏览器面板调得动网关（`WB_CORS_ORIGINS`）。
@@ -75,9 +69,9 @@ just check
 just image
 ```
 
-`serve` 是唯一的命令：网关是常驻服务，所以运维能做的事——登录账号、看池子、刷令
-牌、跑一轮福利——都是它上面的 HTTP 路由，而不是一次性命令。`--host` 与 `--port`
-（或 `WB_HOST` / `WB_PORT`）决定绑定位置，默认回环地址。
+`serve` 是唯一的命令。网关是常驻服务，所以登录账号、看池子、刷令牌和跑一轮
+福利都是它上面的 HTTP 路由，不是一次性命令。`--host` 与 `--port`（或
+`WB_HOST` / `WB_PORT`）决定绑定位置，默认回环地址。
 
 ```bash
 # 第一次启动会生成管理口令并只打印一次；拿它换一个会话令牌
@@ -134,6 +128,6 @@ curl -s -X POST localhost:8788/admin/accounts \
 
 ## 许可证
 
-以 MIT OR Apache-2.0 双许可发布。详见 [`LICENSE`](LICENSE)。
+以 MIT 许可发布。详见 [`LICENSE`](LICENSE)。
 
 © 2026 wb2api contributors

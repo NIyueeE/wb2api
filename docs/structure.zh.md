@@ -19,7 +19,7 @@
 | `src/credits.rs` | 积分快照：解析、汇总、到期 |
 | `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
-| `src/upstream/mod.rs` | `ChatChannel` trait——厂商接缝 |
+| `src/upstream/mod.rs` | `ChatChannel` trait：测试与替换通道的接缝 |
 | `src/upstream/body.rs` | 出站请求体构造与净化 |
 | `src/upstream/open.rs` | 带账号故障转移的 `WorkBuddy` 通道 |
 | `src/upstream/sse.rs` | 帧读取与非流式折叠 |
@@ -70,13 +70,13 @@
 | `AGENTS.md` | AI 编码智能体（以及人类）的规则 |
 | `CONTRIBUTING.md` | 如何贡献 |
 | `SECURITY.md` | 漏洞报告政策 |
-| `LICENSE`（+ `LICENSE-MIT` / `LICENSE-APACHE`） | MIT OR Apache-2.0 |
+| `LICENSE` | MIT |
 | `Containerfile` | scratch 镜像；`BIN` 构建参数来自 `just image` |
 | `.dockerignore` | 镜像构建上下文：只有二进制与 `Containerfile` |
 | `tests/check-docs.sh` | 自测：镜像坏掉必须失败 |
 | `.editorconfig` | 跨编辑器格式化基础 |
 | `.agents/skills/` | 项目级 skill 根：每个 `<name>/SKILL.md`（或 `<name>.md`）会被本仓库的会话发现；`.gitkeep` 让空目录被跟踪 |
 | `docs/` | 模块化文档（本目录） |
-| `accounts/` | 运行时凭证与 `config.json`——已被 git 忽略 |
+| `accounts/` | 运行时凭证与 `config.json`，已被 git 忽略 |
 
 另见：[架构](architecture.zh.md) · [检查](checks.zh.md) · [Lint 策略](lint-policy.zh.md) · [发布](release.zh.md)

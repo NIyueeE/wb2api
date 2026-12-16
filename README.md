@@ -4,45 +4,38 @@
 > Claude-compatible API endpoints, with automated daily welfare claiming.
 
 [![CI](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
 
 `wb2api` re-implements the core of the workbuddy.cn (China region) reverse proxy
 in Rust: device-code account login, automated daily welfare claiming, and
-OpenAI / Claude Messages compatible endpoints. It is a learning and personal-use
-project; run it against an account you own, never a primary one.
+OpenAI / Claude Messages compatible endpoints. Use an account you own, not a
+primary account.
 
 ## Scope
 
-Implemented: device-code account login with refresh-token rotation, the daily
-welfare cycle (check-in, activity reporting, growth tasks, cat travel, buddy
-boxes, the streak butler), and the OpenAI- and Claude-compatible endpoints with
-streaming and non-streaming responses.
-
-Not implemented, and deliberately so: the dashboard, multi-key permissions,
-media generation, the CodeArts exit, the usage ledger and the update checker.
-The [`ChatChannel`](src/upstream/mod.rs) seam and the declarative task catalogue
-exist so those can be added without reshaping what is here — see
-[Architecture](docs/architecture.md).
+The gateway serves China WorkBuddy accounts only. The dashboard, multi-key
+permissions, media generation, usage ledger, update checker, other providers
+and the international region are out of scope.
 
 What the crate does:
 
-- **Account login** — device-code OAuth against the workbuddy.cn plugin
+- **Account login**: device-code OAuth against the workbuddy.cn plugin
   endpoints, with refresh-token rotation and JSON credential files on disk.
   Started and polled over HTTP (`POST /admin/login`,
   `GET /admin/login/{state}`), because the service stays up.
-- **Automated welfare** — daily check-in, activity reporting, growth tasks,
+- **Automated welfare**: daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a background
   scheduler with operator-configurable hour windows, plus a one-shot
   `POST /admin/welfare` for running a cycle by hand.
-- **API endpoints** — `GET /v1/models`, `POST /v1/chat/completions`,
+- **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
   and non-streaming, backed by an account pool with failover and priority.
-- **Operator routes** — `/admin/*` manages the pool live: import, list,
+- **Operator routes**: `/admin/*` manages the pool live: import, list,
   enable/disable, retire and refresh accounts without restarting the process,
   behind a password that the first start mints and prints once.
-- **Observable** — the credit balance and its packages, each model's credit
+- **Observable**: the credit balance and its packages, each model's credit
   multiplier, the gateway's own log and its since-start counters, all readable
   over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
   and a live `/admin/logs/stream`), with an origin policy so a browser panel on
@@ -84,9 +77,9 @@ just check
 just image
 ```
 
-`serve` is the only command: the gateway is a long-running service, so every
-operator action — signing an account in, listing the pool, refreshing a token,
-running a welfare cycle — is an HTTP route on it rather than a one-shot command.
+`serve` is the only command. The gateway is a long-running service, so signing
+an account in, listing the pool, refreshing a token and running a welfare cycle
+are HTTP routes on it, not one-shot commands.
 `--host` and `--port` (or `WB_HOST` / `WB_PORT`) set the bind, which defaults to
 the loopback interface.
 
@@ -149,6 +142,6 @@ PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Distributed under the MIT OR Apache-2.0 license. See [`LICENSE`](LICENSE) for details.
+Distributed under the MIT license. See [`LICENSE`](LICENSE) for details.
 
 © 2026 wb2api contributors

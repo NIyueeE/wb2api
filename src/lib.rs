@@ -31,9 +31,8 @@
 //!
 //! # Extension points
 //!
-//! - [`upstream::ChatChannel`] is the only seam an additional upstream exit
-//!   (another vendor, another protocol) has to implement; the API layer never
-//!   names a concrete channel.
+//! - [`upstream::ChatChannel`] is the seam a test or replacement upstream
+//!   channel implements; the API layer never names a concrete channel.
 //! - [`identity::Product`] is a closed enum backed by a data table, so another
 //!   China `WorkBuddy` client identity is one table row plus one match arm. The
 //!   region itself is intentionally fixed to China.

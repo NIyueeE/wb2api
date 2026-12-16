@@ -177,13 +177,13 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 
 四个接缝承担了大部分后续工作：
 
-1. **新的上游出口。** 实现 [`upstream::ChatChannel`] 并交给
-   [`api::AppState::new`]。路由一行都不用改——API 层从不指名具体通道。同一模块
+1. **测试或替换用的对话通道。** 实现 [`upstream::ChatChannel`] 并交给
+   [`api::AppState::new`]。路由一行都不用改，API 层从不指名具体通道。同一模块
    里的 `FailingChannel` 就是最小实现的可参照例子。
 
-2. **新区域或新身份。** [`realm::Realm`] 与 [`identity::Product`] 是封闭枚举，
-   背后是数据表（`_ENDPOINTS`、UA 与版本常量）。新区域就是表里加一行，再在每个
-   行为不同的方法里加一个 match 分支。
+2. **新的国内客户端身份。** [`identity::Product`] 是封闭枚举，背后是端点、UA
+   与版本表。再模拟一个官方 WorkBuddy 客户端就是表里加一行，再加一个 match 分支。
+   区域固定为国内。
 
 3. **新成长任务。** 在 [`welfare::tasks::TASK_SPECS`] 里加一行；如果需要新的
    事件形状，就在 [`welfare::events::build_events`] 里加一个分支。其余由 runner
@@ -265,9 +265,8 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 
 ## 刻意没做的部分
 
-参考实现里的看板、多 Key 权限分发、媒体生成、CodeArts 出口、用量流水与更新
-检查都没有实现。[`upstream::ChatChannel`] 接缝与声明式任务目录的存在，正是为了
-让这些后续能加进来，而不用重构现在已经有的东西。
+参考实现里的看板、多 Key 权限分发、媒体生成、用量流水与更新检查都没有实现。
+其他 provider 和国际版也不在范围内：这个项目只服务国内版 WorkBuddy 账号。
 
 参考实现的*运维*界面则被刻意改成了另一种形状。它给的是一次性命令（`login`、
 `accounts`、`refresh`、`welfare`），得对着一个已经在内存里握着账号的进程敲。

@@ -2,8 +2,8 @@
 
 > English | [简体中文](release.zh.md)
 
-The released baseline is `v0.2.0`. Cutting the next release is a review plus
-a tag push:
+The manifest version is `0.1.0`, and this checkout has no release tag yet.
+Cutting a release is a review plus a tag push:
 
 ```bash
 just tag                 # release review, then create the local vX.Y.Z tag
