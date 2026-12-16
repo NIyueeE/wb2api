@@ -86,6 +86,11 @@ pub struct Account {
     /// Unix seconds until which this account is parked after failures.
     #[serde(default)]
     pub cooldown_until: f64,
+    /// Unix seconds until which the upstream has restricted this account
+    /// (`403 / 11140`). This is an upstream fact, persisted across restarts and
+    /// refreshes; only a real success or expiry clears it.
+    #[serde(default)]
+    pub restricted_until: f64,
     /// Whether the last refresh said the credential is dead.
     #[serde(default)]
     pub token_expired: bool,
@@ -106,6 +111,7 @@ impl Account {
     /// Builds an account from its stored shape, filling in the derived fields.
     #[must_use]
     pub fn from_json(value: &serde_json::Value) -> Self {
+        let has_tasks_switch = value.get("tasksEnabled").is_some();
         let mut account: Self = serde_json::from_value(value.clone()).unwrap_or_else(|_| Self {
             uid: String::new(),
             nickname: String::new(),
@@ -126,10 +132,14 @@ impl Account {
             last_activity_report: String::new(),
             last_error: String::new(),
             cooldown_until: 0.0,
+            restricted_until: 0.0,
             token_expired: false,
             credits: None,
             path: None,
         });
+        if !has_tasks_switch {
+            account.tasks_enabled = account.enabled;
+        }
         account.realm = Realm::parse(&account.realm).to_string();
         account.product = Product::parse(&account.product).to_string();
         if account.domain.is_empty() {
@@ -199,7 +209,40 @@ impl Account {
             && !self.token_expired
             && !self.is_expired()
             && now_secs() >= self.cooldown_until
+            && now_secs() >= self.restricted_until
             && !self.access_token.is_empty()
+            && !crate::credits::is_api_key(&self.access_token)
+    }
+
+    /// Whether the account has a personal (not enterprise / API-key) welfare
+    /// system at all.
+    ///
+    /// The growth centre, check-in and buddy features belong to personal
+    /// accounts. Enterprise accounts answer on different billing paths and a
+    /// static `ck_` / `pt_` key has no personal identity, so no routine should
+    /// send them a request.
+    #[must_use]
+    pub fn has_personal_welfare(&self) -> bool {
+        self.realm_enum() == Realm::Cn
+            && self.enterprise_id.is_empty()
+            && !crate::credits::is_api_key(&self.access_token)
+    }
+
+    /// Whether the welfare cycle may touch this account right now.
+    ///
+    /// The `enabled` flag controls API dispatch only; `tasksEnabled` is the
+    /// welfare switch. A task-disabled account is skipped even if dispatch
+    /// still uses it, and a dispatch-disabled account may still run its daily
+    /// welfare when tasks are enabled.
+    #[must_use]
+    pub fn task_ready(&self) -> bool {
+        self.has_personal_welfare()
+            && self.tasks_enabled
+            && !self.token_expired
+            && !self.is_expired()
+            && !self.access_token.is_empty()
+            && now_secs() >= self.cooldown_until
+            && now_secs() >= self.restricted_until
     }
 
     /// A human-readable reason this account cannot serve traffic.
@@ -211,11 +254,19 @@ impl Account {
         if self.access_token.is_empty() {
             return "no access token".to_owned();
         }
+        if crate::credits::is_api_key(&self.access_token) {
+            return "static API keys (ck_/pt_) are not supported; sign in with the device-code flow"
+                .to_owned();
+        }
         if self.token_expired {
             return "login expired — sign in again with POST /admin/login".to_owned();
         }
         if self.is_expired() {
             return "access token expired".to_owned();
+        }
+        if now_secs() < self.restricted_until {
+            let left = self.restricted_until - now_secs();
+            return format!("restricted by upstream for {:.0}s", left.max(0.0));
         }
         if now_secs() < self.cooldown_until {
             let left = self.cooldown_until - now_secs();
@@ -266,6 +317,21 @@ impl Account {
             ));
         }
         headers.extend(identity);
+        // The China desktop client sends its real device token. The official
+        // VSCode extension on a non-enterprise account always sends either a
+        // token or the SDK failure marker, never neither; this gateway has no
+        // local QIMEI/TuringShield SDK, so it uses the failure marker unless the
+        // operator supplied a real token. The CLI has no device-token logic.
+        if self.realm_enum() == Realm::Cn && self.product_enum() != Product::Cli {
+            if !self.device_token.is_empty() {
+                headers.push(("X-Device-Token".to_owned(), self.device_token.clone()));
+            } else if self.product_enum() == Product::Vscode && self.enterprise_id.is_empty() {
+                headers.push((
+                    "X-Device-Token-Error".to_owned(),
+                    "sdk_not_initialized".to_owned(),
+                ));
+            }
+        }
         headers
     }
 
@@ -342,6 +408,47 @@ impl Account {
 
     /// Clears the failure state after a successful request.
     pub fn note_success(&mut self) {
+        self.last_error.clear();
+        self.cooldown_until = 0.0;
+        self.restricted_until = 0.0;
+        self.token_expired = false;
+    }
+
+    /// Records an upstream account restriction (`403 / 11140`).
+    ///
+    /// The first detection starts the clock; repeated detections while the
+    /// window is active do not extend it. Only a real success or the end of the
+    /// window returns the account to service. A refresh deliberately does not
+    /// clear this field: rotating a token does not lift an upstream restriction.
+    pub fn note_restricted(&mut self, detail: &str, cooldown: std::time::Duration) {
+        let now = now_secs();
+        "HTTP 403 (account restricted)".clone_into(&mut self.last_error);
+        if self.restricted_until <= now {
+            self.restricted_until = now + cooldown.as_secs_f64();
+        }
+        let _ = detail;
+    }
+
+    /// Copies the fields a token refresh changed from another snapshot.
+    ///
+    /// Operator-controlled fields (`enabled`, `tasksEnabled`, `priority`), the
+    /// welfare timestamps, the credit snapshot and a long `restrictedUntil`
+    /// window are deliberately not touched: a refresh is not a reason to undo
+    /// them.
+    pub fn copy_refreshed_state(&mut self, source: &Account) {
+        self.access_token.clone_from(&source.access_token);
+        self.refresh_token.clone_from(&source.refresh_token);
+        self.expires_at = source.expires_at;
+        self.token_expired = source.token_expired;
+        self.cooldown_until = source.cooldown_until;
+        self.last_error.clone_from(&source.last_error);
+    }
+
+    /// Clears the transient token and cooldown state after a successful refresh.
+    ///
+    /// A refreshed token clears an auth failure or a short cooldown, but it must
+    /// not lift an upstream restriction.
+    pub fn note_refreshed(&mut self) {
         self.last_error.clear();
         self.cooldown_until = 0.0;
         self.token_expired = false;
@@ -479,7 +586,18 @@ fn make_jwt(claims: &serde_json::Value) -> String {
 ///
 /// Returns an error when the directory or the file cannot be written.
 pub fn save_to(account: &mut Account, dir: &Path) -> Result<PathBuf, std::io::Error> {
-    let path = dir.join(format!("{}.json", safe_name(&account.uid)));
+    // A credential may have been dropped in under any file name. Updating it
+    // writes back to that same regular file instead of creating a second
+    // `<uid>.json`, which would load as a duplicate on the next start.
+    let reusable = account.path.as_ref().filter(|path| {
+        path.parent() == Some(dir)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+    });
+    let path = reusable
+        .cloned()
+        .unwrap_or_else(|| dir.join(format!("{}.json", safe_name(&account.uid))));
     let text = serde_json::to_string_pretty(&account.to_json()).unwrap_or_default();
     crate::storage::write_atomic(&path, text.as_bytes())?;
     account.path = Some(path.clone());
@@ -690,5 +808,79 @@ mod tests {
         );
         assert_eq!(restored.uid, "u1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restriction_parks_the_account_and_survives_a_refresh() {
+        let mut account = account();
+        account.note_restricted("code 11140", std::time::Duration::from_secs(7200));
+        assert!(!account.is_ready());
+        assert!(account.unavailable_reason().contains("restricted"));
+        // A token refresh is not an upstream unblock.
+        account.note_refreshed();
+        assert!(!account.is_ready());
+        assert!(account.restricted_until > 0.0);
+        // A real success is proof the restriction was lifted.
+        account.note_success();
+        assert!(account.is_ready());
+    }
+
+    #[test]
+    fn repeated_restrictions_do_not_extend_the_window() {
+        let mut account = account();
+        account.note_restricted("", std::time::Duration::from_secs(60));
+        let first = account.restricted_until;
+        account.note_restricted("", std::time::Duration::from_secs(7200));
+        assert!((account.restricted_until - first).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_restriction_is_serialised_in_the_credential_shape() {
+        let mut account = account();
+        account.restricted_until = 4_000_000_000.0;
+        let json = account.to_json();
+        assert_eq!(json["restrictedUntil"], 4_000_000_000.0);
+        let restored = Account::from_json(&json);
+        assert!((restored.restricted_until - 4_000_000_000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_china_desktop_request_carries_the_account_device_token() {
+        let account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "product": "workbuddy",
+            "accessToken": "tok", "deviceToken": "device-1",
+        }));
+        let headers = account.headers(HeaderPurpose::Chat);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "X-Device-Token" && value == "device-1")
+        );
+    }
+
+    #[test]
+    fn an_unknown_vscode_device_is_marked_as_the_sdk_failure() {
+        let account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "product": "vscode", "accessToken": "tok",
+        }));
+        let headers = account.headers(HeaderPurpose::Chat);
+        assert!(headers.iter().any(|(name, value)| {
+            name == "X-Device-Token-Error" && value == "sdk_not_initialized"
+        }));
+        assert!(!headers.iter().any(|(name, _)| name == "X-Device-Token"));
+    }
+
+    #[test]
+    fn the_cli_identity_has_no_device_token_headers() {
+        let account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "product": "cli",
+            "accessToken": "tok", "deviceToken": "device-1",
+        }));
+        let headers = account.headers(HeaderPurpose::Chat);
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.starts_with("X-Device-Token"))
+        );
     }
 }

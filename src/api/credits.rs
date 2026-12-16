@@ -74,11 +74,17 @@ pub async fn balance_summary(State(state): State<AppState>, headers: HeaderMap) 
         ))
         .into_response();
     }
-    let accounts = match list(&state.pool) {
+    let accounts: Vec<Account> = match list(&state.pool) {
         Ok(accounts) => accounts,
         Err(err) => return Json(serde_json::json!({"error": err.to_string()})).into_response(),
     };
-    let summary = credits::summary(&accounts);
+    // A disabled account is out of dispatch, so its stale balance is not part of
+    // what a caller can spend. The admin view still lists every account.
+    let enabled: Vec<Account> = accounts
+        .into_iter()
+        .filter(|account| account.enabled)
+        .collect();
+    let summary = credits::summary(&enabled);
     // The aggregate, and nothing that names an account.
     Json(serde_json::json!({
         "balance": summary.get("balance").cloned().unwrap_or(serde_json::Value::Null),
@@ -92,6 +98,18 @@ pub async fn balance_summary(State(state): State<AppState>, headers: HeaderMap) 
         "updatedAt": summary.get("updatedAt").cloned().unwrap_or(serde_json::Value::Null),
     }))
     .into_response()
+}
+
+/// Clears the sweep flag however the handler exits.
+///
+/// A cancelled request or a panic used to leave `busy: true` until the process
+/// restarted; the drop guard makes the flag follow the guard's lifetime.
+struct SweepGuard;
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        SWEEPING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// `POST /admin/credits`: refresh every account's snapshot.
@@ -109,6 +127,7 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         body["busy"] = serde_json::Value::Bool(true);
         return Json(body).into_response();
     }
+    let _guard = SweepGuard;
     let accounts = list(&state.pool).unwrap_or_default();
     let mut refreshed = 0;
     let mut failed = 0;
@@ -116,10 +135,17 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         if index > 0 {
             tokio::time::sleep(state.settings.welfare_gap).await;
         }
-        if !account.is_ready() {
+        if !account.is_ready() && (account.refresh_token.is_empty() || !account.is_expired()) {
             continue;
         }
-        match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
+        match credits::fetch(
+            &mut account,
+            state.welfare.client(),
+            &state.auth,
+            &state.pool,
+        )
+        .await
+        {
             Ok(snapshot) => {
                 let updated = account.clone();
                 if let Err(err) = state.pool.update(&account.uid, |stored| {
@@ -141,7 +167,6 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
             }
         }
     }
-    SWEEPING.store(false, std::sync::atomic::Ordering::SeqCst);
     let accounts = list(&state.pool).unwrap_or_default();
     let mut body = credits::summary(&accounts);
     body["busy"] = serde_json::Value::Bool(false);
@@ -168,12 +193,16 @@ pub async fn detail(
         return Json(serde_json::json!({"error": format!("no account with uid {uid}")}))
             .into_response();
     };
-    let never_refreshed = account
-        .credits
-        .as_ref()
-        .is_none_or(|snapshot| snapshot.packages.is_empty());
+    let never_refreshed = account.credits.is_none();
     if query.wants_refresh() || never_refreshed {
-        match credits::fetch(&mut account, state.welfare.client(), &state.auth).await {
+        match credits::fetch(
+            &mut account,
+            state.welfare.client(),
+            &state.auth,
+            &state.pool,
+        )
+        .await
+        {
             Ok(snapshot) => {
                 // The local copy is updated as well as the pool: the answer
                 // below reads the account it just refreshed, not the stored one.

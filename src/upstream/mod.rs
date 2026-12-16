@@ -7,6 +7,7 @@
 
 pub mod body;
 pub mod open;
+mod sanitize;
 pub mod sse;
 
 pub use body::build_upstream_body;

@@ -10,6 +10,7 @@ pub mod events;
 pub mod routines;
 pub mod tasks;
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::account::Account;
@@ -20,6 +21,15 @@ use crate::welfare::tasks::{GrowthClient, GrowthTask, TaskKind};
 
 /// The pause between two upstream calls.
 const DEFAULT_GAP: Duration = Duration::from_millis(1000);
+
+/// Serialises whole welfare cycles across the scheduler and manual routes.
+///
+/// Two cycles reading the same "not checked in / tasks open" state would both
+/// POST the same daily actions. The lock is process-local; a second gateway
+/// process on the same accounts directory is already outside the storage
+/// contract.
+pub(crate) static RUN_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// How long to wait for the upstream to land a task's progress.
 const PROGRESS_POLLS: usize = 6;
@@ -33,6 +43,9 @@ pub struct WelfareReport {
     pub earned_credit: u32,
     /// Whether every routine that had work to do succeeded.
     pub ok: bool,
+    /// The routines that completed, so the scheduler can skip only those on a
+    /// later window of the same day.
+    pub completed: Vec<Routine>,
 }
 
 /// One routine of the welfare cycle.
@@ -139,6 +152,8 @@ pub struct WelfareOutcome {
     pub uid: String,
     /// Whether the cycle completed and every routine that had work succeeded.
     pub ok: bool,
+    /// The routines that completed in this cycle.
+    pub completed: Vec<Routine>,
     /// The credits that landed.
     pub earned_credit: u32,
     /// One line per routine, in the order they ran.
@@ -161,13 +176,47 @@ pub async fn run_account(
     plan: &WelfarePlan,
 ) -> WelfareOutcome {
     let uid = account.uid.clone();
+    if !account.has_personal_welfare() {
+        return WelfareOutcome {
+            uid,
+            ok: true,
+            completed: plan.routines.clone(),
+            earned_credit: 0,
+            logs: vec!["该账号没有个人成长/福利体系（企业号或 API Key），跳过".to_owned()],
+            error: None,
+        };
+    }
     match runner.run(&mut account, plan).await {
         Ok(report) => {
+            // Welfare is the main source of new credits, so a cycle that earned
+            // something refreshes the stored snapshot while it still knows the
+            // result. A failed billing call is logged by the refresh itself and
+            // never turned into a welfare failure.
+            let fetch_credits = report.earned_credit > 0;
+            let snapshot = if fetch_credits {
+                let client = runner.client().clone();
+                let auth = crate::auth::AuthFlow::new(client.clone());
+                match crate::credits::fetch(&mut account, &client, &auth, pool).await {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err) => {
+                        tracing::debug!("the credit refresh after welfare failed for {uid}: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(err) = pool.update(&uid, |stored| {
                 stored.last_checkin.clone_from(&account.last_checkin);
                 stored
                     .last_activity_report
                     .clone_from(&account.last_activity_report);
+                if let Some(snapshot) = snapshot {
+                    stored.credits = Some(snapshot);
+                }
+                if fetch_credits {
+                    stored.copy_refreshed_state(&account);
+                }
             }) {
                 tracing::warn!("cannot persist the welfare state of {uid}: {err}");
             }
@@ -186,6 +235,7 @@ pub async fn run_account(
             WelfareOutcome {
                 uid,
                 ok: report.ok,
+                completed: report.completed,
                 earned_credit: report.earned_credit,
                 logs: report.logs,
                 error: None,
@@ -196,6 +246,7 @@ pub async fn run_account(
             WelfareOutcome {
                 uid,
                 ok: false,
+                completed: Vec::new(),
                 earned_credit: 0,
                 logs: Vec::new(),
                 error: Some(err.to_string()),
@@ -259,13 +310,18 @@ impl WelfareRunner {
             .push(format!("开始为账号 {label} 运行福利自动化..."));
 
         for routine in &plan.routines {
-            match routine {
+            let ok = match routine {
                 Routine::Checkin => self.checkin(account, &mut report).await,
                 Routine::Activity => self.activity(account, &mut report).await,
                 Routine::Growth => self.growth(account, plan.claim, &mut report).await,
                 Routine::Travel => self.travel(account, &mut report).await,
                 Routine::Box => self.buddy_box(account, &mut report).await,
                 Routine::Butler => self.butler(account, &mut report).await,
+            };
+            if ok {
+                report.completed.push(*routine);
+            } else {
+                report.ok = false;
             }
         }
 
@@ -273,65 +329,103 @@ impl WelfareRunner {
     }
 
     /// The daily check-in.
-    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) {
+    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
         let checkin = Checkin::new(self.client.clone());
-        match checkin.run(account).await {
-            Ok(outcome) => report.logs.push(outcome.message),
-            Err(err) => report.logs.push(format!("! 签到失败: {err}")),
-        }
+        let ok = match checkin.run(account).await {
+            Ok(outcome) => {
+                report.logs.push(outcome.message);
+                outcome.ok
+            }
+            Err(err) => {
+                report.logs.push(format!("! 签到失败: {err}"));
+                false
+            }
+        };
         self.pause().await;
+        ok
     }
 
     /// The activity report, when the account is due for one.
-    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) {
+    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
         if !account.can_report_activity() {
-            return;
+            return true;
         }
         let activity = ActivityReport::new(self.client.clone());
-        match activity.run(account, &self.growth).await {
-            Ok(outcome) => report.logs.push(outcome.message),
-            Err(err) => report.logs.push(format!("! 活跃上报失败: {err}")),
-        }
+        let ok = match activity.run(account, &self.growth).await {
+            Ok(outcome) => {
+                report.logs.push(outcome.message);
+                outcome.ok
+            }
+            Err(err) => {
+                report.logs.push(format!("! 活跃上报失败: {err}"));
+                false
+            }
+        };
         self.pause().await;
+        ok
     }
 
     /// The growth tasks: accept, light, claim.
-    async fn growth(&self, account: &mut Account, claim: bool, report: &mut WelfareReport) {
+    async fn growth(&self, account: &mut Account, claim: bool, report: &mut WelfareReport) -> bool {
         match self.growth_tasks(account, claim, report).await {
-            Ok(earned) => report.earned_credit += earned,
-            Err(err) => report.logs.push(format!("! 成长任务失败: {err}")),
+            Ok(earned) => {
+                report.earned_credit += earned;
+                true
+            }
+            Err(err) => {
+                report.logs.push(format!("! 成长任务失败: {err}"));
+                false
+            }
         }
     }
 
     /// The cat travel.
-    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) {
+    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
         let travel = CatTravel::new(self.client.clone());
-        match travel.run(account).await {
+        let ok = match travel.run(account).await {
             Ok(outcome) => {
                 report.logs.push(format!("猫猫日常: {}", outcome.message));
                 report.earned_credit += outcome.credit;
+                outcome.ok
             }
-            Err(err) => report.logs.push(format!("! 猫猫旅行失败: {err}")),
-        }
+            Err(err) => {
+                report.logs.push(format!("! 猫猫旅行失败: {err}"));
+                false
+            }
+        };
         self.pause().await;
+        ok
     }
 
     /// The buddy blind boxes.
-    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) {
+    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
         let box_routine = BuddyBox::new(self.client.clone());
-        match box_routine.run(account).await {
-            Ok(outcome) => report.logs.push(format!("Buddy 盲盒: {}", outcome.message)),
-            Err(err) => report.logs.push(format!("! Buddy 盲盒失败: {err}")),
-        }
+        let ok = match box_routine.run(account).await {
+            Ok(outcome) => {
+                report.logs.push(format!("Buddy 盲盒: {}", outcome.message));
+                outcome.ok
+            }
+            Err(err) => {
+                report.logs.push(format!("! Buddy 盲盒失败: {err}"));
+                false
+            }
+        };
         self.pause().await;
+        ok
     }
 
     /// The streak butler.
-    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) {
+    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) -> bool {
         let butler = StreakButler::new(self.client.clone());
         match butler.run(account).await {
-            Ok(outcome) => report.logs.push(format!("连登管家: {}", outcome.message)),
-            Err(err) => report.logs.push(format!("! 连登管家失败: {err}")),
+            Ok(outcome) => {
+                report.logs.push(format!("连登管家: {}", outcome.message));
+                outcome.ok
+            }
+            Err(err) => {
+                report.logs.push(format!("! 连登管家失败: {err}"));
+                false
+            }
         }
     }
 
@@ -342,7 +436,7 @@ impl WelfareRunner {
         claim: bool,
         report: &mut WelfareReport,
     ) -> Result<u32> {
-        let tasks = self.growth.tasks(account, false).await?;
+        let tasks = self.growth.tasks(account).await?;
         if tasks.is_empty() {
             report
                 .logs
@@ -360,24 +454,39 @@ impl WelfareRunner {
         // Accept everything that is still unaccepted.
         let needs_accept: Vec<String> = tasks
             .iter()
-            .filter(|task| {
-                task.status == "not_accepted"
-                    && task.task_type != "auto"
-                    && crate::welfare::tasks::spec_for(&task.code)
-                        .is_none_or(|spec| spec.unforgeable_reason.is_empty())
-            })
+            .filter(|task| task_needs_accept(task))
             .map(|task| task.code.clone())
             .collect();
         if !needs_accept.is_empty() {
-            let outcome = self.growth.accept(account, &needs_accept, false).await?;
-            report
-                .logs
-                .push(format!("已接取 {} 个任务", outcome.accepted.len()));
+            let outcome = self.growth.accept(account, &needs_accept).await?;
+            log_accept(report, &outcome, "已接取");
             self.pause().await;
         }
 
-        // Re-read so the progress below sees the accepted state.
-        let tasks = self.growth.tasks(account, false).await?;
+        // Re-read so the progress below sees the accepted state. The upstream
+        // occasionally rejects a whole batch transiently, so retry the codes
+        // that are still unaccepted once before giving up on them.
+        let mut tasks = self.growth.tasks(account).await?;
+        let still: Vec<String> = tasks
+            .iter()
+            .filter(|task| task_needs_accept(task))
+            .map(|task| task.code.clone())
+            .collect();
+        if !still.is_empty() {
+            report
+                .logs
+                .push(format!("仍有 {} 个任务未接取，重试一次", still.len()));
+            let outcome = self.growth.accept(account, &still).await?;
+            log_accept(report, &outcome, "重新接取");
+            self.pause().await;
+            tasks = self.growth.tasks(account).await?;
+        }
+        let pending = tasks.iter().filter(|task| task_needs_accept(task)).count();
+        if pending > 0 {
+            report
+                .logs
+                .push(format!("! 仍有 {pending} 个任务未接取，本轮跳过这些任务"));
+        }
         for task in tasks.iter().filter(|task| task.task_type != "auto") {
             earned += self.progress_one(account, task, claim, report).await;
         }
@@ -408,7 +517,7 @@ impl WelfareRunner {
         if task.status == "claimed" {
             return 0;
         }
-        if task.current >= task.target {
+        if task.current >= task.target || task.status == "completed" {
             if !claim {
                 report
                     .logs
@@ -451,11 +560,19 @@ impl WelfareRunner {
         ));
         let kind = kind_for(&task.code);
         for index in 0..need {
-            let events = crate::welfare::events::build_events(account, kind, index);
-            if let Err(err) = self.growth.report(account, &events).await {
-                report
+            // Continue the event ids from the task's current progress; reusing
+            // an id the upstream has already counted never advances it.
+            let base = task.current.saturating_add(index);
+            let expert = crate::welfare::tasks::fixed_expert(&task.code);
+            let events = crate::welfare::events::build_events_for(account, kind, base, expert);
+            match self.growth.report(account, &events).await {
+                Ok(true) => {}
+                Ok(false) => report
                     .logs
-                    .push(format!("! 任务 [{}] 事件上报失败: {err}", spec.name));
+                    .push(format!("! 任务 [{}] 事件被上游拒绝", spec.name)),
+                Err(err) => report
+                    .logs
+                    .push(format!("! 任务 [{}] 事件上报失败: {err}", spec.name)),
             }
             if index + 1 < need {
                 self.pause().await;
@@ -516,7 +633,7 @@ impl WelfareRunner {
         let mut current = task.current;
         for attempt in 0..PROGRESS_POLLS {
             self.pause().await;
-            let Ok(tasks) = self.growth.tasks(account, false).await else {
+            let Ok(tasks) = self.growth.tasks(account).await else {
                 break;
             };
             let Some(fresh) = tasks.iter().find(|candidate| candidate.code == task.code) else {
@@ -526,8 +643,14 @@ impl WelfareRunner {
             if current >= task.target || fresh.status == "completed" || fresh.status == "claimed" {
                 break;
             }
-            if current > task.current && attempt < 2 {
-                // The progress is still moving, so it is worth waiting longer.
+            if current > task.current {
+                // The progress is still moving, so keep polling until the
+                // budget runs out.
+                continue;
+            }
+            if attempt < 2 {
+                // The first few polls are the normal landing window: a task
+                // that has not moved yet may still be about to.
                 continue;
             }
             break;
@@ -540,6 +663,36 @@ impl WelfareRunner {
         if !self.gap.is_zero() {
             tokio::time::sleep(self.gap).await;
         }
+    }
+}
+
+/// Whether a fetched task still needs to be accepted.
+fn task_needs_accept(task: &crate::welfare::tasks::GrowthTask) -> bool {
+    task.status == "not_accepted"
+        && task.task_type != "auto"
+        && crate::welfare::tasks::spec_for(&task.code)
+            .is_none_or(|spec| spec.unforgeable_reason.is_empty())
+}
+
+/// Reports the outcome of one acceptance batch.
+fn log_accept(
+    report: &mut WelfareReport,
+    outcome: &crate::welfare::tasks::AcceptOutcome,
+    verb: &str,
+) {
+    if !outcome.accepted.is_empty() {
+        report
+            .logs
+            .push(format!("{verb} {} 个任务", outcome.accepted.len()));
+    }
+    if !outcome.ok || !outcome.failed.is_empty() {
+        let failed = outcome.failed.len();
+        let why = if outcome.message.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", outcome.message)
+        };
+        report.logs.push(format!("! 接取未成功 {failed} 个{why}"));
     }
 }
 

@@ -167,7 +167,9 @@ a `Retry-After`, not a silent lockout.
 
 The derivation runs on a blocking thread, so 600,000 PBKDF2 iterations never
 occupy an async worker — which matters, because a login is a request like any
-other and the gateway keeps serving chats while one is being checked.
+other and the gateway keeps serving chats while one is being checked. A wrong
+current password on `POST /admin/password` is `401` with its own message, and
+every `/admin/*` answer carries `Cache-Control: no-store`.
 
 ## Sign an account in
 
@@ -224,8 +226,9 @@ curl -s -X POST http://127.0.0.1:8788/admin/accounts \
 ```
 
 The account is written to `accounts/<uid>.json` **and** added to the pool the
-dispatcher reads, so the next request can use it. Two consecutive chats after
-this import alternate between the two accounts:
+dispatcher reads, so the next request can use it. Two new conversations after
+this import start alternating between the two accounts (one conversation
+prefers the account that served its previous turn):
 
 ```
 POST /v2/chat/completions  X-User-Id: demo-uid-0001
@@ -233,7 +236,13 @@ POST /v2/chat/completions  X-User-Id: demo-uid-0002
 ```
 
 A credential with no `uid` and no readable access token is refused rather than
-stored as an empty account.
+stored as an empty account. Static `ck_` / `pt_` API keys are refused with a
+clear `400`: only device-code or exported OAuth credentials are supported.
+
+Re-importing or signing in again for an existing uid keeps the operator's
+`enabled`, `tasksEnabled`, `priority`, restriction window, credit snapshot and
+welfare timestamps; only the credential and identity fields are replaced. To
+enable or disable an account, use `PATCH`.
 
 ## Read and change the pool
 
@@ -250,7 +259,8 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 The listing never carries a token: it has to be safe to log and to hand to a
 browser. `state` is the account's own explanation of why it cannot serve —
 `ready`, `disabled`, `access token expired`, `login expired — sign in again
-with POST /admin/login`, or `cooling down for Ns`.
+with POST /admin/login`, `cooling down for Ns`, `restricted by upstream for Ns`,
+or the explicit rejection of a static `ck_`/`pt_` key.
 
 Change one in place, without touching the file:
 
@@ -457,8 +467,18 @@ counts rather than values:
 | `POST /v1/responses/compact` | `OpenAI` Responses (compaction) |
 
 Each route is also mounted without the `/v1` prefix, so a client configured with
-either base URL works. The key goes in `Authorization: Bearer <key>`; the
-Anthropic routes also accept `x-api-key` with an `anthropic-version` header.
+either base URL works. The key goes in `Authorization: Bearer <key>` (the scheme
+is matched case-insensitively and quotes are unwrapped) or in `x-api-key`,
+`api-key` or `x-auth-token`; every API route accepts all four, so an Anthropic
+SDK sending `x-api-key` works as readily as an `OpenAI` client sending a bearer.
+Admin routes read only `Authorization`.
+
+A JSON request body is read up to `WB_MAX_PAYLOAD_BYTES` (16 MiB by default).
+A larger one answers `413` and malformed JSON answers `400`, both in the route
+family's JSON error shape; authentication is checked before the body, so an
+unauthenticated caller gets `401` instead. Up to `WB_MAX_CONCURRENT_CHAT` chats
+(8 by default) may be in flight; beyond that a request answers `503` at once
+rather than queueing.
 
 Non-streaming chat folds the upstream's stream into one object:
 
@@ -576,21 +596,42 @@ event: response.reasoning_summary_text.done / …part.done
 event: response.output_item.done   (reasoning)
 event: response.output_text.done / response.content_part.done
 event: response.output_item.done   (message)
-event: response.completed
+event: response.completed          (response.output carries every item)
 ```
 
-Two behaviours are worth knowing before building on it:
+The `response.completed` envelope includes the same full `output` list a
+non-streaming turn returns, so a client that reads only the terminal event does
+not see an empty response. A turn that produced reasoning but no text or tool
+call ends in `response.failed` with `empty_reasoning_only` for the client to
+retry; a length stop remains `incomplete` with `max_output_tokens`.
+
+Behaviours worth knowing before building on it:
 
 - **The gateway stores no response state.** A turn carrying
   `previous_response_id` is answered `400` with that reason rather than being
   served with the context quietly missing — the one exception is
   `/v1/responses/compact`, which asks for a handoff summary instead of a
   continuation and therefore has nothing to replay.
+- **Compaction returns a compaction item.** A `/v1/responses/compact` turn (or a
+  `compaction_trigger` input) answers with one `{"type":"compaction"}` item in
+  `output`; its `encrypted_content` is the gateway's own opaque base64 summary.
+  Sending that item back in `input` replays the summary as a system message.
 - **Namespace tools are flattened.** A client that declares
   `{"type":"namespace","name":"db","tools":[…]}` has those calls sent upstream as
   `db__query`, because the upstream only understands flat functions; the call is
-  renamed back to `query` on the way out, and the response echoes the tool list
-  the client actually sent.
+  renamed back to `query` with `"namespace":"db"` on the way out, and the
+  response echoes the tool list the client actually sent. Replayed calls carrying
+  `namespace` are flattened the same way.
+- **Custom tools are downgraded and restored.** A `{"type":"custom"}` tool is
+  offered upstream as a function with a single string `input`; a call to it comes
+  back as `custom_tool_call` with the raw payload in `input`, and a replayed
+  `custom_tool_call`/`custom_tool_call_output` pair is accepted. `agent_message`
+  and compaction items in the input are replayed too, and image parts survive
+  history replay.
+- **Reasoning history is replayed where it belongs.** `reasoning` items attach to
+  the assistant turn they explain; a trailing reasoning item attaches to the
+  preceding assistant turn; a user or tool turn in between does not inherit it.
+  Inline `reasoning_content` and `tool_calls` on a message item are preserved.
 
 A request that cannot be served is answered in the vocabulary of the route it
 came in from, so a client's own error parser keeps working. With no usable
@@ -604,13 +645,18 @@ account:
 
 ## How the queue picks an account
 
-Dispatch is per request and deliberately simple: filter to the accounts that can
-serve the region, group them by priority, and round-robin inside the highest
-group that still has a free slot, skipping anything cooling down or already in
-flight. One account may hold two requests at a time
-(`MAX_IN_FLIGHT_PER_ACCOUNT`); when every candidate is busy the request waits up
-to `WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a busy pool is a
-transient state rather than a configuration error.
+Dispatch filters to the accounts that can serve the region, groups them by
+priority, and inside the highest group that still has a free slot prefers the
+account that served this conversation recently; otherwise it round-robins. That
+preference is what keeps the upstream's prompt cache warm across turns: a
+conversation remembers its last three accounts for two hours (up to 5,000
+conversations), and a failure demotes an account rather than forgetting the
+whole history. See [Architecture](architecture.md#conversation-affinity).
+
+One account may hold two requests at a time (`MAX_IN_FLIGHT_PER_ACCOUNT`); when
+every candidate is busy the request waits asynchronously up to
+`WB_ACCOUNT_SLOT_WAIT_SECS` before failing, because a busy pool is a transient
+state rather than a configuration error.
 
 Priority is the knob that decides which of those accounts is preferred:
 
@@ -635,10 +681,20 @@ demo-uid-0003 priority 0   ready
 
 A request that fails moves to the next account, so one throttled credential
 never fails a whole turn — up to `MAX_ATTEMPTS` (4) tries. A `401` refreshes the
-token once and retries the same account before rotating away. A failed account
-is parked for 60 seconds and the reason recorded on the file, which is what
-`/admin/accounts` then shows. A host with no network path is treated as this
-machine's problem, not the account's, so it does not park anything.
+token once (serialised per account, and skipped if another request already
+refreshed it) and retries the same account before rotating away. A failed
+account is parked for 60 seconds and the reason recorded on the file, which is
+what `/admin/accounts` then shows. A host with no network path is treated as
+this machine's problem, not the account's, so it does not park anything.
+
+A `403` with the upstream's account-restriction code (`11140`) is different: the
+credential is parked for two hours and the request is **not** rotated to another
+account, because retrying the same request across the pool is how one
+restriction becomes a wave. Two distinct accounts restricted within 15 minutes
+pause dispatch for 30 minutes; a `403` with any other body is passed back as a
+request error without parking the account. The same rule is what makes
+`400` / `404` / `405` / `413` / `415` / `422` cheap to answer: those are the
+caller's mistake, not the credential's.
 
 ### A rate limit is about a model, not an account
 
@@ -650,8 +706,8 @@ do so only after a request had already been spent to discover the limit.
 
 Instead a `429` records a **model cooldown**: that account, that model, until the
 window lapses. The window is the upstream's own `Retry-After` when it sends one
-and 60 seconds when it does not, clamped to an hour so a header that is really a
-date cannot park a model for a day. A success through the same account and model
+and 60 seconds when it does not, clamped to six hours so a malformed header
+cannot park a model for a day. A success through the same account and model
 lifts it immediately, because that is the upstream saying the limit is gone.
 
 The dispatcher consults the registry *before* it leases an account:
@@ -683,11 +739,14 @@ curl -s -X DELETE -H 'Authorization: Bearer <token>' \
 
 The cost of lifting is one wasted request per model the next time each is
 called, which is cheaper than a restart and far cheaper than a model that stays
-parked for an hour.
+parked for hours.
 
-The state is deliberately not persisted: a window is minutes long, so a restart
-losing it costs one wasted request at worst, and writing a file on every rate
-limit would spend a disk write on information that expires on its own.
+Cooldowns and quota windows are process-local and deliberately not persisted:
+a restart can spend one more request on a model that was still cooling, which
+is cheaper than writing a file for every window. The long-lived account
+restriction (`restrictedUntil`) is the exception and is persisted in the
+credential file. The reference's persistent quota-window file and active
+window probe are not ported.
 
 ### What the upstream says about a model's quota
 
@@ -718,12 +777,14 @@ would have served would be this gateway inventing a limit.
 A model the upstream has never described a window for is absent rather than
 zero — an unknown share is not an empty one.
 
-Requests carry a session key: the `x-session-id` / `x-conversation-id` headers,
-the payload's `session_id` / `conversation_id`, or — when the client sends
-nothing — one derived from the conversation's opening messages. That key becomes
-the upstream conversation id, so a multi-turn conversation that stays on one
-account keeps its prompt cache warm. The account itself is still chosen per
-request, round-robin inside its priority band.
+Requests carry a session key: the `x-conversation-id` / `x-session-id` headers
+(and their `conversation-id` / `session-id` spellings), `x-claude-code-session-id`
+/ `x-deepseek-harness-session-id`, the payload's or `metadata`'s
+`conversation_id` / `session_id`, or `prompt_cache_key`; when the client sends
+nothing, the key is derived from the first system message and first user message
+only. That key becomes the upstream conversation id and the key of the account
+affinity described under [How the queue picks an account](#how-the-queue-picks-an-account).
+It is stable from the first turn: appended turns do not change it.
 
 ## Read the credit balance
 
@@ -767,8 +828,9 @@ curl -s -H 'Authorization: Bearer key-one' localhost:8788/v1/balance-summary
 ```
 
 The aggregate only: a caller holding a chat key has no business learning which
-account served it, so no per-account rows travel on that route. Refresh it the
-same way, with `POST /admin/credits`.
+account served it, so no per-account rows travel on that route. It counts only
+`enabled` accounts, so a retired account's stale balance is not offered as
+spendable. Refresh it the same way, with `POST /admin/credits`.
 
 To take or renew the snapshots:
 
@@ -782,7 +844,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 
 The sweep walks the pool with the same pause the welfare loop uses. One already
 in flight is reported as `busy: true` and answered immediately with the current
-snapshots, rather than queuing a second sweep behind it.
+snapshots, rather than queuing a second sweep behind it. It attempts an expired
+token when a refresh token is present, so one billing `401` can recover the
+credential; a cycle that earns credits refreshes that account's snapshot before
+returning, so the balance route is not stale after the routine that changed it.
 
 ### What the balance is made of, and when it lapses
 
@@ -842,17 +907,39 @@ usable balance with zeros.
 
 ## Run the welfare cycle
 
-The background loop runs inside `serve`, wakes once a minute and gives each
-account **one** welfare cycle per local day. A matching hour window opens that
-cycle: `WB_CHECKIN_HOURS` (0 and 8), `WB_TRAVEL_HOURS` (1 and 9) and
-`WB_CAT_HOURS` (1); `WB_KEEPALIVE_HOURS` (2) refreshes a token that needs it
-without repeating the routines. The same cycle covers all six routines, so the
-first matching window does the day's work and the rest of the window — and any
-later window that day — is skipped. The date the cycle last ran is remembered in
-memory; a restart in the same window can repeat it once. Each account is
-staggered by two seconds and the calls are spaced by `WB_WELFARE_GAP_SECS`, the
-upstream's anti-bot floor. `WB_WELFARE_ENABLED=false` turns the loop off without
-touching the API.
+The background loop runs inside `serve` and wakes once a minute. Each matching
+hour window names its own routines rather than one lumped cycle:
+
+| Window | Routines |
+|--------|----------|
+| `WB_CHECKIN_HOURS` (0 and 8) | check-in, activity report, growth tasks |
+| `WB_TRAVEL_HOURS` (1 and 9) | cat travel, buddy box, streak butler |
+| `WB_CAT_HOURS` (1) | growth tasks, so the night-owl task gets its window even when no check-in hour does |
+| `WB_KEEPALIVE_HOURS` (2) | refresh tokens that need it, for every account |
+
+A routine that succeeded is remembered for the rest of the local day and skipped
+by later windows; a routine that failed stays eligible, which is what puts the
+second check-in and travel slots to work as retries. Any matching window also
+refreshes an expiring token, and keepalive covers every account even when its
+task switch is off. The per-day memory is process-local: a restart inside the
+same window can repeat a successful routine once. Each account is staggered by
+two seconds and the calls are spaced by `WB_WELFARE_GAP_SECS`, the upstream's
+anti-bot floor. `WB_WELFARE_ENABLED=false` turns the loop off without touching
+the API.
+
+`tasksEnabled` selects the accounts the cycle may touch; `enabled` controls API
+dispatch only, so a dispatch-disabled account can still run its daily welfare
+when its task switch is on. Enterprise accounts and static API keys have no
+personal welfare system and are skipped. The background loop and a manual
+`POST /admin/welfare` share one process-local run lock; manual runs also stagger
+their accounts.
+
+The growth catalogue covers the PC activity tasks the reference documents
+(`WorkBuddy_Valorant`, `workstation_expert`, the `expert_use_*` tasks and
+`Sequential_Tasks_7`) and sends the fixed expert id where the upstream accepts
+only that expert. The mini-program-only task set is not implemented, and an
+unknown task code that the live list returns is logged and skipped rather than
+guessed.
 
 To drive one cycle by hand — before the window opens, or to check what an
 account would get:
@@ -912,8 +999,9 @@ skips the POST instead of repeating the action.
 
 ## Read the log
 
-Everything the gateway records — an operator action, a welfare cycle, a failed
-refresh, a catalogue that could not be reached — is kept in a bounded ring and
+Everything the gateway records — an accepted chat with its model, account prefix,
+stream flag and time to admission; an operator action; a welfare cycle; a failed
+refresh; a catalogue that could not be reached — is kept in a bounded ring and
 served over HTTP, so a panel can show what happened while you were away without
 shell access to the host.
 
@@ -1011,7 +1099,8 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # or ANTHROPIC_API_KEY
 ```
 
 The model ids are the upstream's own, so read them from `/v1/models` rather than
-assuming a vendor's naming.
+assuming a vendor's naming. The Anthropic SDK sends its key as `x-api-key`, which
+the gateway accepts alongside the bearer form.
 
 ## Running it in a container
 
@@ -1061,9 +1150,17 @@ Use an account you own, not a primary account.
 | `…: login expired — sign in again with POST /admin/login` | the upstream killed the credential | `POST /admin/login` again |
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
 | `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 | add accounts, or raise `WB_ACCOUNT_SLOT_WAIT_SECS` |
+| `too many concurrent chat requests (limit N)` | the global chat cap is held by in-flight replies | retry, or raise `WB_MAX_CONCURRENT_CHAT` |
+| `413` with `request body exceeds the N byte limit` | the JSON body is over the configured cap | raise `WB_MAX_PAYLOAD_BYTES`, or send less context |
+| `static API keys (ck_/pt_) are not supported` | an import or refresh used a static platform key | sign in with the device-code flow and use that credential |
+| `restricted by upstream for Ns` on an account | the upstream returned `403 / 11140` for that credential | wait for the window; do not rotate the same request across accounts |
+| `upstream account restriction in effect; dispatch is paused for Ns` | two accounts were restricted inside 15 minutes and the pool paused itself | wait out the hold; a restart clears the in-memory hold but not the per-account restriction |
+| `empty upstream stream` or `empty_reasoning_only` | the upstream returned no usable output | retry the turn; check the model's reasoning level if it keeps spending the whole budget on thinking |
 | `401` with `missing or invalid API key` | the client key is not in `WB_API_KEYS` | check the key, or unset `WB_API_KEYS` for an open gateway |
 | `401` with `missing or invalid admin credential` | no session, and the key is not in `WB_ADMIN_KEYS` | sign in with `POST /admin/session`, or send the admin key |
 | `429` with `too many login attempts` | five wrong passwords inside a minute | wait for the `Retry-After`, then try again |
+| `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
+| `400` with `invalid JSON body` | the request body was not valid JSON | check the body; the error names the parse failure |
 | the startup says a password was generated and you missed it | the one-time print scrolled past | delete `accounts/auth.json` and restart; a new one is minted |
 | `/v1/models` lists ids you did not expect | the bundled snapshot is answering | the upstream fetch failed; check the network and that an account is `ready` |
 | `/admin/accounts` is empty after an import | the import was refused | the answer says why; a credential with no uid is rejected |

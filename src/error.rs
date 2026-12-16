@@ -136,8 +136,18 @@ impl Error {
             Self::TokenExpired(_) => "authentication_error",
             Self::NoAccount(_) => "overloaded_error",
             Self::RateLimited { .. } => "rate_limit_error",
+            // A pass-through upstream status should read like the same status
+            // from Anthropic, rather than every 4xx becoming `api_error`.
+            Self::Upstream { status, .. } => match *status {
+                400 | 422 => "invalid_request_error",
+                401 => "authentication_error",
+                403 => "permission_error",
+                404 => "not_found_error",
+                429 => "rate_limit_error",
+                503 | 529 => "overloaded_error",
+                _ => "api_error",
+            },
             Self::LocalNetwork(_)
-            | Self::Upstream { .. }
             | Self::UpstreamStream(_)
             | Self::Store(_)
             | Self::Io(_)
@@ -177,5 +187,25 @@ impl Error {
                 "message": self.to_string(),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_error_types_follow_the_upstream_status() {
+        let upstream = |status| Error::Upstream {
+            status,
+            detail: String::new(),
+        };
+        assert_eq!(upstream(400).anthropic_type(), "invalid_request_error");
+        assert_eq!(upstream(401).anthropic_type(), "authentication_error");
+        assert_eq!(upstream(403).anthropic_type(), "permission_error");
+        assert_eq!(upstream(404).anthropic_type(), "not_found_error");
+        assert_eq!(upstream(429).anthropic_type(), "rate_limit_error");
+        assert_eq!(upstream(529).anthropic_type(), "overloaded_error");
+        assert_eq!(upstream(500).anthropic_type(), "api_error");
     }
 }

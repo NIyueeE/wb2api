@@ -13,7 +13,7 @@
 | `src/account.rs` | 凭证模型、JWT 声明、出站头集 |
 | `src/store.rs` | `accounts/` 下每个账号一个 JSON 文件 |
 | `src/storage.rs` | 凭证与口令文件的原子写入，权限仅属主 |
-| `src/pool.rs` | 选择、冷却与在飞名额 |
+| `src/pool.rs` | 优先级选号、会话亲和、冷却、风控暂停与在飞名额 |
 | `src/http.rs` | 共享 `reqwest` 客户端与 JSON 辅助函数 |
 | `src/auth.rs` | 设备流登录与令牌轮换 |
 | `src/password.rs` | 管理口令：PBKDF2 摘要、校验、修改 |
@@ -21,8 +21,9 @@
 | `src/session.rs` | 内存会话与登录限流预算 |
 | `src/catalog.rs` | 模型目录及其内置兜底快照 |
 | `src/upstream/mod.rs` | `ChatChannel` trait：测试与替换通道的接缝 |
-| `src/upstream/body.rs` | 出站请求体构造与净化 |
-| `src/upstream/open.rs` | 带账号故障转移的 `WorkBuddy` 通道 |
+| `src/upstream/body.rs` | 出站请求体构造、工具 schema 归一、工具调用修复与思考历史 |
+| `src/upstream/sanitize.rs` | 消息、工具描述和工具参数中的客户端指纹清洗 |
+| `src/upstream/open.rs` | 带重试、故障转移、令牌刷新与风控处理的 `WorkBuddy` 通道 |
 | `src/upstream/sse.rs` | 帧读取与非流式折叠 |
 | `src/api/mod.rs` | 路由、共享状态、面向客户端的错误映射 |
 | `src/api/openai.rs` | `GET /v1/models`、`POST /v1/chat/completions` |
@@ -41,12 +42,12 @@
 | `src/api/models_config.rs` | 对外模型列表：读、设、清 |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions 转换 |
 | `src/api/stream.rs` | 两个面向客户端的 SSE 转换器 |
-| `src/api/session.rs` | 会话键的提取与派生 |
-| `src/welfare/mod.rs` | 周期 runner |
+| `src/api/session.rs` | 会话键提取，以及用于账号亲和的稳定开场 |
+| `src/welfare/mod.rs` | 周期 runner、例程结果与到账后的积分刷新 |
 | `src/welfare/tasks.rs` | 任务目录及其调用 |
 | `src/welfare/events.rs` | 点亮任务的事件 payload |
 | `src/welfare/routines.rs` | 签到、活跃、旅行、盲盒、连登管家 |
-| `src/scheduler.rs` | 后台循环及其小时窗口 |
+| `src/scheduler.rs` | 后台循环、按窗口分派的例程与每日完成记忆 |
 | `tests/cli.rs` | 二进制冒烟测试 |
 | `tests/api.rs` | 基于桩上游通道的路由测试 |
 | `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |

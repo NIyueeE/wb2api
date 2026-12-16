@@ -9,12 +9,13 @@
 //! the state of it, and the caller decides who waits.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::account::{Account, jwt_exp, jwt_uid};
 use crate::error::{Error, Result};
 use crate::http::HttpClient;
+use crate::pool::AccountPool;
 use crate::realm::Realm;
 
 /// The endpoint that mints a login `state`.
@@ -248,6 +249,11 @@ impl AuthFlow {
     ///
     /// Returns an error when the upstream refuses the refresh.
     pub async fn refresh(&self, account: &mut Account) -> Result<()> {
+        if crate::credits::is_api_key(&account.access_token) {
+            return Err(Error::TokenExpired(
+                "static API keys (ck_/pt_) cannot be refreshed; sign in again".to_owned(),
+            ));
+        }
         if account.refresh_token.is_empty() {
             account.token_expired = true;
             return Err(Error::TokenExpired(
@@ -269,8 +275,7 @@ impl AuthFlow {
         let payload = match self.client.post_json(&url, &headers, Some(b"{}")).await {
             Ok(payload) => payload,
             Err(err) => {
-                let message = err.to_string();
-                if message.contains("401") || message.contains("Unauthorized") {
+                if refresh_refused(&err) {
                     account.token_expired = true;
                     return Err(Error::TokenExpired(
                         "login expired (HTTP 401) — sign in again".to_owned(),
@@ -306,9 +311,65 @@ impl AuthFlow {
                 .or_else(|| jwt_exp(&token))
                 .unwrap_or(0),
         );
-        account.token_expired = false;
-        account.note_success();
+        account.note_refreshed();
         Ok(())
+    }
+
+    /// Refreshes one stored account under its per-account lock.
+    ///
+    /// The upstream rotates the refresh token on every success, so two
+    /// concurrent refreshes with the same old token would consume it twice and
+    /// leave one caller holding a dead credential. `observed_access_token` is
+    /// the token the caller's attempt used: if the stored token has already
+    /// changed, another caller refreshed (or re-logged in) and the latest
+    /// account is returned without spending another request.
+    ///
+    /// Only the fields a refresh changes are written back, so a concurrent
+    /// operator edit (disable, priority, tasks) or a welfare timestamp is not
+    /// reverted. A long `restrictedUntil` window is preserved as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the account is unknown, the upstream refuses the
+    /// refresh, or the persistence of the new token fails.
+    pub async fn refresh_for(
+        &self,
+        pool: &AccountPool,
+        uid: &str,
+        observed_access_token: &str,
+    ) -> Result<Account> {
+        let lock = refresh_lock(uid);
+        let _guard = lock.lock().await;
+        let mut latest = pool
+            .store()?
+            .get(uid)
+            .cloned()
+            .ok_or_else(|| Error::Store(format!("no account with uid {uid}")))?;
+        if !observed_access_token.is_empty() && latest.access_token != observed_access_token {
+            tracing::debug!("the token of {uid} changed while this request was in flight");
+            return Ok(latest);
+        }
+        match self.refresh(&mut latest).await {
+            Ok(()) => {
+                if let Err(err) = pool.update(uid, |stored| {
+                    stored.copy_refreshed_state(&latest);
+                }) {
+                    tracing::warn!("cannot persist the refreshed token of {uid}: {err}");
+                    return Err(err);
+                }
+                Ok(latest)
+            }
+            Err(err) => {
+                if latest.token_expired
+                    && let Err(update_err) = pool.update(uid, |stored| {
+                        stored.token_expired = true;
+                    })
+                {
+                    tracing::warn!("cannot persist the expired token state of {uid}: {update_err}");
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Drops a login that is no longer wanted.
@@ -372,6 +433,37 @@ fn urlencode(value: &str) -> String {
     out
 }
 
+/// Whether a refresh failure is the upstream refusing the credential itself.
+///
+/// A proxy or gateway in front of the refresh endpoint can answer a 401 HTML
+/// page. Treating every string containing "401" as a dead credential would mark
+/// a healthy account as expired; only a 401 whose body is the upstream's JSON
+/// envelope is taken as the credential being refused.
+fn refresh_refused(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Upstream { status: 401, detail } if detail.trim_start().starts_with('{')
+    )
+}
+
+/// The per-account refresh locks shared by every caller in the process.
+///
+/// The gateway creates several `AuthFlow` instances (chat, scheduler, admin,
+/// credits); a lock living on one of them would not serialise the others.
+static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The refresh lock of one account.
+fn refresh_lock(uid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = REFRESH_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks
+        .entry(uid.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +473,25 @@ mod tests {
         assert_eq!(urlencode("CLI"), "CLI");
         assert_eq!(urlencode("a b"), "a%20b");
         assert_eq!(urlencode("a/b?c"), "a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn a_refresh_failure_is_dead_only_for_a_json_401() {
+        assert!(refresh_refused(&Error::Upstream {
+            status: 401,
+            detail: r#"{"code":401,"msg":"token expired"}"#.to_owned(),
+        }));
+        assert!(!refresh_refused(&Error::Upstream {
+            status: 401,
+            detail: "<html><body>401 Unauthorized</body></html>".to_owned(),
+        }));
+        assert!(!refresh_refused(&Error::Upstream {
+            status: 502,
+            detail: r#"{"code":401}"#.to_owned(),
+        }));
+        assert!(!refresh_refused(&Error::LocalNetwork(
+            "no route".to_owned()
+        )));
     }
 
     #[test]
@@ -460,5 +571,33 @@ mod tests {
             Ok(LoginStatus::Failed(reason)) => assert!(reason.contains("state not recognised")),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_stale_caller_reuses_a_token_that_was_already_refreshed() {
+        let dir = std::env::temp_dir().join(format!("wb2api-auth-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = crate::store::AccountStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
+        store
+            .upsert(Account::from_json(&serde_json::json!({
+                "uid": "u1",
+                "realm": "cn",
+                "accessToken": "new-token",
+                "refreshToken": "refresh",
+            })))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let pool = crate::pool::AccountPool::new(store);
+        let Ok(client) = HttpClient::new() else {
+            return;
+        };
+        let flow = AuthFlow::new(client);
+        // The caller's attempt used `old-token`; another caller already stored
+        // `new-token`, so no refresh request should be sent.
+        let refreshed = flow
+            .refresh_for(&pool, "u1", "old-token")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(refreshed.access_token, "new-token");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

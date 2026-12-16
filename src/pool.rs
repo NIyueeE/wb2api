@@ -7,7 +7,9 @@
 //! request that fails moves to the next account, so one throttled credential
 //! never fails a whole turn.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::account::Account;
 use crate::error::{Error, Result};
@@ -16,6 +18,25 @@ use crate::store::AccountStore;
 
 /// How many requests one account may have in flight.
 const MAX_IN_FLIGHT_PER_ACCOUNT: usize = 2;
+
+/// How long a conversation keeps its account binding.
+const AFFINITY_TTL: Duration = Duration::from_hours(2);
+
+/// How many accounts one conversation remembers, most recent first.
+const AFFINITY_HISTORY: usize = 3;
+
+/// How many conversations may hold a binding at once.
+const AFFINITY_MAX_SESSIONS: usize = 5_000;
+
+/// How long after an account-level restriction another restricted account
+/// counts as the same wave.
+const RESTRICTION_WAVE_WINDOW: Duration = Duration::from_mins(15);
+
+/// How many distinct restricted accounts in that window pause the whole pool.
+const RESTRICTION_WAVE_MIN: usize = 2;
+
+/// How long the whole pool stays paused after a restriction wave.
+const RESTRICTION_HOLD: Duration = Duration::from_mins(30);
 
 /// One account selected for a request, holding its in-flight slot.
 ///
@@ -43,13 +64,136 @@ impl Drop for AccountLease {
     }
 }
 
+/// One account a conversation has recently used.
+#[derive(Debug, Clone)]
+struct AffinityEntry {
+    /// The account that served the conversation.
+    uid: String,
+    /// When this entry stops being worth preferring.
+    expires_at: Instant,
+}
+
+/// One conversation's most-recently-used accounts.
+#[derive(Debug, Clone)]
+struct SessionBinding {
+    /// The accounts, most recent first.
+    entries: Vec<AffinityEntry>,
+    /// When this conversation last used an account.
+    touched: Instant,
+}
+
+/// The conversations that are pinned to an account.
+#[derive(Debug, Default)]
+struct SessionAffinity {
+    /// Conversation key to its recent accounts.
+    bindings: HashMap<String, SessionBinding>,
+}
+
+impl SessionAffinity {
+    /// The unexpired accounts of one conversation, most recent first.
+    fn recent(&mut self, key: &str, now: Instant) -> Vec<String> {
+        let Some(binding) = self.bindings.get_mut(key) else {
+            return Vec::new();
+        };
+        binding.entries.retain(|entry| entry.expires_at > now);
+        if binding.entries.is_empty() {
+            self.bindings.remove(key);
+            return Vec::new();
+        }
+        binding.touched = now;
+        binding
+            .entries
+            .iter()
+            .map(|entry| entry.uid.clone())
+            .collect()
+    }
+
+    /// Makes `uid` the front entry of `key`, keeping at most the history cap.
+    fn bind(&mut self, key: &str, uid: &str, now: Instant) {
+        if key.is_empty() || uid.is_empty() {
+            return;
+        }
+        if !self.bindings.contains_key(key) && self.bindings.len() >= AFFINITY_MAX_SESSIONS {
+            self.bindings.retain(|_, binding| {
+                binding.entries.retain(|entry| entry.expires_at > now);
+                !binding.entries.is_empty()
+            });
+            if self.bindings.len() >= AFFINITY_MAX_SESSIONS
+                && let Some(oldest) = self
+                    .bindings
+                    .iter()
+                    .min_by_key(|(_, binding)| binding.touched)
+                    .map(|(key, _)| key.clone())
+            {
+                self.bindings.remove(&oldest);
+            }
+        }
+        let binding = self
+            .bindings
+            .entry(key.to_owned())
+            .or_insert_with(|| SessionBinding {
+                entries: Vec::new(),
+                touched: now,
+            });
+        binding.entries.retain(|entry| entry.uid != uid);
+        binding.entries.insert(
+            0,
+            AffinityEntry {
+                uid: uid.to_owned(),
+                expires_at: now + AFFINITY_TTL,
+            },
+        );
+        binding.entries.truncate(AFFINITY_HISTORY);
+        binding.touched = now;
+    }
+
+    /// Drops one account (or the front entry) from a conversation's history.
+    fn demote(&mut self, key: &str, uid: Option<&str>, now: Instant) {
+        if key.is_empty() {
+            return;
+        }
+        let Some(binding) = self.bindings.get_mut(key) else {
+            return;
+        };
+        match uid {
+            Some(uid) => binding.entries.retain(|entry| entry.uid != uid),
+            None => {
+                if !binding.entries.is_empty() {
+                    binding.entries.remove(0);
+                }
+            }
+        }
+        binding.entries.retain(|entry| entry.expires_at > now);
+        if binding.entries.is_empty() {
+            self.bindings.remove(key);
+        } else {
+            binding.touched = now;
+        }
+    }
+}
+
+/// The outcome of one non-blocking lease attempt.
+#[derive(Debug)]
+enum TryLease {
+    /// An account was leased.
+    Leased(AccountLease),
+    /// Every candidate is at its in-flight limit.
+    Busy,
+}
+
 /// The mutable selection state.
 #[derive(Debug, Default)]
 struct PoolState {
     /// How many requests each uid has in flight.
-    in_flight: std::collections::HashMap<String, usize>,
+    in_flight: HashMap<String, usize>,
     /// The round-robin cursor, advanced on every pick.
     cursor: usize,
+    /// The per-conversation account history.
+    affinity: SessionAffinity,
+    /// Accounts restricted by the upstream within the wave window.
+    restriction_events: HashMap<String, Instant>,
+    /// When the whole pool becomes dispatchable again after a wave.
+    restriction_hold_until: Option<Instant>,
 }
 
 /// The account pool.
@@ -181,6 +325,10 @@ impl AccountPool {
     /// afterwards. A ruled-out account is not parked — it stays in the rotation
     /// for every other model, and for this one as soon as its window lapses.
     ///
+    /// This synchronous form is kept for tests and small callers. The async
+    /// request path uses [`AccountPool::lease_for_session`], which waits on a
+    /// Tokio timer instead of blocking a worker thread.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::NoAccount`] when no account can serve the realm, or when
@@ -191,65 +339,212 @@ impl AccountPool {
         slot_wait: std::time::Duration,
         allow: impl Fn(&Account) -> bool,
     ) -> Result<AccountLease> {
-        let deadline = std::time::Instant::now() + slot_wait;
+        self.lease_sync(realm, slot_wait, "", &allow)
+    }
+
+    /// Leases the next usable account for one conversation.
+    ///
+    /// When the conversation has a binding and that account is usable, free and
+    /// inside the highest priority band that has room, it is chosen again; this
+    /// is what keeps the upstream's prompt cache warm across turns. Otherwise
+    /// the pool's normal priority/round-robin choice applies, and the chosen
+    /// account becomes the conversation's new front entry. The wait is
+    /// asynchronous, so a busy pool cannot block a runtime worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoAccount`] when no account can serve the realm, or when
+    /// every account that can is either busy or ruled out.
+    pub async fn lease_for_session(
+        self: &std::sync::Arc<Self>,
+        realm: Realm,
+        slot_wait: std::time::Duration,
+        session_key: &str,
+        allow: impl Fn(&Account) -> bool,
+    ) -> Result<AccountLease> {
+        let deadline = tokio::time::Instant::now() + slot_wait;
         loop {
-            let candidate = {
-                let store = self.store()?;
-                let mut state = self.lock_state()?;
-                let usable: Vec<&Account> = store.usable(realm);
-                if usable.is_empty() {
-                    return Err(Self::no_account(realm, &store));
-                }
-                let mut candidates: Vec<&Account> = usable
-                    .into_iter()
-                    .filter(|account| allow(account))
-                    .collect();
-                if candidates.is_empty() {
-                    // The realm has accounts and the caller ruled all of them
-                    // out. Reporting that as "no usable account" would send an
-                    // operator looking for a login that is not needed, so the
-                    // two cases are named apart.
-                    return Err(Error::NoAccount(format!(
-                        "every {realm} account is excluded for this request"
-                    )));
-                }
-                // Highest priority first, then by uid so the order is stable
-                // across calls: a rotating order would make the round-robin
-                // cursor skip accounts at random.
-                candidates
-                    .sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.uid.cmp(&b.uid)));
-                let picked = Self::pick(&candidates, &state);
-                if let Some(uid) = picked {
-                    state.cursor = state.cursor.wrapping_add(1);
-                    *state.in_flight.entry(uid.clone()).or_insert(0) += 1;
-                    uid
-                } else {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(Error::NoAccount(format!(
-                            "every {realm} account is busy ({MAX_IN_FLIGHT_PER_ACCOUNT} in flight)"
-                        )));
+            match self.try_lease(realm, &allow, session_key)? {
+                TryLease::Leased(lease) => return Ok(lease),
+                TryLease::Busy => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Self::busy_error(realm));
                     }
-                    // Release both locks before sleeping so another task can
-                    // make progress.
-                    drop(state);
-                    drop(store);
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                    continue;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-            };
-            return Ok(AccountLease {
-                uid: candidate,
-                pool: std::sync::Arc::clone(self),
-            });
+            }
         }
+    }
+
+    /// Drops one account from a conversation's affinity history.
+    ///
+    /// A failed attempt calls this so the next attempt tries another account;
+    /// the accounts that served earlier turns remain in the history as warm
+    /// fallbacks. Passing `None` drops the front entry.
+    pub fn demote_session(&self, session_key: &str, uid: Option<&str>) {
+        if let Ok(mut state) = self.lock_state() {
+            state.affinity.demote(session_key, uid, Instant::now());
+        }
+    }
+
+    /// Records one account restricted by the upstream (`403 / 11140`).
+    ///
+    /// When two distinct accounts are restricted inside the wave window, the
+    /// whole pool pauses for [`RESTRICTION_HOLD`]. Each new account is one more
+    /// credential the same device has lost; continuing to dispatch would hand the
+    /// remaining accounts the same treatment. Returns the remaining hold, if any.
+    #[must_use]
+    pub fn note_account_restriction(&self, uid: &str) -> Option<Duration> {
+        let mut state = self.lock_state().ok()?;
+        let now = Instant::now();
+        state
+            .restriction_events
+            .retain(|_, at| now.saturating_duration_since(*at) <= RESTRICTION_WAVE_WINDOW);
+        if !uid.is_empty() {
+            state.restriction_events.insert(uid.to_owned(), now);
+        }
+        if state.restriction_events.len() >= RESTRICTION_WAVE_MIN {
+            let until = now + RESTRICTION_HOLD;
+            state.restriction_hold_until = Some(
+                state
+                    .restriction_hold_until
+                    .map_or(until, |existing| existing.max(until)),
+            );
+        }
+        state
+            .restriction_hold_until
+            .and_then(|until| until.checked_duration_since(now))
+    }
+
+    /// How much longer the whole pool is paused after a restriction wave.
+    #[must_use]
+    pub fn restriction_hold_remaining(&self) -> Option<Duration> {
+        let mut state = self.lock_state().ok()?;
+        let now = Instant::now();
+        match state.restriction_hold_until {
+            Some(until) if until > now => Some(until - now),
+            Some(_) => {
+                state.restriction_hold_until = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Lifts a restriction hold immediately.
+    ///
+    /// The escape hatch for an operator who has resolved the upstream block.
+    /// Account-level `restrictedUntil` windows are separate and stay in place.
+    pub fn clear_restriction_hold(&self) -> bool {
+        let Ok(mut state) = self.lock_state() else {
+            return false;
+        };
+        let active = state
+            .restriction_hold_until
+            .is_some_and(|until| until > Instant::now());
+        state.restriction_hold_until = None;
+        active
+    }
+
+    /// The synchronous wait loop behind [`AccountPool::lease_where`].
+    fn lease_sync(
+        self: &std::sync::Arc<Self>,
+        realm: Realm,
+        slot_wait: std::time::Duration,
+        session_key: &str,
+        allow: &impl Fn(&Account) -> bool,
+    ) -> Result<AccountLease> {
+        let deadline = Instant::now() + slot_wait;
+        loop {
+            match self.try_lease(realm, allow, session_key)? {
+                TryLease::Leased(lease) => return Ok(lease),
+                TryLease::Busy => {
+                    if Instant::now() >= deadline {
+                        return Err(Self::busy_error(realm));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    /// One attempt to lease an account without waiting.
+    fn try_lease(
+        self: &std::sync::Arc<Self>,
+        realm: Realm,
+        allow: &impl Fn(&Account) -> bool,
+        session_key: &str,
+    ) -> Result<TryLease> {
+        let store = self.store()?;
+        let mut state = self.lock_state()?;
+        let now = Instant::now();
+        if let Some(until) = state.restriction_hold_until {
+            if until > now {
+                let wait = until - now;
+                let seconds = wait.as_secs().max(1);
+                return Err(Error::RateLimited {
+                    wait: seconds,
+                    message: format!(
+                        "upstream account restriction in effect; dispatch is paused for {seconds}s to avoid cross-account bans"
+                    ),
+                });
+            }
+            state.restriction_hold_until = None;
+        }
+        let usable: Vec<&Account> = store.usable(realm);
+        if usable.is_empty() {
+            return Err(Self::no_account(realm, &store));
+        }
+        let mut candidates: Vec<&Account> = usable
+            .into_iter()
+            .filter(|account| allow(account))
+            .collect();
+        if candidates.is_empty() {
+            // The realm has accounts and the caller ruled all of them out.
+            // Reporting that as "no usable account" would send an operator
+            // looking for a login that is not needed, so the two cases are
+            // named apart.
+            return Err(Error::NoAccount(format!(
+                "every {realm} account is excluded for this request"
+            )));
+        }
+        // Highest priority first, then by uid so the order is stable across
+        // calls: a rotating order would make the round-robin cursor skip
+        // accounts at random.
+        candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.uid.cmp(&b.uid)));
+        let preferred = if session_key.is_empty() {
+            Vec::new()
+        } else {
+            state.affinity.recent(session_key, now)
+        };
+        let Some(uid) = Self::pick(&candidates, &state, &preferred) else {
+            return Ok(TryLease::Busy);
+        };
+        state.cursor = state.cursor.wrapping_add(1);
+        *state.in_flight.entry(uid.clone()).or_insert(0) += 1;
+        if !session_key.is_empty() {
+            state.affinity.bind(session_key, &uid, now);
+        }
+        Ok(TryLease::Leased(AccountLease {
+            uid,
+            pool: std::sync::Arc::clone(self),
+        }))
+    }
+
+    /// The error a full pool reports.
+    fn busy_error(realm: Realm) -> Error {
+        Error::NoAccount(format!(
+            "every {realm} account is busy ({MAX_IN_FLIGHT_PER_ACCOUNT} in flight)"
+        ))
     }
 
     /// Picks the next account, honouring priority bands.
     ///
     /// The cursor walks the highest band that still has a free account, so a
     /// lower band is used only when every account above it is at its in-flight
-    /// limit. Within a band the rotation is round-robin.
-    fn pick(candidates: &[&Account], state: &PoolState) -> Option<String> {
+    /// limit. Within a band a conversation's preferred account wins; otherwise
+    /// the rotation is round-robin.
+    fn pick(candidates: &[&Account], state: &PoolState, preferred: &[String]) -> Option<String> {
         let mut index = 0;
         while index < candidates.len() {
             let priority = candidates[index].priority;
@@ -258,12 +553,26 @@ impl AccountPool {
                 end += 1;
             }
             let band = &candidates[index..end];
-            let start = state.cursor % band.len();
-            for step in 0..band.len() {
-                let account = band[(start + step) % band.len()];
-                let used = state.in_flight.get(&account.uid).copied().unwrap_or(0);
-                if used < MAX_IN_FLIGHT_PER_ACCOUNT {
-                    return Some(account.uid.clone());
+            let free: Vec<&&Account> = band
+                .iter()
+                .filter(|account| {
+                    state.in_flight.get(&account.uid).copied().unwrap_or(0)
+                        < MAX_IN_FLIGHT_PER_ACCOUNT
+                })
+                .collect();
+            if !free.is_empty() {
+                for uid in preferred {
+                    if let Some(account) = free.iter().find(|account| &account.uid == uid) {
+                        return Some(account.uid.clone());
+                    }
+                }
+                let start = state.cursor % band.len();
+                for step in 0..band.len() {
+                    let account = band[(start + step) % band.len()];
+                    let used = state.in_flight.get(&account.uid).copied().unwrap_or(0);
+                    if used < MAX_IN_FLIGHT_PER_ACCOUNT {
+                        return Some(account.uid.clone());
+                    }
                 }
             }
             index = end;
@@ -569,5 +878,119 @@ mod priority_tests {
             .lease(Realm::Cn, wait)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(first.uid(), second.uid());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_sticks_to_its_account() {
+        let pool = pool_with(&[account("a", 0), account("b", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let lease = pool
+                .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            seen.push(lease.uid().to_owned());
+            drop(lease);
+        }
+        assert_eq!(seen, vec!["a", "a", "a", "a"], "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_demoted_account_moves_the_conversation() {
+        let pool = pool_with(&[account("a", 0), account("b", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        let first = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let first_uid = first.uid().to_owned();
+        drop(first);
+        pool.demote_session("session-1", Some(&first_uid));
+        let second = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(second.uid(), first_uid, "the demoted account was reused");
+    }
+
+    #[tokio::test]
+    async fn a_warm_history_account_beats_a_cold_round_robin_pick() {
+        let pool = pool_with(&[account("a", 0), account("b", 0), account("c", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            state.affinity.bind("session-1", "a", now);
+            state.affinity.bind("session-1", "b", now);
+            state.cursor = 1;
+        }
+        // The front account is disabled, so the round-robin would take `c`.
+        pool.update("a", |account| account.enabled = false)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            lease.uid(),
+            "b",
+            "the warm account should win over a cold one"
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_beats_an_old_binding() {
+        let pool = pool_with(&[account("low", 0), account("high", 0)]);
+        let wait = std::time::Duration::from_millis(50);
+        // Give the high account a higher priority and bind the conversation to
+        // the low one directly.
+        pool.update("high", |account| account.priority = 10)
+            .unwrap_or_else(|e| panic!("{e}"));
+        {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .affinity
+                .bind("session-1", "low", std::time::Instant::now());
+        }
+        let lease = pool
+            .lease_for_session(Realm::Cn, wait, "session-1", |_| true)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(lease.uid(), "high", "the priority band still decides");
+    }
+
+    #[test]
+    fn the_affinity_history_is_bounded() {
+        let mut affinity = SessionAffinity::default();
+        let now = Instant::now();
+        for uid in ["a", "b", "c", "d"] {
+            affinity.bind("s", uid, now);
+        }
+        assert_eq!(affinity.recent("s", now), vec!["d", "c", "b"]);
+        affinity.demote("s", Some("c"), now);
+        assert_eq!(affinity.recent("s", now), vec!["d", "b"]);
+        affinity.demote("s", None, now);
+        assert_eq!(affinity.recent("s", now), vec!["b"]);
+        affinity.demote("s", Some("b"), now);
+        assert_eq!(affinity.recent("s", now), [] as [String; 0]);
+    }
+
+    #[test]
+    fn expired_affinity_entries_drop_out() {
+        let mut affinity = SessionAffinity::default();
+        let now = Instant::now();
+        affinity.bind("s", "old", now);
+        affinity.bind("s", "new", now + AFFINITY_TTL + Duration::from_secs(1));
+        assert_eq!(
+            affinity.recent("s", now + AFFINITY_TTL + Duration::from_secs(1)),
+            vec!["new"]
+        );
     }
 }

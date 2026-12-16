@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::api::translate::namespace_of;
+use crate::api::translate::{namespace_attribute, namespace_of, unwrap_custom_input};
 use crate::upstream::sse::UpstreamChunk;
 
 /// One client-facing SSE frame.
@@ -55,6 +55,8 @@ pub struct ChatStreamConverter {
     model: String,
     /// Whether any frame has been emitted yet.
     started: bool,
+    /// Whether any content, reasoning or tool delta has been emitted.
+    emitted: bool,
     /// The last usage block seen.
     usage: Option<Value>,
     /// The finish reason held back until the text has been flushed.
@@ -69,6 +71,7 @@ impl ChatStreamConverter {
             chunk_id: format!("chatcmpl-wb-{}", uuid::Uuid::new_v4().simple()),
             model: model.to_owned(),
             started: false,
+            emitted: false,
             usage: None,
             pending_finish: None,
         }
@@ -100,6 +103,7 @@ impl ChatStreamConverter {
         if let Some(delta) = chunk.delta() {
             let delta = clean_delta(delta);
             if !is_empty_object(&delta) {
+                self.emitted = true;
                 frames.push(self.frame(Some(&delta), None));
             }
         }
@@ -125,6 +129,16 @@ impl ChatStreamConverter {
 
     /// Emits the terminal frames once the upstream stream ends.
     pub fn finish(&mut self) -> Vec<Frame> {
+        if !self.emitted {
+            // A stream that finished without producing any text, reasoning or
+            // tool call is not a successful empty answer: tell the client so it
+            // can retry instead of showing a blank reply.
+            let mut frames = self.fail("empty upstream stream");
+            if let Some(usage) = self.usage.take() {
+                frames.push(usage_frame(&self.chunk_id, &self.model, &usage));
+            }
+            return frames;
+        }
         let mut frames = Vec::new();
         if !self.started {
             self.started = true;
@@ -184,6 +198,8 @@ pub struct AnthropicStreamConverter {
     tools: Vec<ToolSlot>,
     /// The usage block, carried onto `message_delta`.
     usage: Option<Value>,
+    /// The upstream finish reason, when one was seen.
+    finish_reason: Option<String>,
 }
 
 /// One tool call being assembled.
@@ -212,6 +228,7 @@ impl AnthropicStreamConverter {
             text_index: None,
             tools: Vec::new(),
             usage: None,
+            finish_reason: None,
         }
     }
 
@@ -238,6 +255,9 @@ impl AnthropicStreamConverter {
         }
         if let Some(usage) = chunk.usage() {
             self.usage = Some(usage.clone());
+        }
+        if let Some(reason) = chunk.finish_reason() {
+            self.finish_reason = Some(reason.to_owned());
         }
         let Some(delta) = chunk.delta() else {
             return frames;
@@ -454,11 +474,13 @@ impl AnthropicStreamConverter {
                 ));
             }
         }
-        let stop_reason = if self.tools.iter().any(|slot| slot.block.is_some()) {
-            "tool_use"
-        } else {
-            "end_turn"
-        };
+        let mapped = crate::api::translate::anthropic_stop_reason(self.finish_reason.as_deref());
+        let stop_reason =
+            if mapped == "end_turn" && self.tools.iter().any(|slot| slot.block.is_some()) {
+                "tool_use"
+            } else {
+                mapped
+            };
         frames.push(frame(
             "message_delta",
             serde_json::json!({
@@ -482,6 +504,17 @@ fn clean_delta(delta: &Value) -> Value {
             continue;
         }
         if key == "finish_reason" {
+            continue;
+        }
+        if key == "tool_calls" && is_empty(value) {
+            continue;
+        }
+        if key == "function_call"
+            && value
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
             continue;
         }
         cleaned.insert(key.clone(), value.clone());
@@ -549,8 +582,14 @@ struct ToolCallItem {
     item_id: String,
     /// The call id, minted when the upstream sends none.
     call_id: String,
-    /// The tool name.
+    /// The flat name the upstream used.
+    raw_name: String,
+    /// The tool name the client knows.
     name: String,
+    /// The namespace the client declared, when it came from a namespace tool.
+    namespace: Option<String>,
+    /// Whether this is a freeform (`custom`) tool call.
+    custom: bool,
     /// The accumulated arguments.
     arguments: String,
     /// The output index this item occupies.
@@ -580,6 +619,12 @@ pub struct ResponsesStreamConverter {
     message_id: String,
     /// The running sequence number.
     sequence: u64,
+    /// The next free output index.
+    next_output_index: usize,
+    /// The output index of the reasoning item, once announced.
+    reasoning_index: Option<usize>,
+    /// The output index of the message item, once announced.
+    message_index: Option<usize>,
     /// The concatenated reasoning trace.
     reasoning: String,
     /// The concatenated text.
@@ -607,6 +652,9 @@ impl ResponsesStreamConverter {
             reasoning_id: format!("rs_{}", uuid::Uuid::new_v4().simple()),
             message_id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             sequence: 0,
+            next_output_index: 0,
+            reasoning_index: None,
+            message_index: None,
             reasoning: String::new(),
             text: String::new(),
             reasoning_open: false,
@@ -681,10 +729,12 @@ impl ResponsesStreamConverter {
         self.reasoning.push_str(reasoning);
         if !self.reasoning_open {
             self.reasoning_open = true;
+            let index = self.take_output_index();
+            self.reasoning_index = Some(index);
             frames.push(self.event(
                 "response.output_item.added",
                 serde_json::json!({
-                    "output_index": 0,
+                    "output_index": index,
                     "item": self.reasoning_item("in_progress"),
                 }),
             ));
@@ -692,7 +742,7 @@ impl ResponsesStreamConverter {
                 "response.reasoning_summary_part.added",
                 serde_json::json!({
                     "item_id": self.reasoning_id,
-                    "output_index": 0,
+                    "output_index": index,
                     "summary_index": 0,
                     "part": {"type": "summary_text", "text": ""},
                 }),
@@ -702,7 +752,7 @@ impl ResponsesStreamConverter {
             "response.reasoning_summary_text.delta",
             serde_json::json!({
                 "item_id": self.reasoning_id,
-                "output_index": 0,
+                "output_index": self.reasoning_index.unwrap_or_default(),
                 "summary_index": 0,
                 "delta": reasoning,
             }),
@@ -720,31 +770,14 @@ impl ResponsesStreamConverter {
             return frames;
         }
         self.text.push_str(content);
-        let output_index = self.message_output_index();
         if !self.message_open {
-            self.message_open = true;
-            frames.push(self.event(
-                "response.output_item.added",
-                serde_json::json!({
-                    "output_index": output_index,
-                    "item": self.message_item("in_progress"),
-                }),
-            ));
-            frames.push(self.event(
-                "response.content_part.added",
-                serde_json::json!({
-                    "item_id": self.message_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": "", "annotations": []},
-                }),
-            ));
+            self.open_message(&mut frames);
         }
         frames.push(self.event(
             "response.output_text.delta",
             serde_json::json!({
                 "item_id": self.message_id,
-                "output_index": output_index,
+                "output_index": self.message_index.unwrap_or_default(),
                 "content_index": 0,
                 "delta": content,
             }),
@@ -761,37 +794,14 @@ impl ResponsesStreamConverter {
         for call in calls {
             let index = usize::try_from(call.get("index").and_then(Value::as_u64).unwrap_or(0))
                 .unwrap_or(0);
+            let raw_name = call
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if !self.tool_calls.iter().any(|item| item.index == index) {
-                let output_index = self.next_output_index();
-                let item = ToolCallItem {
-                    index,
-                    item_id: format!("fc_{}", uuid::Uuid::new_v4().simple()),
-                    call_id: call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
-                        .map_or_else(
-                            || format!("call_{}", uuid::Uuid::new_v4().simple()),
-                            str::to_owned,
-                        ),
-                    name: String::new(),
-                    arguments: String::new(),
-                    output_index,
-                };
-                frames.push(self.event(
-                    "response.output_item.added",
-                    serde_json::json!({
-                        "output_index": output_index,
-                        "item": {
-                            "id": item.item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": item.call_id,
-                            "name": "",
-                            "arguments": "",
-                        },
-                    }),
-                ));
+                let (item, frame) = self.start_tool_call(index, call, raw_name);
+                frames.push(frame);
                 self.tool_calls.push(item);
             }
             // The entry exists now; index into the vector rather than holding a
@@ -801,125 +811,144 @@ impl ResponsesStreamConverter {
                 .iter()
                 .position(|item| item.index == index)
                 .unwrap_or(0);
-            if let Some(name) = call
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                && !name.is_empty()
-                && self.tool_calls[position].name.is_empty()
-            {
-                self.tool_calls[position].name =
-                    namespace_of(name, &self.meta.namespace_map).unwrap_or_else(|| name.to_owned());
-            }
-            if let Some(id) = call.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-                && self.tool_calls[position].call_id.starts_with("call_")
-            {
-                id.clone_into(&mut self.tool_calls[position].call_id);
-            }
-            if let Some(arguments) = call
-                .get("function")
-                .and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
-                && !arguments.is_empty()
-            {
-                self.tool_calls[position].arguments.push_str(arguments);
-                let entry = self.tool_calls[position].clone();
-                frames.push(self.event(
-                    "response.function_call_arguments.delta",
-                    serde_json::json!({
-                        "item_id": entry.item_id,
-                        "output_index": entry.output_index,
-                        "call_id": entry.call_id,
-                        "delta": arguments,
-                    }),
-                ));
+            if let Some(frame) = self.apply_tool_delta(position, call, raw_name) {
+                frames.push(frame);
             }
         }
         frames
     }
 
+    /// Announces one new tool call and returns the item and its added frame.
+    fn start_tool_call(
+        &mut self,
+        index: usize,
+        call: &Value,
+        raw_name: &str,
+    ) -> (ToolCallItem, Frame) {
+        let output_index = self.take_output_index();
+        let custom =
+            !raw_name.is_empty() && self.meta.custom_names.iter().any(|known| known == raw_name);
+        let item = ToolCallItem {
+            index,
+            item_id: format!(
+                "{}_{}",
+                if custom { "ctc" } else { "fc" },
+                uuid::Uuid::new_v4().simple()
+            ),
+            call_id: call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map_or_else(
+                    || format!("call_{}", uuid::Uuid::new_v4().simple()),
+                    str::to_owned,
+                ),
+            raw_name: raw_name.to_owned(),
+            name: namespace_of(raw_name, &self.meta.namespace_map)
+                .unwrap_or_else(|| raw_name.to_owned()),
+            namespace: namespace_attribute(raw_name, &self.meta.namespace_map),
+            custom,
+            arguments: String::new(),
+            output_index,
+        };
+        let mut added = if item.custom {
+            serde_json::json!({
+                "id": item.item_id,
+                "type": "custom_tool_call",
+                "status": "in_progress",
+                "call_id": item.call_id,
+                "name": item.name,
+                "input": "",
+            })
+        } else {
+            serde_json::json!({
+                "id": item.item_id,
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": item.call_id,
+                "name": item.name,
+                "arguments": "",
+            })
+        };
+        if let Some(namespace) = &item.namespace {
+            added["namespace"] = Value::String(namespace.clone());
+        }
+        let frame = self.event(
+            "response.output_item.added",
+            serde_json::json!({
+                "output_index": output_index,
+                "item": added,
+            }),
+        );
+        (item, frame)
+    }
+
+    /// Applies one delta to an already announced tool call.
+    fn apply_tool_delta(&mut self, position: usize, call: &Value, raw_name: &str) -> Option<Frame> {
+        if !raw_name.is_empty() && self.tool_calls[position].name.is_empty() {
+            raw_name.clone_into(&mut self.tool_calls[position].raw_name);
+            self.tool_calls[position].custom =
+                self.meta.custom_names.iter().any(|known| known == raw_name);
+            self.tool_calls[position].name = namespace_of(raw_name, &self.meta.namespace_map)
+                .unwrap_or_else(|| raw_name.to_owned());
+            self.tool_calls[position].namespace =
+                namespace_attribute(raw_name, &self.meta.namespace_map);
+        }
+        if let Some(id) = call.get("id").and_then(Value::as_str)
+            && !id.is_empty()
+            && self.tool_calls[position].call_id.starts_with("call_")
+        {
+            id.clone_into(&mut self.tool_calls[position].call_id);
+        }
+        let arguments = call
+            .get("function")
+            .and_then(|function| function.get("arguments"))
+            .and_then(Value::as_str)
+            .filter(|arguments| !arguments.is_empty())?;
+        self.tool_calls[position].arguments.push_str(arguments);
+        let entry = self.tool_calls[position].clone();
+        let event = if entry.custom {
+            "response.custom_tool_call_input.delta"
+        } else {
+            "response.function_call_arguments.delta"
+        };
+        Some(self.event(
+            event,
+            serde_json::json!({
+                "item_id": entry.item_id,
+                "output_index": entry.output_index,
+                "call_id": entry.call_id,
+                "delta": arguments,
+            }),
+        ))
+    }
+
     /// Emits the closing frames once the upstream stream ends.
     pub fn finish(&mut self) -> Vec<Frame> {
         let mut frames = self.start();
-        if self.reasoning_open {
-            frames.push(self.event(
-                "response.reasoning_summary_text.done",
-                serde_json::json!({
-                    "item_id": self.reasoning_id,
-                    "output_index": 0,
-                    "summary_index": 0,
-                    "text": self.reasoning,
-                }),
-            ));
-            frames.push(self.event(
-                "response.reasoning_summary_part.done",
-                serde_json::json!({
-                    "item_id": self.reasoning_id,
-                    "output_index": 0,
-                    "summary_index": 0,
-                    "part": {"type": "summary_text", "text": self.reasoning},
-                }),
-            ));
-            frames.push(self.event(
-                "response.output_item.done",
-                serde_json::json!({"output_index": 0, "item": self.reasoning_item("completed")}),
-            ));
-        }
-
-        for entry in self.tool_calls.clone() {
-            frames.push(self.event(
-                "response.function_call_arguments.done",
-                serde_json::json!({
-                    "item_id": entry.item_id,
-                    "output_index": entry.output_index,
-                    "call_id": entry.call_id,
-                    "arguments": entry.arguments,
-                }),
-            ));
-            frames.push(self.event(
-                "response.output_item.done",
-                serde_json::json!({
-                    "output_index": entry.output_index,
-                    "item": {
-                        "id": entry.item_id,
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": entry.call_id,
-                        "name": entry.name,
-                        "arguments": entry.arguments,
-                    },
-                }),
-            ));
-        }
-
-        if self.message_open || (self.text.is_empty() && self.tool_calls.is_empty()) {
-            let output_index = self.message_output_index();
-            frames.push(self.event(
-                "response.output_text.done",
-                serde_json::json!({
-                    "item_id": self.message_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "text": self.text,
-                }),
-            ));
-            frames.push(self.event(
-                "response.content_part.done",
-                serde_json::json!({
-                    "item_id": self.message_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": {"type": "output_text", "text": self.text, "annotations": []},
-                }),
-            ));
-            frames.push(self.event(
-                "response.output_item.done",
-                serde_json::json!({"output_index": output_index, "item": self.message_item("completed")}),
-            ));
-        }
+        self.close_reasoning(&mut frames);
+        self.close_tool_calls(&mut frames);
 
         let reason = self.finish.take().unwrap_or_else(|| "stop".to_owned());
+        // A model that spent the whole turn on reasoning and produced no text or
+        // tool call did not answer. Report a failed response so a client retries
+        // instead of treating the empty turn as finished (a length stop is
+        // already represented as `incomplete`, so it is not overridden here).
+        let reasoning_only = self.text.trim().is_empty()
+            && !self.reasoning.trim().is_empty()
+            && self.tool_calls.is_empty()
+            && reason != "length";
+        if reasoning_only {
+            let mut response = self.response("failed");
+            response["error"] = serde_json::json!({
+                "code": "empty_reasoning_only",
+                "message": "upstream returned reasoning without output text; retry",
+            });
+            frames.push(self.event("response.failed", serde_json::json!({"response": response})));
+            return frames;
+        }
+        self.close_message(&mut frames);
+
         let mut response = self.response("completed");
         if reason == "length" {
             response["status"] = Value::String("incomplete".to_owned());
@@ -932,20 +961,159 @@ impl ResponsesStreamConverter {
         frames
     }
 
-    /// The output index the message item occupies.
-    ///
-    /// Reasoning comes first when there is any, so the message follows it.
-    fn message_output_index(&self) -> usize {
-        usize::from(self.reasoning_open)
+    /// Closes the reasoning item when the upstream produced one.
+    fn close_reasoning(&mut self, frames: &mut Vec<Frame>) {
+        if !self.reasoning_open {
+            return;
+        }
+        let output_index = self.reasoning_index.unwrap_or_default();
+        frames.push(self.event(
+            "response.reasoning_summary_text.done",
+            serde_json::json!({
+                "item_id": self.reasoning_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "text": self.reasoning,
+            }),
+        ));
+        frames.push(self.event(
+            "response.reasoning_summary_part.done",
+            serde_json::json!({
+                "item_id": self.reasoning_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": self.reasoning},
+            }),
+        ));
+        frames.push(self.event(
+            "response.output_item.done",
+            serde_json::json!({"output_index": output_index, "item": self.reasoning_item("completed")}),
+        ));
     }
 
-    /// The next free output index, after the items already announced.
-    fn next_output_index(&self) -> usize {
-        let mut used = usize::from(self.reasoning_open);
-        if self.message_open {
-            used += 1;
+    /// Closes every complete tool call; half-written arguments are dropped.
+    fn close_tool_calls(&mut self, frames: &mut Vec<Frame>) {
+        self.tool_calls
+            .retain(|entry| !crate::upstream::sse::is_truncated_arguments(&entry.arguments));
+        let completed_calls = self.tool_calls.clone();
+        for entry in completed_calls {
+            if entry.custom {
+                frames.push(self.event(
+                    "response.custom_tool_call_input.done",
+                    serde_json::json!({
+                        "item_id": entry.item_id,
+                        "output_index": entry.output_index,
+                        "call_id": entry.call_id,
+                        "input": unwrap_custom_input(&entry.arguments),
+                    }),
+                ));
+            } else {
+                frames.push(self.event(
+                    "response.function_call_arguments.done",
+                    serde_json::json!({
+                        "item_id": entry.item_id,
+                        "output_index": entry.output_index,
+                        "call_id": entry.call_id,
+                        "arguments": entry.arguments,
+                    }),
+                ));
+            }
+            frames.push(self.event(
+                "response.output_item.done",
+                serde_json::json!({
+                    "output_index": entry.output_index,
+                    "item": tool_call_item(&entry),
+                }),
+            ));
         }
-        used + self.tool_calls.len()
+    }
+
+    /// Closes the message item, opening an empty one when nothing was produced.
+    fn close_message(&mut self, frames: &mut Vec<Frame>) {
+        if !self.reasoning_open && !self.message_open && self.tool_calls.is_empty() {
+            // An upstream that ended without any output still needs one item a
+            // client can render.
+            self.open_message(frames);
+        }
+        if !self.message_open {
+            return;
+        }
+        let output_index = self.message_index.unwrap_or_default();
+        frames.push(self.event(
+            "response.output_text.done",
+            serde_json::json!({
+                "item_id": self.message_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "text": self.text,
+            }),
+        ));
+        frames.push(self.event(
+            "response.content_part.done",
+            serde_json::json!({
+                "item_id": self.message_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": self.text, "annotations": []},
+            }),
+        ));
+        frames.push(self.event(
+            "response.output_item.done",
+            serde_json::json!({"output_index": output_index, "item": self.message_item("completed")}),
+        ));
+    }
+
+    /// Announces the message item and its first content part.
+    fn open_message(&mut self, frames: &mut Vec<Frame>) {
+        if self.message_open {
+            return;
+        }
+        self.message_open = true;
+        let output_index = self.take_output_index();
+        self.message_index = Some(output_index);
+        frames.push(self.event(
+            "response.output_item.added",
+            serde_json::json!({
+                "output_index": output_index,
+                "item": self.message_item("in_progress"),
+            }),
+        ));
+        frames.push(self.event(
+            "response.content_part.added",
+            serde_json::json!({
+                "item_id": self.message_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            }),
+        ));
+    }
+
+    /// Reserves the next output index.
+    fn take_output_index(&mut self) -> usize {
+        let index = self.next_output_index;
+        self.next_output_index = self.next_output_index.saturating_add(1);
+        index
+    }
+
+    /// The completed output items in output-index order.
+    fn output_items(&self) -> Vec<Value> {
+        let mut items: Vec<(usize, Value)> = Vec::new();
+        if self.reasoning_open
+            && let Some(index) = self.reasoning_index
+        {
+            items.push((index, self.reasoning_item("completed")));
+        }
+        if self.message_open
+            && let Some(index) = self.message_index
+        {
+            items.push((index, self.message_item("completed")));
+        }
+        for call in &self.tool_calls {
+            items.push((call.output_index, tool_call_item(call)));
+        }
+        items.sort_by_key(|(index, _)| *index);
+        items.into_iter().map(|(_, item)| item).collect()
     }
 
     /// The reasoning item in its current state.
@@ -986,7 +1154,7 @@ impl ResponsesStreamConverter {
             "created_at": now_secs(),
             "status": status,
             "model": self.model,
-            "output": [],
+            "output": self.output_items(),
             "output_text": self.text,
             "parallel_tool_calls": self.meta.parallel_tool_calls,
             "tool_choice": self.meta.tool_choice,
@@ -1012,6 +1180,33 @@ impl ResponsesStreamConverter {
         }
         Frame::event(name, &payload)
     }
+}
+
+/// The completed item for one tool call, as a function or custom call.
+fn tool_call_item(call: &ToolCallItem) -> Value {
+    let mut item = if call.custom {
+        serde_json::json!({
+            "id": call.item_id,
+            "type": "custom_tool_call",
+            "status": "completed",
+            "call_id": call.call_id,
+            "name": call.name,
+            "input": unwrap_custom_input(&call.arguments),
+        })
+    } else {
+        serde_json::json!({
+            "id": call.item_id,
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call.call_id,
+            "name": call.name,
+            "arguments": call.arguments,
+        })
+    };
+    if let Some(namespace) = &call.namespace {
+        item["namespace"] = Value::String(namespace.clone());
+    }
+    item
 }
 
 #[cfg(test)]
@@ -1063,9 +1258,10 @@ mod tests {
 
     #[test]
     fn empty_delta_padding_is_dropped() {
-        let frames = chat_frames(&[
+        let mut converter = ChatStreamConverter::new("logical");
+        let frames = converter.feed(&chunk(
             r#"data: {"choices":[{"delta":{"content":"","refusal":"","extra_fields":null}}]}"#,
-        ]);
+        ));
         assert!(frames.is_empty(), "a delta with only padding emits nothing");
     }
 
@@ -1081,11 +1277,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_stream_emits_nothing_before_the_terminator() {
-        // The caller appends `data: [DONE]`, so a silent upstream still ends the
-        // client's stream cleanly.
+    fn an_empty_stream_reports_an_error_before_the_terminator() {
+        // A stream that produced no text, reasoning or tool call is not a
+        // successful empty answer; the caller still appends `data: [DONE]`.
         let frames = chat_frames(&[]);
-        assert!(frames.is_empty(), "{frames:?}");
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(
+            frames[0].data.contains("empty upstream stream"),
+            "{frames:?}"
+        );
     }
 
     fn anthropic_frames(lines: &[&str]) -> Vec<Frame> {
@@ -1188,6 +1388,176 @@ mod tests {
             responses
                 .iter()
                 .any(|frame| frame.data.contains("\"status\":\"failed\""))
+        );
+    }
+
+    fn responses_frames(lines: &[&str], meta: crate::api::translate::ResponsesMeta) -> Vec<Frame> {
+        let mut converter = ResponsesStreamConverter::new("logical", meta);
+        let mut frames = Vec::new();
+        for line in lines {
+            frames.extend(converter.feed(&chunk(line)));
+        }
+        frames.extend(converter.finish());
+        frames
+    }
+
+    fn frame_json(frame: &Frame) -> Value {
+        serde_json::from_str(&frame.data).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn a_responses_completion_carries_its_output_items() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+                r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"data: {"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let output = completed["response"]["output"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(output.len(), 2, "{completed}");
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "think");
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "Hello");
+        assert_eq!(completed["response"]["output_text"], "Hello");
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 5);
+    }
+
+    #[test]
+    fn a_tool_call_opened_before_text_keeps_a_distinct_output_index() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"content":"after"}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let output = completed["response"]["output"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(output.len(), 2, "{completed}");
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[1]["type"], "message");
+    }
+
+    #[test]
+    fn a_custom_tool_call_is_streamed_and_completed_as_custom() {
+        let meta = crate::api::translate::ResponsesMeta {
+            custom_names: vec!["exec".to_owned()],
+            ..crate::api::translate::ResponsesMeta::default()
+        };
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"exec","arguments":"{\"input\":\"ls\"}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            meta,
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.custom_tool_call_input.done")),
+            "{frames:?}"
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let item = &completed["response"]["output"][0];
+        assert_eq!(item["type"], "custom_tool_call");
+        assert_eq!(item["input"], "ls");
+        assert_eq!(item["name"], "exec");
+    }
+
+    #[test]
+    fn a_namespaced_tool_call_carries_its_namespace() {
+        let meta = crate::api::translate::ResponsesMeta {
+            namespace_map: vec![("db__query".to_owned(), "query".to_owned())],
+            ..crate::api::translate::ResponsesMeta::default()
+        };
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"db__query","arguments":"{}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            meta,
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let item = &completed["response"]["output"][0];
+        assert_eq!(item["name"], "query");
+        assert_eq!(item["namespace"], "db");
+    }
+
+    #[test]
+    fn a_truncated_tool_call_is_not_closed_as_completed() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        assert!(
+            !frames.iter().any(
+                |frame| frame.event.as_deref() == Some("response.function_call_arguments.done")
+            ),
+            "{frames:?}"
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| {
+                matches!(
+                    frame.event.as_deref(),
+                    Some("response.completed" | "response.failed")
+                )
+            })
+            .map_or(Value::Null, frame_json);
+        let output = completed["response"]["output"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert!(
+            output.iter().all(|item| item["type"] != "function_call"),
+            "the truncated call must not survive: {completed}"
+        );
+    }
+
+    #[test]
+    fn a_reasoning_only_stream_fails_instead_of_completing() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"reasoning_content":"only thinking"}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.failed")),
+            "{frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.completed")),
+            "{frames:?}"
         );
     }
 }

@@ -43,15 +43,16 @@ into what the client asked for.
 | `account` | the credential model, JWT claim reading, header sets |
 | `store` | one JSON file per account under `accounts/` |
 | `storage` | atomic owner-only writes for credential and password files |
-| `pool` | priority-band selection, cooldowns and in-flight slots |
+| `pool` | priority-band selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
 | `http` | the shared `reqwest` client and JSON helpers |
 | `auth` | device-code login and token rotation |
 | `credits` | the credit balance, its packages and their expiry |
 | `password` | the operator password: digest, verification, change |
 | `session` | the sessions a password login mints, and the login budget |
 | `catalog` | the model catalogue behind `GET /v1/models`, cached with a TTL |
-| `upstream` | the chat channel: body building, failover, SSE folding |
-| `api` | the router, the shared state, the client-facing error mapping |
+| `upstream` | the chat channel: body normalisation, failover, SSE folding |
+| `upstream::sanitize` | client-fingerprint cleaning for messages, tool descriptions and tool arguments |
+| `api` | the router, the shared state, the client-facing error mapping, the JSON body extractor |
 | `api::admin` | the operator routes: login, accounts, refresh, welfare |
 | `api::responses` | the `OpenAI` Responses routes and their translation |
 | `api::credits` | the credit routes: the pool balance and one account's packages |
@@ -66,7 +67,61 @@ into what the client asked for.
 | `stats` | the since-start request, token and account counters |
 | `throttle` | the per-account, per-model cooldowns a rate limit creates |
 | `welfare` | the daily cycle and its routines |
-| `scheduler` | the background loop that drives `welfare` |
+| `scheduler` | the background loop, per-window routines and per-day completion memory |
+
+## What the upstream makes stricter
+
+The upstream accepts a Chat Completions shape, but not every Chat Completions
+shape. [`upstream::body`] is the single place the differences are handled:
+
+- **System and roles.** `developer` becomes `system`; the first message must be
+  a system turn, so a default one is prepended after cleaning.
+- **Tools.** Flat and legacy declarations are wrapped, names are validated and
+  deduplicated, parameters are repaired to an object schema, and `required`,
+  type aliases and local `$ref` definitions are normalised. `tool_choice`
+  objects become the string the upstream reads. Descriptions are cleaned too.
+- **Tool history.** Adjacent call batches are merged, interleaved tool results
+  are moved back beside their calls, orphan calls and results are dropped, and
+  non-string arguments are serialised. A call whose arguments were cut off by
+  `max_tokens` or a dropped stream is not handed to the client as complete.
+- **Empty text.** The upstream rejects an empty `type: "text"` part with `11151`
+  and replays history every turn, so one empty part can retire a conversation.
+  Empty parts — including an array hidden inside a string tool result — are
+  filled with a single space.
+- **Reasoning history.** DeepSeek turns that run thinking get the
+  `reasoning_content` and `reasoning` history the upstream insists on. Kimi,
+  GLM, MiniMax, MiMo, Step and Space Bunny receive a `reasoning` mirror. Effort
+  levels a model does not support are mapped to its default instead of being
+  sent to be refused with `11150`.
+- **Fingerprints.** The billing header, the known Claude Code / Codex / DSH
+  self-descriptions and the `11128` marker are removed or neutralised from
+  instruction text, tool descriptions and tool arguments. User and tool content
+  is left alone; the upstream only gets a rewritten version of text the gateway
+  itself treats as instructions.
+- **Responses.** Custom tools are downgraded to a single-string `input`
+  function and restored to `custom_tool_call` on the way back; namespace tools
+  are flattened for the upstream and stamped with their `namespace` again on
+  the response. A compaction turn answers with one `compaction` item whose
+  `encrypted_content` the client can replay later.
+
+## Conversation affinity
+
+The upstream's prompt cache is scoped to an account, so sending two turns of one
+conversation to two accounts rebuilds the prefix both times.
+[`pool::AccountPool::lease_for_session`] remembers the accounts a conversation
+has used recently: a binding lives two hours, keeps the last three accounts and
+is capped at 5,000 conversations. The front entry is preferred when it is
+usable, free and inside the highest priority band with room; otherwise the
+normal band round-robin picks a new account and makes it the front entry.
+Failures demote the account rather than forgetting the conversation, so a warm
+fallback is tried before a cold one.
+
+The session key comes from `x-conversation-id`, `x-session-id` and their
+payload/metadata spellings, or `prompt_cache_key`; when absent it is derived
+from the first system message and the first user message only. That makes it
+stable from turn one: adding assistant and later user turns does not change it.
+Nothing is persisted; a restart forgets the bindings, which costs one cold
+prefix per active conversation and keeps the design database-free.
 
 ## The log as a resource
 
@@ -132,12 +187,17 @@ asking "did it just change" and a five-minute-old number is the wrong answer to
 that. Both go through the same instance, so a forced refresh leaves the fresh
 answer where the public route will find it.
 
-The rates themselves are the upstream's own figure and nothing else. A model the
-catalogue says nothing about is reported as unpriced, never as free: an unknown
-rate is not a zero rate, and calling it free would understate what a request on
-that model costs. The bundled snapshot carries no rates at all, so a gateway
-answering from it reports every model as unpriced — the honest answer, rather
-than a table of invented numbers.
+A refresh is single-flight: a burst of cold `/v1/models` calls spends one
+`/v3/config` request. A failed refresh keeps the last remote list instead of
+replacing it with the bundled snapshot; the snapshot is the fallback only when
+no remote list has ever been fetched.
+
+The rates themselves are the upstream's own figure. A live `x0.00` does not
+downgrade a model the bundled snapshot knows is paid: the known paid rate is
+kept and the discrepancy is logged, because a placeholder zero would advertise a
+paid model as free and understate a request's cost. Missing live capability or
+limit fields fall back to the bundled row for the same model. A model neither
+source describes is reported as unpriced, never as free.
 
 ## A rate limit is about a model, not an account
 
@@ -149,20 +209,20 @@ credential out of the rotation for models that were never limited, and it does s
 only after a request has already been spent to discover the limit.
 
 The registry is consulted before an account is leased, which is the part that
-makes the difference. [`pool::AccountPool::lease_where`] takes a predicate, so the
-channel steps over an account that is already cooling this model rather than
+makes the difference. [`pool::AccountPool::lease_for_session`] takes a predicate, so
+the channel steps over an account that is already cooling this model rather than
 trying it and rotating afterwards. When every account of the realm is cooling the
 same model, the channel answers a `429` with a `Retry-After` immediately: four
 requests that each come back refused would only tell the client what it could have
 been told for free.
 
 The window is the upstream's own `Retry-After` when it sends one and 60 seconds
-when it does not, clamped to an hour so a header that is really a date cannot park
-a model for a day. A success through the same account and model lifts it at once,
-because that is the upstream saying the limit is gone. Nothing is persisted: a
-window is minutes long, so a restart losing it costs one wasted request at worst,
-and writing a file on every rate limit would spend a disk write on information
-that expires on its own.
+when it does not, clamped to six hours so a malformed header cannot park a model
+for a day. A success through the same account and model lifts it at once,
+because that is the upstream saying the limit is gone. Nothing is persisted:
+cooldowns and quota windows are process-local, so a restart can spend one more
+request on a model that was still cooling. Long-lived account restrictions are
+the exception and live in the credential file.
 
 The registry is shared between the channel that writes it and
 [`api::throttles`] that reads it, so a panel shows what dispatch is acting on
@@ -246,11 +306,12 @@ Every setting has a `WB_`-prefixed environment variable and a default, so a bare
 | `WB_CORS_ORIGINS` | *(empty)* | comma-separated origins a browser page may call from; empty means same-origin only |
 | `WB_MODELS` | *(empty)* | comma-separated models `/v1/models` advertises; empty means all of them |
 | `WB_CN_CHAT_UPSTREAM` | `https://copilot.tencent.com` | the China conversation host |
-| `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight |
+| `WB_MAX_CONCURRENT_CHAT` | `8` | how many chats may be in flight; `0` disables the cap |
 | `WB_ACCOUNT_SLOT_WAIT_SECS` | `20` | how long a request waits for a free account slot |
 | `WB_WELFARE_ENABLED` | `true` | whether the background loop runs |
 | `WB_WELFARE_GAP_SECS` | `1.0` | the pause between two upstream welfare calls |
 | `WB_MODELS_CACHE_TTL_SECS` | `300` | how long a fetched catalogue stays fresh |
+| `WB_MAX_PAYLOAD_BYTES` | `16777216` | largest JSON request body accepted (16 MiB) |
 | `WB_ADMIN_SESSION_TTL_SECS` | `43200` | how long a password session lives |
 | `WB_CN_BILLING_UPSTREAM` | `https://www.codebuddy.cn` | the China billing host |
 | `WB_CHECKIN_HOURS` | `0,8` | local hours the check-in may run |
@@ -268,6 +329,21 @@ is read once at startup; a change needs a restart. `--accounts-dir` and
 advertised-model route changes only the running process; its startup value comes
 from `config.json` or `WB_MODELS`.
 
+The API key goes in `Authorization: Bearer <key>` (the scheme is matched
+case-insensitively and quotes are unwrapped) or in `x-api-key`, `api-key` or
+`x-auth-token`; all four are accepted on `/v1/*`, `/models`, `/chat/*` and
+`/responses/*`. Admin routes only read `Authorization` and their answers carry
+`Cache-Control: no-store`. Authentication runs before the body is parsed, so an
+unauthenticated request with a malformed or oversized body answers `401` rather
+than a body error.
+
+A JSON body is read up to `WB_MAX_PAYLOAD_BYTES`; a larger one answers `413` in
+the route family's error shape, and malformed JSON answers `400` in that same
+shape. `WB_MAX_CONCURRENT_CHAT` is a global semaphore over chat, Messages and
+Responses traffic: a request that arrives while every slot is held answers
+`503` immediately, and a streaming reply keeps its slot until its last frame or
+a client disconnect.
+
 ## Credential files
 
 One JSON file per account, named `<uid>.json`, with the camelCase shape the
@@ -284,7 +360,10 @@ official desktop client writes:
   "refreshToken": "…",
   "expiresAt": 1794320274,
   "source": "oauth",
-  "enabled": true
+  "enabled": true,
+  "tasksEnabled": true,
+  "priority": 0,
+  "restrictedUntil": 0
 }
 ```
 
@@ -294,6 +373,20 @@ warning rather than stopping the gateway, and the directory itself is
 git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
+`enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and
+an old file without it follows `enabled`. `priority` is clamped to ±100.
+`restrictedUntil` records an upstream `403 / 11140` restriction as Unix seconds:
+it survives restarts, refreshes and re-logins, and only a real success or its
+expiry clears it. A refresh writes back only the credential fields it changed,
+so an operator edit made while the refresh was in flight is not overwritten.
+Re-login or re-import of an existing uid keeps the operator's switches,
+priority, restriction window, credit snapshot and welfare timestamps. A
+credential loaded from a differently named file is updated in place instead of
+creating a second file for the same uid.
+
+Static `ck_` / `pt_` API keys are rejected on import and never serve traffic;
+use a device-code credential or an exported OAuth credential.
+
 Account and password files are written through a temporary file in the same
 directory and renamed into place. On Unix the new file is created with mode
 `0600`. The files hold tokens in plaintext; directory permissions and the host
@@ -301,18 +394,29 @@ are the protection, not encryption.
 
 ## Failure policy
 
-| Situation | Reported as |
-|-----------|-------------|
+| Situation | What happens |
+|-----------|--------------|
 | No account can serve the region | `503` / Anthropic `overloaded_error`, naming the reason per account |
-| Upstream answers non-success | the upstream's own status, with the body trimmed to 600 characters |
-| Upstream answers a request error such as 400, 404, 413 or 422 | returned to the client; the account is not parked or rotated |
-| A `401` | the token is refreshed once and the same account retried, before rotating away |
-| The host has no network path | `503` with a "check this machine's network" message, and the account is **not** parked |
-| Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` |
-| The stream carries an error, breaks, or ends without `[DONE]` and a finish reason | the client gets a terminal error frame; a non-streaming request answers `502` |
+| Upstream answers a request error (`400`, `404`, `405`, `413`, `415`, `422`) | returned to the client; the account is not parked or rotated |
+| `403` without the account-restriction code | returned as a request error; the account is not parked or rotated |
+| `403` with `code: 11140` (account restricted) | the account is parked for two hours in its credential file; the request is answered `403` and **not** rotated to another account. Two distinct accounts restricted within 15 minutes pause the whole pool for 30 minutes (`429` + `Retry-After`) |
+| `401` | the token is refreshed once under a per-account lock and the same account is retried; the retry's own status is classified normally |
+| `429` | a per-account, per-model cooldown from `Retry-After` or the body's reset instant (clamped to six hours), never an account failure |
+| Other `5xx` or a transport failure | the account is parked for 60 seconds and the request rotates |
+| The host has no network path | `503` with a "check this machine's network" message; the account is **not** parked and no further accounts are tried |
+| Every account is busy | `503` after waiting `WB_ACCOUNT_SLOT_WAIT_SECS` asynchronously |
+| Every chat slot is held | `503` immediately from the global `WB_MAX_CONCURRENT_CHAT` limit |
+| Request body over `WB_MAX_PAYLOAD_BYTES` | `413` in the route family's JSON error shape |
+| Malformed JSON | `400` in the route family's JSON error shape |
+| The stream carries an error, breaks, or ends without `[DONE]` and a finish reason | a terminal error frame; a non-streaming request answers `502`. An empty stream is an error; a Responses turn with reasoning but no output fails with `empty_reasoning_only` |
+| A tool call's arguments were cut off by `max_tokens` or a dropped stream | the call is dropped from the folded or Responses output instead of being closed as complete |
 
 A failed account is parked for 60 seconds and its reason recorded, so the next
-request skips it and the CLI's `accounts` listing says why.
+request skips it and the admin listing says why. A rate limit is not an account
+failure; permissions, account restrictions and token expiry are. The two
+long-lived facts — an upstream account restriction and the operator's own
+switches — live in the credential file; short cooldowns, refusal windows and
+in-flight slots are process-local.
 
 ## What is deliberately absent
 
@@ -328,3 +432,16 @@ memory. This gateway keeps the service up and exposes the same actions as
 [`api::admin`] routes, so an account added through `POST /admin/accounts` is in
 the rotation on the next request — no restart, and no second process that would
 need its own view of the pool.
+
+The reference projects were also a source of reliability lessons rather than a
+feature checklist. Ported: upstream body and tool repairs, reasoning history,
+empty-text handling, conversation affinity, the `403 / 11140` restriction rule,
+idle stream timeout and SSE keepalive, request-body limits, `x-api-key`
+authentication, credential/refresh serialisation, catalogue single-flight and
+the known-paid-rate guard. Deliberately not ported: DSML or printed-tool-call
+recovery, web-tool execution, prompt-rewrite modes, `prompt_cache_key`
+injection, SQLite session routing, persistent rate-limit/quota windows, the
+balance-aware routing, `402`/credit-exhaustion routing and the 6004 quota
+ladder, catalogue curation rules tied to the reference's own model ids, the
+mini-program growth-task chain, media and extra providers, and static upstream
+API keys. `HANDOFF.md` records why each was left out.

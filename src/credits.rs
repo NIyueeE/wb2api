@@ -29,6 +29,7 @@ use crate::account::Account;
 use crate::auth::AuthFlow;
 use crate::error::{Error, Result};
 use crate::http::HttpClient;
+use crate::pool::AccountPool;
 
 /// The resource summary, which names the packages an account holds.
 const RESOURCE_SUMMARY_PATH: &str = "/billing/meter/get-user-resource-summary";
@@ -250,10 +251,18 @@ impl Credits {
 /// # Errors
 ///
 /// Returns an error when the upstream cannot be reached or refuses the call.
-pub async fn fetch(account: &mut Account, client: &HttpClient, auth: &AuthFlow) -> Result<Credits> {
+pub async fn fetch(
+    account: &mut Account,
+    client: &HttpClient,
+    auth: &AuthFlow,
+    pool: &AccountPool,
+) -> Result<Credits> {
     match fetch_once(account, client).await {
         Err(err) if is_auth_failure(&err) => {
-            auth.refresh(account).await?;
+            let refreshed = auth
+                .refresh_for(pool, &account.uid, &account.access_token)
+                .await?;
+            account.copy_refreshed_state(&refreshed);
             fetch_once(account, client).await
         }
         other => other,
@@ -783,12 +792,17 @@ pub fn summary(accounts: &[Account]) -> Value {
 
 /// Whether an error means the token is no longer accepted.
 fn is_auth_failure(err: &Error) -> bool {
-    matches!(err, Error::Upstream { status, .. } if *status == 401 || *status == 403)
+    matches!(err, Error::Upstream { status, .. } if *status == 401)
 }
 
 /// A JSON number, mapping anything else to zero.
 fn number(value: Option<&serde_json::Value>) -> f64 {
-    value.and_then(serde_json::Value::as_f64).unwrap_or(0.0)
+    let parsed = match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    parsed.filter(|number| number.is_finite()).unwrap_or(0.0)
 }
 
 /// A JSON string, mapping anything else to empty.

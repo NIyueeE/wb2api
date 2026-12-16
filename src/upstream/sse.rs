@@ -114,6 +114,39 @@ pub fn is_done_line(line: &str) -> bool {
     strip_data_prefix(line) == "[DONE]"
 }
 
+/// Whether a non-empty tool-argument string is not valid JSON.
+///
+/// A stream cut off by `max_tokens` or a dropped connection leaves the last
+/// tool call with half-written arguments. An empty/whitespace string is a
+/// legal no-argument call, and any parseable JSON (including a scalar or
+/// `null`) is the model's own output for the client to validate; only a
+/// non-empty unparsable string counts as truncation.
+#[must_use]
+pub fn is_truncated_arguments(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).is_err()
+}
+
+/// Removes tool calls whose arguments are half-written JSON.
+pub fn drop_truncated_tool_calls(message: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Array(calls)) = message.get_mut("tool_calls") else {
+        return;
+    };
+    calls.retain(|call| {
+        !call
+            .get("function")
+            .and_then(|function| function.get("arguments"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_truncated_arguments)
+    });
+    if calls.is_empty() {
+        message.remove("tool_calls");
+    }
+}
+
 /// One parsed upstream chunk.
 ///
 /// The upstream sends an OpenAI-shaped stream, so the shape is kept as a

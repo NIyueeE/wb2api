@@ -1,17 +1,24 @@
 //! Deriving the session key a client's request implies.
 //!
 //! The key is what ties several turns of one conversation together: it drives the
-//! stable conversation id, which in turn decides which account keeps the cached
-//! prompt prefix. A client that sends no key at all gets one derived from the
-//! conversation's opening, so a multi-turn chat still lands on one account.
+//! stable conversation id and the account affinity that keeps the upstream's
+//! prompt cache warm. The derivation deliberately uses only the opening of the
+//! conversation so that adding a turn never changes the key.
 
 use axum::http::HeaderMap;
 use serde_json::Value;
 
 /// Header names clients use to carry a session or conversation id.
-const SESSION_HEADERS: [&str; 4] = [
-    "x-session-id",
+///
+/// `Conversation-Id` and `Session-Id` are the spellings the reference clients
+/// use; the `x-` forms are what `OpenAI` and Codex clients send.
+const SESSION_HEADERS: [&str; 8] = [
     "x-conversation-id",
+    "conversation-id",
+    "x-session-id",
+    "session-id",
+    "x-claude-code-session-id",
+    "x-deepseek-harness-session-id",
     "session_id",
     "conversation_id",
 ];
@@ -23,17 +30,44 @@ const SESSION_HEADERS: [&str; 4] = [
 #[must_use]
 pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
     for name in SESSION_HEADERS {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok())
-            && !value.trim().is_empty()
-        {
-            return value.trim().to_owned();
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
         }
     }
-    for key in ["session_id", "conversation_id", "previous_response_id"] {
-        if let Some(value) = payload.get(key).and_then(Value::as_str)
-            && !value.trim().is_empty()
+    for key in [
+        "conversation_id",
+        "conversationId",
+        "session_id",
+        "sessionId",
+        "prompt_cache_key",
+        "previous_response_id",
+    ] {
+        if let Some(value) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    for key in [
+        "conversation_id",
+        "conversationId",
+        "session_id",
+        "sessionId",
+    ] {
+        if let Some(value) = payload
+            .get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|metadata| metadata.get(key))
+            .and_then(Value::as_str)
         {
-            return value.trim().to_owned();
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
         }
     }
     String::new()
@@ -41,22 +75,44 @@ pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
 
 /// Derives a session key from the opening of a conversation.
 ///
-/// Used when the client sent no key: several turns of the same chat then share
-/// one account, which keeps the prompt cache warm. The key is a hash rather than
-/// the text itself, so it is stable without being a copy of the user's prompt.
+/// Used when the client sent no key. Only the first system/developer message
+/// and the first user message participate, so the key stays identical from the
+/// first turn onward even as later assistant and user turns are appended. Later
+/// turns therefore keep the conversation's account affinity instead of
+/// re-deriving a different key every turn.
 #[must_use]
 pub fn derive_from_messages(messages: &[Value]) -> String {
+    let mut picked: Vec<&Value> = Vec::new();
+    if let Some(system) = messages.iter().find(|message| {
+        matches!(
+            message.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        )
+    }) {
+        picked.push(system);
+    }
+    if let Some(user) = messages
+        .iter()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        picked.push(user);
+    }
+    if picked.is_empty()
+        && let Some(first) = messages.first()
+    {
+        picked.push(first);
+    }
+    if picked.is_empty() {
+        return String::new();
+    }
     let mut fingerprint = String::new();
-    for message in messages.iter().take(4) {
+    for message in picked {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         let content = message.get("content").map_or_default(Value::to_string);
         fingerprint.push_str(role);
         fingerprint.push(':');
         fingerprint.push_str(&content);
         fingerprint.push('\n');
-    }
-    if fingerprint.is_empty() {
-        return String::new();
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in fingerprint.as_bytes() {
@@ -77,7 +133,7 @@ mod tests {
                 map.insert(
                     name,
                     axum::http::HeaderValue::from_str(value)
-                        .unwrap_or(axum::http::HeaderValue::from_static("")),
+                        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("")),
                 );
             }
         }
@@ -96,6 +152,26 @@ mod tests {
         let headers = header_map(&[("x-conversation-id", "c1")]);
         let payload = serde_json::json!({});
         assert_eq!(extract_session_key(&headers, &payload), "c1");
+    }
+
+    #[test]
+    fn the_reference_header_and_metadata_spellings_are_read() {
+        let headers = header_map(&[("Conversation-Id", "c-legacy")]);
+        assert_eq!(
+            extract_session_key(&headers, &serde_json::json!({})),
+            "c-legacy"
+        );
+        let empty = header_map(&[]);
+        let payload = serde_json::json!({"metadata": {"conversation_id": "m1"}});
+        assert_eq!(extract_session_key(&empty, &payload), "m1");
+        let payload = serde_json::json!({"prompt_cache_key": "cache-1"});
+        assert_eq!(extract_session_key(&empty, &payload), "cache-1");
+    }
+
+    #[test]
+    fn a_conversation_header_outranks_a_session_header() {
+        let headers = header_map(&[("x-session-id", "s1"), ("x-conversation-id", "c1")]);
+        assert_eq!(extract_session_key(&headers, &serde_json::json!({})), "c1");
     }
 
     #[test]
@@ -132,6 +208,39 @@ mod tests {
         let other =
             derive_from_messages(&[serde_json::json!({"role": "user", "content": "other"})]);
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn adding_turns_does_not_change_the_key() {
+        let opening = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "first"}),
+        ];
+        let later = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "first"}),
+            serde_json::json!({"role": "assistant", "content": "reply"}),
+            serde_json::json!({"role": "user", "content": "second"}),
+            serde_json::json!({"role": "assistant", "content": "reply two"}),
+        ];
+        assert_eq!(
+            derive_from_messages(&opening),
+            derive_from_messages(&later),
+            "the affinity key must not change as the conversation grows"
+        );
+    }
+
+    #[test]
+    fn different_systems_or_openings_produce_different_keys() {
+        let one = derive_from_messages(&[
+            serde_json::json!({"role": "system", "content": "one"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+        ]);
+        let two = derive_from_messages(&[
+            serde_json::json!({"role": "system", "content": "two"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+        ]);
+        assert_ne!(one, two);
     }
 
     #[test]

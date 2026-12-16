@@ -24,22 +24,29 @@ What the crate does:
 - **Account login**: device-code OAuth against the workbuddy.cn plugin
   endpoints, with refresh-token rotation and JSON credential files on disk.
   Started and polled over HTTP (`POST /admin/login`,
-  `GET /admin/login/{state}`), because the service stays up.
+  `GET /admin/login/{state}`), because the service stays up. Static `ck_` /
+  `pt_` API keys are not supported.
 - **Automated welfare**: daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a background
   scheduler with operator-configurable hour windows, plus a one-shot
   `POST /admin/welfare` for running a cycle by hand.
 - **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
-  and non-streaming, backed by an account pool with failover and priority.
+  and non-streaming, backed by an account pool with failover, priority and
+  per-conversation affinity. Outbound requests are normalised for the
+  upstream's stricter rules: client fingerprints, tool schemas, tool-call
+  pairing, reasoning history, and Responses compaction, custom tools and
+  namespaces.
 - **Operator routes**: `/admin/*` manages the pool live: import, list,
   enable/disable, retire and refresh accounts without restarting the process,
-  behind a password that the first start mints and prints once.
+  behind a password that the first start mints and prints once. Account edits
+  and operator state are preserved across token refreshes and re-login.
 - **Observable**: the credit balance and its packages, each model's credit
   multiplier, the gateway's own log and its since-start counters, all readable
   over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
   and a live `/admin/logs/stream`), with an origin policy so a browser panel on
-  another origin can call the gateway (`WB_CORS_ORIGINS`).
+  another origin can call the gateway (`WB_CORS_ORIGINS`). Accepted chats log
+  their model, account prefix and elapsed time.
 
 ## Project constraints
 
@@ -50,8 +57,9 @@ What the crate does:
 - Live validation uses a model that `/v1/models` marks `isFree`. Paid models
   are not used for tests.
 - A real-account check uses the device-code flow on an account you own.
-  Credentials, tokens and admin sessions stay out of the repository,
-  documentation and chat.
+  Static `ck_` / `pt_` API keys are rejected with an explicit error; only OAuth
+  credentials are supported. Credentials, tokens and admin sessions stay out
+  of the repository, documentation and chat.
 - Configuration is environment variables plus an optional `config.json`;
   runtime state is JSON under `accounts/`. There is no database.
 - The license is MIT. A release exists only when a `v*` tag exists; the

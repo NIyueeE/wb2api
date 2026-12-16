@@ -25,9 +25,13 @@ pub mod translate;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::{HeaderValue, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
+use serde::de::DeserializeOwned;
 
 use crate::auth::AuthFlow;
 use crate::config::Settings;
@@ -70,6 +74,8 @@ pub struct AppState {
     pub quotas: Arc<crate::throttle::Quotas>,
     /// The models the public route advertises, changeable at runtime.
     pub model_list: crate::catalog::ModelList,
+    /// The global in-flight chat limit, when one is configured.
+    chat_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl AppState {
@@ -189,6 +195,8 @@ impl AppState {
         // The record is replaced by the caller once one has been bootstrapped;
         // this default exists so a state is never without a door.
         let (password, _) = PasswordRecord::bootstrap();
+        let chat_slots = (settings.max_concurrent_chat > 0)
+            .then(|| Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_chat)));
         Self {
             settings,
             pool,
@@ -204,6 +212,29 @@ impl AppState {
             throttles: Arc::new(crate::throttle::Throttles::default()),
             quotas: Arc::new(crate::throttle::Quotas::default()),
             model_list: crate::catalog::ModelList::default(),
+            chat_slots,
+        }
+    }
+
+    /// Takes a global chat slot, or reports that every one is in use.
+    ///
+    /// The permit is held for the whole request: for a stream it moves into
+    /// the streaming task, so a long reply keeps its slot until the last frame
+    /// or a client disconnect. A limit of zero disables the global cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoAccount`] when the configured number of chats is
+    /// already in flight. The API maps it to an overloaded `503`.
+    pub fn chat_permit(&self) -> crate::error::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match &self.chat_slots {
+            None => Ok(None),
+            Some(slots) => slots.clone().try_acquire_owned().map(Some).map_err(|_| {
+                Error::NoAccount(format!(
+                    "too many concurrent chat requests (limit {})",
+                    self.settings.max_concurrent_chat
+                ))
+            }),
         }
     }
 }
@@ -223,6 +254,71 @@ enum Family {
     OpenAI,
     /// The Anthropic error object shape.
     Anthropic,
+}
+
+/// A JSON body extractor with the gateway's own error shape.
+///
+/// Unlike `axum::Json`, this accepts JSON regardless of the request's
+/// `Content-Type`, reads through the configured body limit, and reports a
+/// malformed or oversized body in the vocabulary of the route's family. The
+/// route family is read from the path, so one extractor serves the `OpenAI`,
+/// Anthropic and admin routes.
+#[derive(Debug)]
+pub struct ApiJson<T>(pub T);
+
+impl<T> FromRequest<AppState> for ApiJson<T>
+where
+    T: DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Self::Rejection> {
+        let path = request.uri().path().to_owned();
+        let bytes = match Bytes::from_request(request, state).await {
+            Ok(bytes) => bytes,
+            Err(rejection) => {
+                let status = rejection.status();
+                let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    format!(
+                        "request body exceeds the {} byte limit",
+                        state.settings.max_payload_bytes
+                    )
+                } else {
+                    rejection.body_text()
+                };
+                return Err(json_error_response(&path, status, &message));
+            }
+        };
+        match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => Ok(Self(value)),
+            Err(err) => Err(json_error_response(
+                &path,
+                StatusCode::BAD_REQUEST,
+                &format!("invalid JSON body: {err}"),
+            )),
+        }
+    }
+}
+
+/// Builds a body-shaped error for an extraction failure.
+fn json_error_response(path: &str, status: StatusCode, message: &str) -> Response {
+    let body = if path.starts_with("/admin") {
+        serde_json::json!({"error": message})
+    } else if matches!(api_family(path), Some(Family::Anthropic)) {
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": message},
+        })
+    } else {
+        serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "code": null,
+            }
+        })
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 /// A gateway error bound for one route family.
@@ -341,8 +437,76 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/throttles", axum::routing::delete(throttles::clear));
     // The browser policy wraps every route, so a preflight for any path above
     // is answered before that route's own method set is consulted. The counters
-    // wrap it in turn, so a preflight is counted as the request it is.
-    cors::layer(stats::layer(router, &state), &state.settings).with_state(state)
+    // sit outside it, so a preflight is still counted as a request.
+    let router = router
+        .layer(DefaultBodyLimit::max(
+            state.settings.max_payload_bytes.max(1),
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_guard));
+    stats::layer(cors::layer(router, &state.settings), &state).with_state(state)
+}
+
+/// The API family a path belongs to, when it is an API path.
+fn api_family(path: &str) -> Option<Family> {
+    let anthropic = path == "/v1/messages"
+        || path.starts_with("/v1/messages/")
+        || path == "/messages"
+        || path.starts_with("/messages/");
+    if anthropic {
+        return Some(Family::Anthropic);
+    }
+    let openai = path.starts_with("/v1/")
+        || path == "/models"
+        || path == "/chat/completions"
+        || path == "/responses"
+        || path.starts_with("/responses/");
+    openai.then_some(Family::OpenAI)
+}
+
+/// Rejects an unauthenticated API/admin request before its body is read.
+///
+/// A handler's own check still runs; this layer exists so a malformed or
+/// oversized body cannot make an unauthenticated caller spend parse work or
+/// receive a body-shaped error instead of `401`. CORS sits outside it, so a
+/// preflight is still answered.
+async fn auth_guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    // A preflight carries no credentials. When CORS is configured it is answered
+    // by the outer layer; when it is not, it reaches the route as before.
+    if request.method() == Method::OPTIONS {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_owned();
+    if let Some(family) = api_family(&path) {
+        if !authorized(request.headers(), &state.settings) {
+            let err = Error::TokenExpired("missing or invalid API key".to_owned());
+            return match family {
+                Family::OpenAI => ApiError::openai(err),
+                Family::Anthropic => ApiError::anthropic(err),
+            }
+            .into_response();
+        }
+    } else if path.starts_with("/admin")
+        && !(path == "/admin/session" && request.method() == Method::POST)
+        && !admin::authorized(request.headers(), &state)
+    {
+        return no_store(admin::deny());
+    }
+    let mut response = next.run(request).await;
+    // Admin answers include credentials, login state and account metadata, so
+    // a browser or proxy must not store them.
+    if path.starts_with("/admin") {
+        response = no_store(response);
+    }
+    response
+}
+
+/// Adds `Cache-Control: no-store` to an admin response.
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 /// A liveness probe that needs no credentials.
@@ -359,26 +523,43 @@ pub fn authorized(headers: &axum::http::HeaderMap, settings: &Settings) -> bool 
     authorized_with(headers, &settings.api_keys)
 }
 
+/// The credential headers the API accepts.
+///
+/// `x-api-key` is what the Anthropic SDK and Claude Code send; `Authorization`
+/// is the `OpenAI` convention. Accepting both on the same routes is what lets one
+/// gateway serve both client families. An admin session/key is not looked up
+/// here: admin routes keep their own extractor.
+const API_KEY_HEADERS: [&str; 3] = ["x-api-key", "api-key", "x-auth-token"];
+
 /// Whether the request carries a key from an explicit set.
 ///
-/// The admin routes share this so their fallback key set behaves exactly like
-/// the API one: an empty set means "no key required". The comparison is
-/// constant-time per candidate, so a caller cannot learn a key one character at
-/// a time from how long a wrong one takes to refuse.
+/// An empty set means "no key required". The comparison is constant-time per
+/// candidate, so a caller cannot learn a key one character at a time from how
+/// long a wrong one takes to refuse.
 #[must_use]
 pub fn authorized_with(headers: &axum::http::HeaderMap, keys: &[String]) -> bool {
     if keys.is_empty() {
         return true;
     }
-    let Some(value) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(supplied) = api_credential(headers) else {
         return false;
     };
-    let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
     keys.iter()
         .any(|key| crate::password::constant_time_eq(supplied.as_bytes(), key.as_bytes()))
+}
+
+/// The API credential a request carries, from any accepted header.
+#[must_use]
+pub fn api_credential(headers: &axum::http::HeaderMap) -> Option<&str> {
+    for name in API_KEY_HEADERS {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let supplied = clean_credential(value);
+            if !supplied.is_empty() {
+                return Some(supplied);
+            }
+        }
+    }
+    bearer(headers)
 }
 
 /// The bearer value a request carries, whatever prefix it used.
@@ -388,6 +569,83 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
         .ok()?;
-    let supplied = value.strip_prefix("Bearer ").unwrap_or(value).trim();
+    let supplied = clean_credential(value);
     (!supplied.is_empty()).then_some(supplied)
+}
+
+/// Trims a credential, removes a case-insensitive `Bearer ` prefix and unwraps
+/// matching quotes.
+///
+/// Clients differ on all three; the header name is the contract, not the
+/// decoration around the value.
+fn clean_credential(value: &str) -> &str {
+    let value = unwrap_quotes(value.trim());
+    let value = if value.len() >= 7 && value.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+        value[7..].trim()
+    } else if value.eq_ignore_ascii_case("bearer") {
+        ""
+    } else {
+        value
+    };
+    unwrap_quotes(value).trim()
+}
+
+/// Removes one pair of matching surrounding quotes.
+fn unwrap_quotes(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn headers(entries: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in entries {
+            if let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
+                map.insert(
+                    name,
+                    HeaderValue::from_str(value).unwrap_or_else(|_| HeaderValue::from_static("")),
+                );
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn the_api_accepts_x_api_key_and_a_lowercase_bearer() {
+        let keys = vec!["key-1".to_owned()];
+        assert!(authorized_with(&headers(&[("x-api-key", "key-1")]), &keys));
+        assert!(authorized_with(
+            &headers(&[("authorization", "bearer key-1")]),
+            &keys
+        ));
+        assert!(authorized_with(
+            &headers(&[("authorization", "\"Bearer key-1\"")]),
+            &keys
+        ));
+        assert!(authorized_with(&headers(&[("api-key", "key-1")]), &keys));
+        assert!(!authorized_with(&headers(&[("x-api-key", "wrong")]), &keys));
+    }
+
+    #[test]
+    fn the_api_credential_prefers_an_explicit_key_header() {
+        let headers = headers(&[("x-api-key", "api-key"), ("authorization", "Bearer other")]);
+        assert_eq!(api_credential(&headers), Some("api-key"));
+    }
+
+    #[test]
+    fn a_blank_bearer_is_not_a_credential() {
+        assert_eq!(bearer(&headers(&[("authorization", "Bearer   ")])), None);
+        assert_eq!(bearer(&headers(&[])), None);
+    }
 }

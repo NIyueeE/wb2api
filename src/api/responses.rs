@@ -14,15 +14,18 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use futures_util::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::session;
 use super::stream::{Frame, ResponsesStreamConverter};
-use super::translate::{ResponsesRefusal, chat_to_responses, responses_to_chat};
-use crate::api::{ApiError, AppState, authorized};
+use super::translate::{
+    ResponsesMeta, ResponsesRefusal, ResponsesTranslation, chat_to_responses,
+    encode_compaction_summary, responses_to_chat, responses_usage_public,
+};
+use crate::api::{ApiError, ApiJson, AppState, authorized};
 use crate::error::Error;
 use crate::upstream::{ChatRequest, ChatStream};
 
@@ -33,7 +36,7 @@ const FRAME_BUFFER: usize = 32;
 pub async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<serde_json::Value>,
+    ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
     inner(state, headers, payload, false).await
 }
@@ -47,7 +50,7 @@ pub async fn responses(
 pub async fn responses_compact(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<serde_json::Value>,
+    ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
     inner(state, headers, payload, true).await
 }
@@ -79,38 +82,43 @@ async fn inner(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let translation = match responses_to_chat(&payload, compact_path) {
-        Ok(translation) => translation,
+    let (translation, session_key) = match prepare_request(&headers, &payload, compact_path) {
+        Ok(prepared) => prepared,
         Err(ResponsesRefusal::Stateful) => {
             return ApiError::openai_bad_request(ResponsesRefusal::Stateful.to_string())
                 .into_response();
         }
-    };
-    let session_key = session::extract_session_key(&headers, &payload);
-    let session_key = if session_key.is_empty() {
-        session::derive_from_messages(
-            translation
-                .chat
-                .get("messages")
-                .and_then(serde_json::Value::as_array)
-                .map_or(&[], |list| list),
-        )
-    } else {
-        session_key
     };
     let request = ChatRequest {
         payload: translation.chat,
         session_key,
         realm: None,
     };
-
+    let started = std::time::Instant::now();
+    let permit = match state.chat_permit() {
+        Ok(permit) => permit,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
     let stream = match state.channel.chat(&request).await {
         Ok(stream) => stream,
         Err(err) => return ApiError::openai(err).into_response(),
     };
     let uid = stream.account_uid.clone();
     state.stats.note_account(&uid, false);
+    tracing::info!(
+        target: "wb2api::chat",
+        family = "responses",
+        model = %model,
+        account = %&uid[..uid.len().min(8)],
+        stream = want_stream,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "chat request accepted"
+    );
 
+    if translation.compaction {
+        let _permit = permit;
+        return answer_compaction(&state, stream, &model, &uid, want_stream).await;
+    }
     if want_stream {
         return Sse::new(responses_frames(
             stream,
@@ -118,19 +126,192 @@ async fn inner(
             translation.meta,
             std::sync::Arc::clone(&state.stats),
             std::sync::Arc::clone(&state.quotas),
+            permit,
+        ))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    }
+    let _permit = permit;
+    answer_nonstream(&state, stream, &model, &uid, translation.meta).await
+}
+
+/// Validates and translates a request, or builds the error answer.
+fn prepare_request(
+    headers: &HeaderMap,
+    payload: &serde_json::Value,
+    compact_path: bool,
+) -> Result<(ResponsesTranslation, String), ResponsesRefusal> {
+    let translation = responses_to_chat(payload, compact_path)?;
+    let session_key = session::extract_session_key(headers, payload);
+    let session_key = if session_key.is_empty() {
+        session::derive_from_messages(
+            translation
+                .chat
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .map_or(&[], Vec::as_slice),
+        )
+    } else {
+        session_key
+    };
+    Ok((translation, session_key))
+}
+
+/// Answers a compaction turn with one opaque compaction item.
+async fn answer_compaction(
+    state: &AppState,
+    stream: ChatStream,
+    model: &str,
+    uid: &str,
+    want_stream: bool,
+) -> Response {
+    let folded = match stream.aggregate().await {
+        Ok(folded) => folded,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
+    if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
+        state.stats.note_usage(model, uid, prompt, completion);
+    }
+    super::stats::note_quota_value(&state.quotas, uid, &folded);
+    let summary = folded
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if summary.is_empty() {
+        return ApiError::openai(Error::UpstreamStream(
+            "compaction produced no summary (the model returned no text); retry".to_owned(),
         ))
         .into_response();
     }
+    compaction_reply(&summary, model, &folded, want_stream)
+}
+
+/// Folds a normal (non-streaming) upstream answer into a response object.
+async fn answer_nonstream(
+    state: &AppState,
+    stream: ChatStream,
+    model: &str,
+    uid: &str,
+    meta: ResponsesMeta,
+) -> Response {
     match stream.aggregate().await {
         Ok(folded) => {
             if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
-                state.stats.note_usage(&model, &uid, prompt, completion);
+                state.stats.note_usage(model, uid, prompt, completion);
             }
-            super::stats::note_quota_value(&state.quotas, &uid, &folded);
-            Json(chat_to_responses(&folded, &model, &translation.meta)).into_response()
+            super::stats::note_quota_value(&state.quotas, uid, &folded);
+            if super::translate::is_reasoning_only(&folded) {
+                return ApiError::openai(Error::UpstreamStream(
+                    "upstream returned reasoning without output text; retry".to_owned(),
+                ))
+                .into_response();
+            }
+            Json(chat_to_responses(&folded, model, &meta)).into_response()
         }
         Err(err) => ApiError::openai(err).into_response(),
     }
+}
+
+/// Builds the compaction response object and its item.
+fn compaction_item(summary: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("cmp_{}", uuid::Uuid::new_v4().simple()),
+        "type": "compaction",
+        "encrypted_content": encode_compaction_summary(summary),
+    })
+}
+
+/// Answers a compaction turn with one `compaction` item.
+///
+/// Codex stores the opaque `encrypted_content` and replays it as a compaction
+/// item on later turns. Returning ordinary text instead makes the client report
+/// zero compaction items and keep the uncompacted history, so the requested
+/// format is the whole point of the route.
+fn compaction_reply(
+    summary: &str,
+    model: &str,
+    folded: &serde_json::Value,
+    stream: bool,
+) -> Response {
+    let item = compaction_item(summary);
+    let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX));
+    let usage = folded
+        .get("usage")
+        .and_then(responses_usage_public)
+        .unwrap_or_else(|| serde_json::json!({"input_tokens": 0, "output_tokens": 0}));
+    let completed = serde_json::json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "model": model,
+        "output": [item.clone()],
+        "output_text": "",
+        "metadata": {},
+        "usage": usage,
+    });
+    if !stream {
+        return Json(completed).into_response();
+    }
+    let mut in_progress = completed.clone();
+    in_progress["status"] = serde_json::Value::String("in_progress".to_owned());
+    in_progress["output"] = serde_json::Value::Array(Vec::new());
+    if let Some(object) = in_progress.as_object_mut() {
+        object.remove("usage");
+    }
+    let mut sequence = 0u64;
+    let mut frames: Vec<Frame> = Vec::new();
+    for (event, response) in [
+        ("response.created", in_progress.clone()),
+        ("response.in_progress", in_progress),
+    ] {
+        sequence += 1;
+        let payload = serde_json::json!({
+            "type": event,
+            "sequence_number": sequence,
+            "response": response,
+        });
+        frames.push(Frame {
+            event: Some(event.to_owned()),
+            data: payload.to_string(),
+        });
+    }
+    sequence += 1;
+    frames.push(Frame {
+        event: Some("response.output_item.done".to_owned()),
+        data: serde_json::json!({
+            "type": "response.output_item.done",
+            "sequence_number": sequence,
+            "output_index": 0,
+            "item": item,
+        })
+        .to_string(),
+    });
+    sequence += 1;
+    frames.push(Frame {
+        event: Some("response.completed".to_owned()),
+        data: serde_json::json!({
+            "type": "response.completed",
+            "sequence_number": sequence,
+            "response": completed,
+        })
+        .to_string(),
+    });
+    let stream = futures_util::stream::iter(
+        frames
+            .into_iter()
+            .map(|frame| Ok::<_, std::convert::Infallible>(sse_event(frame))),
+    );
+    Sse::new(stream).into_response()
 }
 
 /// Converts an upstream stream into client-facing Responses SSE frames.
@@ -140,9 +321,11 @@ fn responses_frames(
     meta: super::translate::ResponsesMeta,
     stats: std::sync::Arc<crate::stats::Stats>,
     quotas: std::sync::Arc<crate::throttle::Quotas>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
     let (tx, rx) = tokio::sync::mpsc::channel(FRAME_BUFFER);
     tokio::spawn(async move {
+        let _permit = permit;
         let uid = stream.account_uid.clone();
         let mut converter = ResponsesStreamConverter::new(&model, meta);
         // The opening envelope goes out before the first delta, so a client can

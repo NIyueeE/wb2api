@@ -147,7 +147,9 @@ curl -s -X POST localhost:8788/admin/password \
 连错五次要等一分钟；答案是带 `Retry-After` 的 `429`，不是悄悄锁死。
 
 派生跑在阻塞线程上，所以 600,000 轮 PBKDF2 永远不会占住 async worker——这点
-要紧，因为登录和别的请求一样，网关在核对它的同时照常服务聊天。
+要紧，因为登录和别的请求一样，网关在核对它的同时照常服务聊天。`POST /admin/password`
+的当前密码不对会回 `401` 并说明原因；所有 `/admin/*` 应答都带
+`Cache-Control: no-store`。
 
 ## 登录账号
 
@@ -203,14 +205,20 @@ curl -s -X POST http://127.0.0.1:8788/admin/accounts \
 ```
 
 账号会写进 `accounts/<uid>.json`，**同时**进派发器读的那个池子，所以下一个请求
-就能用它。导入之后连续两次对话会在两个账号之间交替：
+就能用它。导入之后两个**新对话**会开始在两账号之间交替（同一个对话优先回到上一
+轮服务它的账号）：
 
 ```
 POST /v2/chat/completions  X-User-Id: demo-uid-0001
 POST /v2/chat/completions  X-User-Id: demo-uid-0002
 ```
 
-既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。
+既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。静态
+`ck_` / `pt_` API Key 会被明确拒绝（`400`）：只支持设备码或导出的 OAuth 凭证。
+
+同一个 uid 重新导入或重新登录，会保留运维的 `enabled`、`tasksEnabled`、
+`priority`、风控窗口、积分快照和福利时间戳，只替换凭证和身份字段。要开关账号，
+请用 `PATCH`。
 
 ## 读取和修改池子
 
@@ -226,7 +234,8 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 
 列表永远不带令牌：它必须能安全地进日志、进浏览器。`state` 是账号自己对"为什么
 不能服务"的解释——`ready`、`disabled`、`access token expired`、
-`login expired — sign in again with POST /admin/login`，或者 `cooling down for Ns`。
+`login expired — sign in again with POST /admin/login`、`cooling down for Ns`、
+`restricted by upstream for Ns`，或者对静态 `ck_`/`pt_` Key 的明确拒绝。
 
 就地改一个，不用碰文件：
 
@@ -412,9 +421,16 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 | `POST /v1/responses` | `OpenAI` Responses |
 | `POST /v1/responses/compact` | `OpenAI` Responses（压缩） |
 
-每条路由也挂了不带 `/v1` 的版本，所以客户端配哪个基址都能用。密钥放在
-`Authorization: Bearer <key>`；Anthropic 路由也收 `x-api-key` 加
-`anthropic-version` 头。
+每条路由也挂了不带 `/v1` 的版本，所以客户端配哪个基址都能用。密钥可以放在
+`Authorization: Bearer <key>`（`Bearer` 大小写不敏感，值外面的引号会去掉），也可
+以放在 `x-api-key`、`api-key` 或 `x-auth-token`；每条 API 路由都接受这四种，所以
+发 `x-api-key` 的 Anthropic SDK 和发 bearer 的 `OpenAI` 客户端一样能用。管理路由
+只读 `Authorization`。
+
+JSON 请求体最多 `WB_MAX_PAYLOAD_BYTES`（默认 16 MiB）。超了回 `413`，JSON 解析
+失败回 `400`，都按路由族自己的 JSON 错误形状；鉴权先于请求体，所以没带凭证的调用
+方拿到的是 `401`。同时在飞的对话数最多 `WB_MAX_CONCURRENT_CHAT`（默认 8），超了
+立刻回 `503`，不排队。
 
 非流式对话把上游的流折叠成一个对象：
 
@@ -526,18 +542,35 @@ event: response.reasoning_summary_text.done / …part.done
 event: response.output_item.done   （reasoning）
 event: response.output_text.done / response.content_part.done
 event: response.output_item.done   （message）
-event: response.completed
+event: response.completed          （response.output 带上每一项）
 ```
 
-在它之上搭东西之前，有两个行为值得知道：
+`response.completed` 外壳里的 `output` 和非流式的完整列表一致，只读终止事件的
+客户端不会拿到一个空 response。一个回合如果只产生了思考、没有正文也没有工具调
+用，会以 `response.failed` 加 `empty_reasoning_only` 结束，让客户端重试；长度截
+断仍然是 `incomplete` 加 `max_output_tokens`。
+
+在它之上搭东西之前，有几件事值得知道：
 
 - **网关不存任何响应状态。** 带 `previous_response_id` 的轮次会收到 `400` 并说
   明原因，而不是带着"上下文其实丢了"的结果照常回答——唯一例外是
   `/v1/responses/compact`，它要的是一份交接摘要而不是续写，所以没什么需要重放。
+- **压缩回合回答一个压缩项。** `/v1/responses/compact`（或输入里带
+  `compaction_trigger`）的 `output` 里只有一项 `{"type":"compaction"}`，它的
+  `encrypted_content` 是网关自己的不透明 base64 摘要。把这一项放回 `input`，网
+  关会把它当系统消息重放摘要。
 - **namespace 工具会被拍平。** 客户端声明
   `{"type":"namespace","name":"db","tools":[…]}` 时，这些调用以 `db__query` 的
-  名字发给上游，因为上游只认扁平函数；回程再改回 `query`，并且响应里回显的是客
-  户端实际发的那份工具清单。
+  名字发给上游，因为上游只认扁平函数；回程再改回 `query` 并带上
+  `"namespace":"db"`，并且响应里回显的是客户端实际发的那份工具清单。重放时带
+  `namespace` 的调用也会同样拍平。
+- **自定义工具会先降级再还原。** `{"type":"custom"}` 工具向上游声明为只带一个字
+  符串 `input` 的函数；命中它的调用回程变成 `custom_tool_call`，原始内容放在
+  `input`。重放 `custom_tool_call` / `custom_tool_call_output` 也能接住。
+  `agent_message` 和 compaction 项同样会重放，历史里的图片会保留。
+- **思考历史回到它所属的助手回合。** `reasoning` 项挂到它解释的那个助手回合；
+  落在助手回合后面的思考挂回前一个助手；中间隔着 user 或 tool 时不会串到下一个助
+  手。消息项里内联的 `reasoning_content` 和 `tool_calls` 也会保留。
 
 服务不了的请求，用它来自那条路由的语言回答，客户端自己的错误解析器因此照样工
 作。没有可用账号时：
@@ -550,10 +583,13 @@ event: response.completed
 
 ## 队列怎么选账号
 
-派发是逐请求的，而且刻意简单：先筛出能服务这个区域的账号，按优先级分组，在最
-高那组还有空位的一组里轮询，跳过正在冷却或已在飞的。一个账号最多同时挂两个请求
-（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有候选都忙时，请求最多等
-`WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
+先筛出能服务这个区域的账号，按优先级分组；在最高那组还有空位的一组里，优先用这个
+对话最近用过的账号，没有才轮询。这个偏好让上游的提示缓存在多轮之间保持热：一个对话
+记住最近三个账号，绑定活两小时，最多 5,000 个对话；失败只会把账号降级，而不是把整
+段历史忘掉。详见[架构](architecture.zh.md#会话亲和)。
+
+一个账号最多同时挂两个请求（`MAX_IN_FLIGHT_PER_ACCOUNT`）；所有候选都忙时，请求
+最多异步等 `WB_ACCOUNT_SLOT_WAIT_SECS` 再失败，因为池子忙是瞬时状态，不是配置错误。
 
 优先级就是决定"优先用哪个账号"的开关：
 
@@ -575,9 +611,15 @@ demo-uid-0003 priority 0   ready
 ```
 
 失败的请求会转向下一个账号，所以一个被限流的凭证不会拖垮整轮——最多试
-`MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌、在同一账号上重试，然后才轮走。
-失败的账号会被停 60 秒，原因记在文件上，`/admin/accounts` 随后显示的就是它。
-主机没有网络通路被算作这台机器的问题，不是账号的问题，所以什么都不停。
+`MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌（按账号串行；如果别的请求已经刷过
+就复用新令牌）、在同一账号上重试，然后才轮走。失败的账号会被停 60 秒，原因记在
+文件上，`/admin/accounts` 随后显示的就是它。主机没有网络通路被算作这台机器的问
+题，不是账号的问题，所以什么都不停。
+
+带上游风控码（`11140`）的 `403` 不一样：凭证被停两小时，这个请求**不**换号重试，
+因为把同一个请求在池子里换个号再打，正是一次限制变成一片的方式。15 分钟内两个不
+同账号被限制，派发会暂停 30 分钟；其它 `403` 作为请求错误原样返回，不停账号。
+`400` / `404` / `405` / `413` / `415` / `422` 按调用方自己的错误处理，不算凭证失败。
 
 ### 限流限的是模型，不是账号
 
@@ -586,8 +628,8 @@ demo-uid-0003 priority 0   ready
 模型退出轮换——而且这还是在已经花掉一个请求去发现这个限流之后。
 
 于是 `429` 记的是一个**模型冷却**：那个账号、那个模型，直到窗口结束。窗口取
-上游自己的 `Retry-After`，没给就是 60 秒，并夹到一个小时以内，免得一个其实写着
-日期的头把模型停上一整天。同一个账号同一个模型上成功一次会立刻解除它——那是上游
+上游自己的 `Retry-After`，没给就是 60 秒，并夹到六小时以内，免得一个写坏的头把
+模型停上一整天。同一个账号同一个模型上成功一次会立刻解除它——那是上游
 在说限流已经没了。
 
 派发器在租用账号**之前**查这个登记表：
@@ -614,11 +656,12 @@ curl -s -X DELETE -H 'Authorization: Bearer <token>' \
   localhost:8788/admin/throttles                        # {"lifted":2}
 ```
 
-解除的代价是下一次每个模型各浪费一个请求，比重启便宜，远比一个模型被停一小时
+解除的代价是下一次每个模型各浪费一个请求，比重启便宜，远比一个模型被停几个小时
 便宜。
 
-这些状态刻意不落盘：窗口只有几分钟，重启丢掉它最多少浪费一个请求，而每次限流都
-写一次文件，是为会自己过期的信息付一次磁盘写。
+冷却和配额窗口只活在进程里，刻意不落盘：重启可能对仍在冷却的模型多花一个请求，
+比为每个窗口写文件便宜。长期存在的账号限制（`restrictedUntil`）是例外，它写在
+凭证文件里。参考实现的配额窗口持久文件和主动窗口探测没有移植。
 
 ### 上游自己怎么说一个模型的配额
 
@@ -644,10 +687,13 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/quotas
 
 上游从没描述过窗口的模型，这里是缺席而不是零——未知的用量不是空用量。
 
-请求带一个会话键：`x-session-id` / `x-conversation-id` 头、负载里的
-`session_id` / `conversation_id`，或者——客户端什么都没给时——从对话开头的消息
-推导一个。这个键变成上游的 conversation id，所以多轮对话只要留在同一个账号上，
-提示缓存就一直是热的。账号本身仍然是逐请求选的，在它所在的优先级组内轮询。
+请求带一个会话键：`x-conversation-id` / `x-session-id` 头（以及
+`conversation-id` / `session-id` 拼法）、`x-claude-code-session-id` /
+`x-deepseek-harness-session-id`、负载或 `metadata` 里的 `conversation_id` /
+`session_id`，或者 `prompt_cache_key`；客户端什么都没给时，只用第一条 system 和
+第一条 user 消息推导。这个键变成上游的 conversation id，也是
+[队列怎么选账号](#队列怎么选账号)里账号亲和的键。它从第一轮起就稳定：后面追加
+的轮次不会改变它。
 
 ## 读积分余额
 
@@ -688,7 +734,8 @@ curl -s -H 'Authorization: Bearer key-one' localhost:8788/v1/balance-summary
 ```
 
 只有汇总：拿着聊天密钥的调用方没理由知道是哪个账号服务了它，所以这条路由不带
-按账号的行。刷新方式一样，用 `POST /admin/credits`。
+按账号的行；它只统计 `enabled` 账号，退役账号的旧余额不会被算成可花的钱。刷新
+方式一样，用 `POST /admin/credits`。
 
 抓取或更新快照：
 
@@ -701,7 +748,9 @@ curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 ```
 
 扫描按福利循环同样的间隔走完整个池子。已经有一次在跑时回报 `busy: true` 并立刻
-给出现有快照，而不是在它后面再排一次。
+给出现有快照，而不是在它后面再排一次。refresh token 还在时，过期的 access token
+也会被尝试刷新，所以一次计费 `401` 能把凭证救回来；一轮福利如果赚到了积分，会在
+返回前刷新这个账号的快照，余额路由不会停在福利之前的旧数上。
 
 ### 余额由什么组成，以及什么时候过期
 
@@ -755,14 +804,31 @@ curl -s -H 'Authorization: Bearer <token>' \
 
 ## 跑一轮福利
 
-后台循环跑在 `serve` 里面，每分钟醒一次，给每个账号**每个本地日只跑一轮**福利
-周期。命中的小时窗口负责打开这一轮：`WB_CHECKIN_HOURS`（0 和 8）、
-`WB_TRAVEL_HOURS`（1 和 9）和 `WB_CAT_HOURS`（1）；`WB_KEEPALIVE_HOURS`（2）只
-刷新需要续期的令牌，不会重跑例行。一轮包含全部六个例行，所以当天第一个命中的窗口
-就会把活干完，这个窗口剩下的分钟以及当天后面的窗口都会跳过。上一次运行的日期记在
-内存里；进程重启后如果仍在同一窗口，可能再跑一次。账号之间错开两秒，调用之间隔
-`WB_WELFARE_GAP_SECS`，这是上游的反爬底线。`WB_WELFARE_ENABLED=false` 只关循
-环，不碰 API。
+后台循环跑在 `serve` 里面，每分钟醒一次。每个命中的小时窗口只点名自己的例程，
+不再是一锅端：
+
+| 窗口 | 例程 |
+|------|------|
+| `WB_CHECKIN_HOURS`（0 和 8） | 签到、活跃上报、成长任务 |
+| `WB_TRAVEL_HOURS`（1 和 9） | 猫旅行、Buddy 盲盒、连登管家 |
+| `WB_CAT_HOURS`（1） | 成长任务，让夜猫子任务在没有签到窗口时也有机会跑 |
+| `WB_KEEPALIVE_HOURS`（2） | 给需要续期的账号刷新令牌，覆盖所有账号 |
+
+当天已经成功的例程记在内存里，后面窗口会跳过；失败的例程仍然可跑，第二个签到和旅
+行时段因此就是重试位。任何命中的窗口也会顺手刷新临期令牌，保活窗口则不管账号有没
+有开任务都会覆盖；每账号的周期记忆只在进程里，同一窗口内重启可能让一个成功的例程
+再跑一次。账号之间错开两秒，调用之间隔 `WB_WELFARE_GAP_SECS`，这是上游的反爬底
+线。`WB_WELFARE_ENABLED=false` 只关循环，不碰 API。
+
+`tasksEnabled` 决定哪些账号参与福利，`enabled` 只管 API 派发；所以被移出派发的
+账号只要任务开关还开着，照样会跑每日福利。企业号和静态 API Key 没有个人福利体
+系，会被跳过。后台循环和手动的 `POST /admin/welfare` 共用一把进程内运行锁；手动
+跑也会在账号之间错开。
+
+成长任务目录覆盖参考实现记录过的 PC 活动任务（`WorkBuddy_Valorant`、
+`workstation_expert`、`expert_use_*` 与 `Sequential_Tasks_7`）；上游只认某个专家
+的固定 id 时，就发那个 id。小程序专属任务集没有实现；实线上游列表返回了不认识的
+任务 code 时会记日志并跳过，不去猜。
 
 想手动跑一轮——在窗口打开之前，或者看看某个账号会拿到什么：
 
@@ -803,7 +869,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 一轮会汇报连签天数、点亮并领取成长任务、跑猫旅行、开 buddy box、问连签管家，然
 后把 `lastCheckin` 和 `lastActivityReport` 写回凭证文件，好让下一轮分得清"已经做
-过"和"还没做"。只有开了 `tasksEnabled` 的国内账号会被碰，而且每个例行自己吞自
+过"和"还没做"。只有开了 `tasksEnabled` 的国内个人账号会被碰，而且每个例行自己吞自
 己的错：一个任务失败不会中断这一轮的其余部分。
 
 每日签到只存在于国内区域，而且它跑在计费主机上而不是对话主机上。
@@ -814,9 +880,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 
 ## 读日志
 
-网关记下的每一件事——运维动作、一轮福利、一次失败的刷新、一个够不着的目录上游
-——都留在一个有界环里，并且能通过 HTTP 读，于是面板可以显示你不在的时候发生了
-什么，不需要宿主机的 shell。
+网关记下的每一件事——一次被受理的对话（模型、账号前缀、是否流式、到受理花了多
+久）、运维动作、一轮福利、一次失败的刷新、一个够不着的目录上游——都留在一个有界
+环里，并且能通过 HTTP 读，于是面板可以显示你不在的时候发生了什么，不需要宿主机
+的 shell。
 
 ```bash
 # 你还没看过的行，旧的在前
@@ -900,7 +967,10 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8788
 export ANTHROPIC_AUTH_TOKEN=key-one     # 或者 ANTHROPIC_API_KEY
 ```
 
-模型 id 是上游自己的，所以从 `/v1/models` 读，别照着某家的命名猜。
+模型 id 是上游自己的，所以从 `/v1/models` 读，别照着某家的命名猜。Anthropic
+SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。Anthropic
+SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。Anthropic
+SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 
 ## 在容器里跑
 
@@ -944,9 +1014,17 @@ podman run -d --rm -p 8788:8788 \
 | `…: login expired — sign in again with POST /admin/login` | 上游把凭证作废了 | 重新 `POST /admin/login` |
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
 | `every cn account is busy (2 in flight)` | 并发超过了账号数 × 2 | 加账号，或者调大 `WB_ACCOUNT_SLOT_WAIT_SECS` |
+| `too many concurrent chat requests (limit N)` | 全局对话名额都被在飞回复占着 | 重试，或者调大 `WB_MAX_CONCURRENT_CHAT` |
+| `413` 带 `request body exceeds the N byte limit` | JSON 请求体超过了配置上限 | 调大 `WB_MAX_PAYLOAD_BYTES`，或者少带点上下文 |
+| `static API keys (ck_/pt_) are not supported` | 导入或刷新用了静态平台 Key | 走设备码流程登录，并使用那份凭证 |
+| 账号上出现 `restricted by upstream for Ns` | 上游对这个凭证回了 `403 / 11140` | 等窗口过去；不要把同一个请求换号重试 |
+| `upstream account restriction in effect; dispatch is paused for Ns` | 15 分钟内两个账号被限制，池子主动暂停 | 等暂停结束；重启只清掉内存里的暂停，不会清账号级限制 |
+| `empty upstream stream` 或 `empty_reasoning_only` | 上游没给出可用的输出 | 重试这一轮；如果总是把预算花在思考上，检查模型的思考档位 |
 | `401` 带 `missing or invalid API key` | 客户端密钥不在 `WB_API_KEYS` 里 | 检查密钥，或者不设 `WB_API_KEYS` 换一个开放网关 |
 | `401` 带 `missing or invalid admin credential` | 没有会话，且密钥不在 `WB_ADMIN_KEYS` 里 | 用 `POST /admin/session` 登录，或者发管理密钥 |
 | `429` 带 `too many login attempts` | 一分钟内错了五次 | 等 `Retry-After` 那么久再试 |
+| 改密码时 `401` 带 `the current password is wrong` | 当前密码字段不对 | 发当前真正能登录的那个密码 |
+| `400` 带 `invalid JSON body` | 请求体不是合法 JSON | 检查请求体；错误里写了解析失败的位置 |
 | 启动时说生成了密码但你没看到 | 一次性打印滚过去了 | 删掉 `accounts/auth.json` 再重启，会生成新的 |
 | `/v1/models` 列出了没想到的 id | 答话的是内置快照 | 上游抓取失败了；检查网络，并确认有账号是 `ready` |
 | 导入后 `/admin/accounts` 是空的 | 导入被拒绝了 | 答案里写了原因；没有 uid 的凭证会被拒 |

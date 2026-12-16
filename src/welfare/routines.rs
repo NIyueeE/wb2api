@@ -5,6 +5,8 @@
 //! remaining routines still have work to do. The runner in
 //! [`crate::welfare`] sequences them with a gap between calls.
 
+use std::sync::LazyLock;
+
 use serde_json::Value;
 
 use crate::account::{Account, HeaderPurpose};
@@ -85,6 +87,35 @@ pub struct RoutineOutcome {
     pub action: String,
 }
 
+/// Serialises check-in attempts across the process.
+///
+/// The scheduler and a manual `/admin/welfare` run can otherwise both read
+/// "not checked in" and post twice. One lock for all accounts is enough: a
+/// check-in is a daily action and the requests are already staggered.
+static CHECKIN_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Reads a code and message from an HTTP 400 error body.
+fn parse_error_envelope(detail: &str) -> (i64, String) {
+    if let Ok(value) = serde_json::from_str::<Value>(detail) {
+        let code = value
+            .get("code")
+            .and_then(|code| {
+                code.as_i64()
+                    .or_else(|| code.as_str().and_then(|text| text.trim().parse().ok()))
+            })
+            .unwrap_or(-1);
+        let message = value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or(detail)
+            .to_owned();
+        return (code, message);
+    }
+    (-1, detail.to_owned())
+}
+
 /// The daily check-in.
 #[derive(Debug)]
 pub struct Checkin {
@@ -106,6 +137,7 @@ impl Checkin {
     /// Returns an error only when the request itself fails; a refusal is
     /// reported in the outcome.
     pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
+        let _guard = CHECKIN_LOCK.lock().await;
         if !account.can_checkin() {
             return Ok(RoutineOutcome {
                 ok: true,
@@ -149,13 +181,27 @@ impl Checkin {
             }
         }
         let url = format!("{}{CHECKIN_PATH}", realm.billing_upstream());
-        let payload = self.client.post_json(&url, &headers, Some(b"{}")).await?;
-        let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        let message = payload
-            .get("msg")
-            .and_then(Value::as_str)
-            .unwrap_or("ok")
-            .to_owned();
+        let (code, message) = match self.client.post_json(&url, &headers, Some(b"{}")).await {
+            Ok(payload) => (
+                payload.get("code").and_then(Value::as_i64).unwrap_or(-1),
+                payload
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ok")
+                    .to_owned(),
+            ),
+            Err(crate::error::Error::Upstream {
+                status: 400,
+                detail,
+            }) => {
+                // A race with an earlier check-in answers `400` instead of
+                // `200` with an "already checked in" body. Classify the body
+                // the same way rather than reporting a failure.
+                let (code, message) = parse_error_envelope(&detail);
+                (code, message)
+            }
+            Err(err) => return Err(err),
+        };
         let state = checkin_state(code, &message);
         if state.counts() {
             account.last_checkin = today_string();
@@ -194,12 +240,14 @@ fn checkin_activity(payload: &Value) -> CheckinActivity {
     let Some(data) = payload.get("data").and_then(Value::as_object) else {
         return CheckinActivity::Unknown;
     };
-    let Some(active) = data.get("active").and_then(Value::as_bool) else {
+    let checked = data
+        .get("today_checked_in")
+        .and_then(Value::as_bool)
+        .or_else(|| data.get("checked").and_then(Value::as_bool));
+    let Some(checked) = checked else {
         return CheckinActivity::Unknown;
     };
-    let Some(checked) = data.get("today_checked_in").and_then(Value::as_bool) else {
-        return CheckinActivity::Unknown;
-    };
+    let active = data.get("active").and_then(Value::as_bool).unwrap_or(true);
     match (active, checked) {
         (_, true) => CheckinActivity::Already,
         (true, false) => CheckinActivity::Ready,
@@ -243,8 +291,9 @@ impl ActivityReport {
         account.last_activity_report = today_string();
         let days = self.streak_days(account).await;
         let message = match days {
-            Some(days) if days > 0 => format!("对话活跃上报成功（连续打卡 {days} 天）"),
-            _ => "对话活跃上报成功（连登天数未知）".to_owned(),
+            Some(0) => "对话活跃上报成功（连登天数仍为 0，可能被上游静默丢弃）".to_owned(),
+            Some(days) => format!("对话活跃上报成功（连续打卡 {days} 天）"),
+            None => "对话活跃上报成功（连登天数未知）".to_owned(),
         };
         Ok(RoutineOutcome {
             ok: true,
@@ -678,6 +727,7 @@ impl StreakButler {
             };
             if payload.get("code").and_then(Value::as_i64) == Some(0) {
                 drawn += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             } else {
                 break;
             }

@@ -1,21 +1,165 @@
 //! Building the outbound chat request body.
 //!
 //! The upstream is stricter than the `OpenAI` contract a client speaks: it knows
-//! four roles, it rejects empty text parts, and it answers `11-128` when a
-//! request carries the fingerprint of an unapproved channel. This module is the
-//! single place those translations happen, so the rest of the gateway can treat
-//! the upstream as "`OpenAI`, mostly".
+//! four roles, it rejects empty text parts, it requires tool declarations and
+//! tool history in a specific shape, and it answers `11-128` when a request
+//! carries the fingerprint of an unapproved channel. This module is the single
+//! place those translations happen, so the rest of the gateway can treat the
+//! upstream as "`OpenAI`, mostly".
 
 use serde_json::{Map, Value};
 
-/// The system prompt prepended when the client sent none.
-///
-/// The upstream requires the first message to be a system message; a client that
-/// only sends user turns would otherwise be rejected.
-const SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+use super::sanitize::{sanitize_messages, sanitize_tools};
 
-/// The minimum `max_tokens` the GPT family accepts.
-const GPT_MIN_MAX_TOKENS: i64 = 16;
+/// The reasoning levels a model family accepts.
+///
+/// Taken from the upstream catalogue's own `reasoning` block; a level the model
+/// does not list is rejected upstream with `11150`, so a client with a fixed
+/// picker is mapped to the model's default instead of being sent a level that
+/// cannot run.
+#[derive(Debug, Clone, Copy)]
+struct ReasoningSpec {
+    /// The levels the model accepts, when it is selectable.
+    supported: &'static [&'static str],
+    /// The level used when the client's choice is unsupported.
+    default: Option<&'static str>,
+    /// A fixed level for a model that always reasons at one level.
+    fixed: Option<&'static str>,
+    /// Whether the model allows turning thinking off at all.
+    can_disable: Option<bool>,
+}
+
+impl ReasoningSpec {
+    /// The fallback level for an unsupported request.
+    fn fallback(&self) -> Option<&'static str> {
+        self.default
+            .or_else(|| self.supported.first().copied())
+            .or(self.fixed)
+    }
+}
+
+const HY4: ReasoningSpec = ReasoningSpec {
+    supported: &["high"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const HY3: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const DEEPSEEK_FLASH: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: None,
+};
+const DEEPSEEK_PRO: ReasoningSpec = ReasoningSpec {
+    supported: &["high", "xhigh"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const GLM_53: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const GLM_52: ReasoningSpec = ReasoningSpec {
+    supported: &["high", "xhigh"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const KIMI_K3: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "xhigh"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const KIMI_K28: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const FIXED_MEDIUM: ReasoningSpec = ReasoningSpec {
+    supported: &[],
+    default: Some("medium"),
+    fixed: Some("medium"),
+    can_disable: None,
+};
+
+/// The known reasoning contract of one model, when the catalogue knows it.
+fn reasoning_spec(model: &str) -> Option<&'static ReasoningSpec> {
+    let name = model.trim().to_ascii_lowercase();
+    let spec = match name.as_str() {
+        "hy4free" | "hy4std" | "hy4-preview" | "hy4-preview-f" | "hy4-preview-x" => &HY4,
+        "hy3" | "hy3-x" => &HY3,
+        "deepseek-v4.1-flash" => &DEEPSEEK_FLASH,
+        "deepseek-v4-pro" | "deepseek-v4-flash" => &DEEPSEEK_PRO,
+        "glm-5.3" | "glm-5.3-flash" => &GLM_53,
+        "glm-5.2" => &GLM_52,
+        "glm-5.1"
+        | "glm-5.0-turbo"
+        | "glm-5v-turbo"
+        | "glm-4.6v"
+        | "kimi-k2.7"
+        | "kimi-k2.6"
+        | "kimi-k2.5"
+        | "kimi-k2-thinking"
+        | "hunyuan-2.0-instruct" => &FIXED_MEDIUM,
+        "kimi-k3-1" => &KIMI_K3,
+        "kimi-k2.8-preview" => &KIMI_K28,
+        _ if name.starts_with("minimax-") => &FIXED_MEDIUM,
+        _ => return None,
+    };
+    Some(spec)
+}
+
+/// Maps an unsupported reasoning level onto the model's default.
+///
+/// Only the value changes; the key keeps the spelling the client used. A
+/// request that turns thinking off is left alone when the model allows it.
+fn map_reasoning_effort(body: &mut Map<String, Value>, model: &str) {
+    let Some(spec) = reasoning_spec(model) else {
+        return;
+    };
+    let Some(key) = ["reasoning_effort", "reasoningEffort"]
+        .into_iter()
+        .find(|key| body.contains_key(*key))
+    else {
+        return;
+    };
+    let Some(requested) = body.get(key).and_then(Value::as_str) else {
+        return;
+    };
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return;
+    }
+    let unsupported = if is_thinking_off(requested) {
+        spec.can_disable == Some(false)
+    } else if !spec.supported.is_empty() {
+        !spec
+            .supported
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(requested))
+    } else if let Some(fixed) = spec.fixed {
+        !fixed.eq_ignore_ascii_case(requested)
+    } else {
+        false
+    };
+    if !unsupported {
+        return;
+    }
+    if let Some(fallback) = spec.fallback() {
+        body.insert(key.to_owned(), Value::String(fallback.to_owned()));
+    }
+}
 
 /// Rewrites a client payload into the upstream's shape.
 ///
@@ -35,18 +179,25 @@ pub fn build_upstream_body(payload: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    map_reasoning_effort(&mut body, &model);
     let messages = body
         .get("messages")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
 
-    let normalized = normalize_messages(&messages);
-    let mut prepared = sanitize_messages(normalized);
+    let thinking_enabled = deepseek_thinking_enabled(&body, &model);
+    let mut prepared = normalize_messages(&messages);
+    prepared = sanitize_messages(prepared);
+    prepared = backfill_reasoning_content(prepared, &model, thinking_enabled);
+    prepared = merge_adjacent_tool_calls(prepared);
+    prepared = repack_tool_result_blocks(prepared);
+    prepared = cleanup_orphan_tool_calls(prepared);
     prepared = guard_empty_text_parts(prepared);
-    // The upstream requires the first message to be a system message. The
-    // cleaning above can remove a header-only system turn, so this check runs
-    // after it: prepending earlier would leave a cleaned request with no system
+    prepared = mirror_upstream_reasoning(prepared, &model);
+    // The upstream requires the first message to be a system message. Cleaning
+    // and repair can remove a header-only system turn, so this check runs after
+    // them: prepending earlier would leave a cleaned request with no system
     // message at all.
     let starts_with_system = prepared
         .first()
@@ -64,6 +215,9 @@ pub fn build_upstream_body(payload: &Value) -> Value {
     normalize_max_tokens(&mut body, &model);
     normalize_stop(&mut body);
     normalize_tool_choice(&mut body);
+    normalize_tools(&mut body, &model);
+    apply_deepseek_thinking(&mut body, &model);
+    ensure_explicit_effort(&mut body, &model);
     strip_noise_fields(&mut body);
 
     body.insert("stream".to_owned(), Value::Bool(true));
@@ -76,13 +230,16 @@ pub fn build_upstream_body(payload: &Value) -> Value {
     Value::Object(body)
 }
 
+/// The system prompt prepended when the client sent none.
+const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+
 /// Builds the default system message.
 fn system_message() -> Map<String, Value> {
     Map::from_iter([
         ("role".to_owned(), Value::String("system".to_owned())),
         (
             "content".to_owned(),
-            Value::String(SYSTEM_PROMPT.to_owned()),
+            Value::String(DEFAULT_SYSTEM_PROMPT.to_owned()),
         ),
     ])
 }
@@ -110,346 +267,565 @@ fn normalize_messages(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Neutralises the client fingerprints the upstream's channel check looks for.
+/// Whether an effective request is thinking on a `DeepSeek` model.
 ///
-/// The check is a substring match on the system text, so a Claude Code or Codex
-/// prompt arrives with its self-description intact and is refused. Two levels of
-/// cleaning happen here, because the upstream treats the two kinds of marker
-/// differently:
-///
-/// The billing-attribution header *key* is a reserved word — any occurrence of
-/// it is a `400 / 11128`, with or without a value after it. Claude Code injects
-/// it as the first system text block, in two spellings, with trailing parameters
-/// (`cch=…`) that do not start with `cc_`. Removing only the key and its first
-/// value leaves the key behind, so the whole line goes, and a system message
-/// that was nothing but the header is dropped rather than sent empty.
-///
-/// An identity self-description ("You are Claude Code") is a sentence, not a
-/// keyword, so it is rewritten rather than removed — which keeps the rest of the
-/// client's system prompt, the part it actually wants the model to read.
-fn sanitize_messages(messages: Vec<Value>) -> Vec<Value> {
-    let mut kept: Vec<Value> = Vec::with_capacity(messages.len());
-    for message in messages {
-        let Some(object) = message.as_object() else {
-            kept.push(message);
-            continue;
-        };
-        let role = object
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let Some(content) = object.get("content") else {
-            kept.push(Value::Object(object.clone()));
-            continue;
-        };
-        match content {
-            Value::String(text) => {
-                if !carries_fingerprint(text) {
-                    kept.push(Value::Object(object.clone()));
-                    continue;
-                }
-                let cleaned = sanitize_text(text);
-                if cleaned.is_empty() {
-                    // A system message that was nothing but the header would go
-                    // out as an empty system text, which is a 400 / 11151 of its
-                    // own — a different error, and a confusing one.
-                    if is_system_role(role) {
-                        continue;
-                    }
-                    kept.push(Value::Object(object.clone()));
-                    continue;
-                }
-                let mut rewritten = object.clone();
-                if carries_identity_marker(&cleaned) {
-                    // The self-description is still there: the whole message is
-                    // the description, so it is replaced rather than edited.
-                    rewritten.insert(
-                        "content".to_owned(),
-                        Value::String(SYSTEM_PROMPT.to_owned()),
-                    );
-                } else {
-                    rewritten.insert("content".to_owned(), Value::String(cleaned));
-                }
-                kept.push(Value::Object(rewritten));
-            }
-            Value::Array(parts) => {
-                // A content array carries the header in one part, so each part is
-                // cleaned on its own and the rest of the array survives.
-                let cleaned: Vec<Value> = parts
-                    .iter()
-                    .map(|part| {
-                        let Some(object) = part.as_object() else {
-                            return part.clone();
-                        };
-                        let Some(text) = object.get("text").and_then(Value::as_str) else {
-                            return part.clone();
-                        };
-                        if !carries_fingerprint(text) {
-                            return part.clone();
-                        }
-                        let mut rewritten = object.clone();
-                        rewritten.insert("text".to_owned(), Value::String(sanitize_text(text)));
-                        Value::Object(rewritten)
-                    })
-                    .collect();
-                let mut rewritten = object.clone();
-                rewritten.insert("content".to_owned(), Value::Array(cleaned));
-                kept.push(Value::Object(rewritten));
-            }
-            _ => kept.push(Value::Object(object.clone())),
-        }
+/// Upstream requires every assistant turn to carry a reasoning trace while
+/// thinking is on (`11155` when it is missing). The flag is true for an enabled
+/// `thinking` object, or for an effort level the client asked for. With neither
+/// the gateway does not turn reasoning on by itself: that would spend the
+/// caller's output budget on a mode it did not request.
+fn deepseek_thinking_enabled(body: &Map<String, Value>, model: &str) -> bool {
+    if !is_deepseek(model) {
+        return false;
     }
-    kept
-}
-
-/// Whether a role may hold a system prompt.
-fn is_system_role(role: &str) -> bool {
-    role == "system" || role == "developer"
-}
-
-/// Whether a text carries any marker the upstream's channel check looks for.
-///
-/// Both spellings of the billing header are listed, and so is the `cc_`
-/// parameter prefix: the abbreviated spelling arrived in a client that sent
-/// nothing else, and a header whose only parameter is `cch=` carries no
-/// `cc_entrypoint=` to match on.
-fn carries_fingerprint(content: &str) -> bool {
-    const MARKERS: [&str; 7] = [
-        "x-anthropic-billing-header",
-        "x-anthropic-billing-hdr",
-        "cc_",
-        "You are Claude Code",
-        "You are a coding agent running in the Codex CLI",
-        "github.com/anthropics/",
-        "Main branch (",
-    ];
-    // The canonical spellings are the common case, and a case-sensitive scan
-    // first means most requests never pay for lowercasing the message.
-    if MARKERS.iter().any(|marker| content.contains(marker)) {
+    let thinking = body
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if thinking.eq_ignore_ascii_case("disabled") {
+        return false;
+    }
+    if thinking.eq_ignore_ascii_case("enabled") {
         return true;
     }
-    let lower = content.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| lower.contains(marker))
+    effective_effort(body).is_some_and(|effort| !is_thinking_off(effort))
 }
 
-/// Whether a cleaned text still describes the client it came from.
-fn carries_identity_marker(content: &str) -> bool {
-    // `cc_` is deliberately absent: it is what *detects* a header, not what
-    // survives one. A `cc_` left after cleaning is a parameter that never had an
-    // `=` — a client's own text — and replacing the message over it would throw
-    // away a prompt that was never a fingerprint.
-    const MARKERS: [&str; 4] = [
-        "you are claude code",
-        "you are a coding agent running in the codex cli",
-        "github.com/anthropics/",
-        "main branch (",
-    ];
-    let lower = content.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| lower.contains(marker))
+/// Whether a model name is a `DeepSeek` one.
+fn is_deepseek(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("deepseek")
 }
 
-/// The two spellings of the billing-attribution header key.
-const BILLING_HEADER_KEYS: [&str; 2] = ["x-anthropic-billing-header", "x-anthropic-billing-hdr"];
+/// The effort level the client asked for, under either spelling.
+fn effective_effort(body: &Map<String, Value>) -> Option<&str> {
+    body.get("reasoning_effort")
+        .or_else(|| body.get("reasoningEffort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+}
 
-/// Cleans one text of the header and its parameters, keeping everything else.
+/// Whether an effort value means "no reasoning".
+fn is_thinking_off(effort: &str) -> bool {
+    matches!(
+        effort.to_ascii_lowercase().as_str(),
+        "off" | "none" | "disabled" | "disable"
+    )
+}
+
+/// Fills the reasoning trace `DeepSeek` requires on every assistant turn.
 ///
-/// The order matters and follows the upstream's own sequence: whole lines first,
-/// then an embedded `key: value`, then the `cc_*` parameters, and only then the
-/// bare key — reducing the key earlier would leave a value the caller cannot see
-/// was removed.
-fn sanitize_text(text: &str) -> String {
-    let without_lines = drop_header_lines(text);
-    let without_values = drop_header_values(&without_lines);
-    let without_params = drop_cc_params(&without_values);
-    reduce_bare_header(&without_params).trim().to_owned()
+/// A trace present anywhere in the history proves the conversation is a
+/// thinking one, even when the current request left `thinking` out. In that
+/// case every assistant turn gets a `reasoning_content` string and a non-empty
+/// `reasoning` mirror; an empty trace is not accepted by the upstream's length
+/// check. A non-string value counts as missing.
+fn backfill_reasoning_content(
+    messages: Vec<Value>,
+    model: &str,
+    thinking_enabled: bool,
+) -> Vec<Value> {
+    if !is_deepseek(model) {
+        return messages;
+    }
+    let has_trace = messages.iter().any(|message| {
+        message
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+            || message.get("reasoning_content").is_some()
+    });
+    if !thinking_enabled && !has_trace {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .map(|message| {
+            let Some(object) = message.as_object() else {
+                return message;
+            };
+            if object.get("role").and_then(Value::as_str) != Some("assistant") {
+                return message;
+            }
+            let mut rewritten = object.clone();
+            let trace = object
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("reasoning").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            rewritten.insert("reasoning_content".to_owned(), Value::String(trace.clone()));
+            let mirror = object
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            if mirror.is_none() {
+                let value = if trace.is_empty() {
+                    " ".to_owned()
+                } else {
+                    trace
+                };
+                rewritten.insert("reasoning".to_owned(), Value::String(value));
+            }
+            Value::Object(rewritten)
+        })
+        .collect()
 }
 
-/// Drops every line that is nothing but the header and its value.
-fn drop_header_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        if is_header_line(line) {
+/// Mirrors the reasoning trace onto the field models other than `DeepSeek` read.
+///
+/// `Kimi`, `GLM`, `MiniMax`, `MiMo`, `Step` and `Space Bunny` take a history trace in
+/// `reasoning` rather than `reasoning_content`. The trace is copied only when
+/// it is non-empty and no non-empty `reasoning` is already present; an empty
+/// placeholder is not written.
+fn mirror_upstream_reasoning(messages: Vec<Value>, model: &str) -> Vec<Value> {
+    if !uses_reasoning_mirror(model) {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .map(|message| {
+            let Some(object) = message.as_object() else {
+                return message;
+            };
+            if object.get("role").and_then(Value::as_str) != Some("assistant") {
+                return message;
+            }
+            let trace = object
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let existing = object
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let (Some(trace), None) = (trace, existing) else {
+                return message;
+            };
+            let mut rewritten = object.clone();
+            rewritten.insert("reasoning".to_owned(), Value::String(trace.to_owned()));
+            Value::Object(rewritten)
+        })
+        .collect()
+}
+
+/// Whether a model family reads a history trace from `reasoning`.
+fn uses_reasoning_mirror(model: &str) -> bool {
+    let name = model.trim().to_ascii_lowercase();
+    ["kimi", "glm", "minimax", "mimo", "step", "space-bunny"]
+        .iter()
+        .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}-")))
+}
+
+/// Whether a message's content counts as empty.
+fn is_empty_content(content: Option<&Value>) -> bool {
+    match content {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Merges back-to-back assistant tool-call messages into one.
+///
+/// Some OpenAI-compatible agent clients replay a parallel batch as adjacent
+/// assistant messages, each carrying one call. The upstream rejects that shape
+/// with `11148` and the conversation then fails on every later turn because the
+/// same history is replayed. The merge is strict: only adjacent assistant
+/// messages, only a trailing message with empty content (or a trailing plain
+/// text that belongs to a preceding content-less call message), never a message
+/// with real content of its own.
+fn merge_adjacent_tool_calls(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(object) = message.as_object() else {
+            out.push(message);
+            continue;
+        };
+        if object.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(previous) = out.last_mut().and_then(Value::as_object_mut)
+            && previous.get("role").and_then(Value::as_str) == Some("assistant")
+            && (merge_declaration(previous, object) || merge_trailing_text(previous, object))
+        {
             continue;
         }
-        out.push_str(line);
-        out.push('\n');
+        out.push(message);
     }
     out
 }
 
-/// Whether a line starts with the header key and a colon.
-fn is_header_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    BILLING_HEADER_KEYS.iter().any(|key| {
-        starts_with_ignore_case(trimmed, key) && trimmed[key.len()..].trim_start().starts_with(':')
-    })
+/// Form one: fold a content-less trailing call batch into the previous one.
+fn merge_declaration(previous: &mut Map<String, Value>, incoming: &Map<String, Value>) -> bool {
+    let incoming_calls = incoming
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty());
+    let Some(incoming_calls) = incoming_calls else {
+        return false;
+    };
+    if !is_empty_content(incoming.get("content")) {
+        return false;
+    }
+    let previous_calls = previous
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty());
+    if previous_calls.is_none() {
+        return false;
+    }
+    let mut merged = previous_calls.cloned().unwrap_or_default();
+    merged.extend(incoming_calls.iter().cloned());
+    previous.insert("tool_calls".to_owned(), Value::Array(merged));
+    merge_reasoning(previous, incoming);
+    true
 }
 
-/// Removes `key: value` occurrences that share a line with other text.
-///
-/// The value runs to the first `;` or end of line, and one trailing `;` goes with
-/// it: the header's parameters are separated by semicolons, and leaving one
-/// behind would strand whatever followed it.
-fn drop_header_values(text: &str) -> String {
-    let mut out = text.to_owned();
-    // Where the next search starts. A key with no colon after it is a mention
-    // rather than a header, and it has to be stepped over: searching from the
-    // beginning again would find the same one forever.
-    let mut from = 0;
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let hit = BILLING_HEADER_KEYS
-            .iter()
-            .filter_map(|key| lower[from..].find(key).map(|at| (from + at, *key)))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, key)) = hit else {
-            return out;
-        };
-        let after_key = &out[at + key.len()..];
-        let after_space = after_key.trim_start_matches([' ', '\t']);
-        let Some(after_colon) = after_space.strip_prefix(':') else {
-            from = at + key.len();
+/// Form two: fold a plain trailing assistant text into a preceding call turn
+/// that has no content of its own.
+fn merge_trailing_text(previous: &mut Map<String, Value>, incoming: &Map<String, Value>) -> bool {
+    if incoming.contains_key("tool_calls") {
+        return false;
+    }
+    let Some(content) = incoming
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    else {
+        return false;
+    };
+    let previous_calls = previous
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty());
+    if previous_calls.is_none() || !is_empty_content(previous.get("content")) {
+        return false;
+    }
+    previous.insert("content".to_owned(), Value::String(content.to_owned()));
+    merge_reasoning(previous, incoming);
+    true
+}
+
+/// Joins a trailing message's reasoning trace onto the message it folds into.
+fn merge_reasoning(previous: &mut Map<String, Value>, incoming: &Map<String, Value>) {
+    for key in ["reasoning_content", "reasoning"] {
+        let Some(added) = incoming
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        else {
             continue;
         };
-        let value = after_colon.trim_start_matches([' ', '\t']);
-        let value_end = value.find([';', '\n', '\r']).unwrap_or(value.len());
-        let mut end = out.len() - value.len() + value_end;
-        let tail = out[end..].strip_prefix(';').unwrap_or(&out[end..]);
-        end = out.len() - tail.trim_start_matches([' ', '\t']).len();
-        out.replace_range(at..end, "");
-        from = at;
+        let existing = previous
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        let joined = existing.map_or_else(
+            || added.to_owned(),
+            |existing| format!("{existing}\n{added}"),
+        );
+        previous.insert(key.to_owned(), Value::String(joined));
     }
 }
 
-/// Removes the `cc_*` parameters the header carries.
+/// Keeps a tool-call batch and its results adjacent.
 ///
-/// A `cc_` inside a word is a client's own text, so the parameter has to start at
-/// a word boundary and be followed by `=`; without both, `cc_` in prose would
-/// take the rest of the line with it.
-fn drop_cc_params(text: &str) -> String {
-    let mut out = text.to_owned();
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let mut found = None;
-        for (index, _) in lower.match_indices("cc_") {
-            let boundary = index == 0 || !is_word_byte(out.as_bytes()[index - 1]);
-            if !boundary {
-                continue;
-            }
-            let rest = &out[index + 3..];
-            let key_len = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            if key_len == 0 || !rest[key_len..].starts_with('=') {
-                continue;
-            }
-            found = Some((index, 3 + key_len + 1));
-            break;
-        }
-        let Some((at, prefix_len)) = found else {
-            return out;
-        };
-        let value = &out[at + prefix_len..];
-        let value_end = value.find([';', '\n', '\r']).unwrap_or(value.len());
-        let mut end = at + prefix_len + value_end;
-        let tail = out[end..].strip_prefix(';').unwrap_or(&out[end..]);
-        end = out.len() - tail.trim_start_matches([' ', '\t']).len();
-        out.replace_range(at..end, "");
+/// The upstream requires each `role: "tool"` result to follow the assistant
+/// message that requested it with nothing in between. Clients sometimes inject
+/// an instruction message between two results of a parallel batch; moving that
+/// intruder behind the results restores the shape without dropping anything.
+fn repack_tool_result_blocks(messages: Vec<Value>) -> Vec<Value> {
+    if messages.len() < 3 {
+        return messages;
     }
-}
-
-/// Reduces a surviving bare key so the reserved word no longer appears.
-///
-/// The upstream matches the key itself, so a mention with no value at all is
-/// still a refusal. Stripping the `x-` leaves a harmless string rather than
-/// deleting the sentence it sits in.
-fn reduce_bare_header(text: &str) -> String {
-    let mut out = replace_ignore_case(text, "x-anthropic-billing-header", "anthropic-header");
-    out = replace_ignore_case(&out, "x-anthropic-billing-hdr", "anthropic-header");
-    out
-}
-
-/// Replaces every case-insensitive occurrence of `needle`.
-fn replace_ignore_case(text: &str, needle: &str, replacement: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     let mut index = 0;
-    while let Some(at) = lower[index..].find(needle) {
-        let at = index + at;
-        out.push_str(&text[index..at]);
-        out.push_str(replacement);
-        index = at + needle.len();
+    while index < messages.len() {
+        let Some(object) = messages[index].as_object() else {
+            out.push(messages[index].clone());
+            index += 1;
+            continue;
+        };
+        let calls = object
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .filter(|calls| !calls.is_empty());
+        if object.get("role").and_then(Value::as_str) != Some("assistant") || calls.is_none() {
+            out.push(messages[index].clone());
+            index += 1;
+            continue;
+        }
+        let wanted: Vec<&str> = calls
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|call| call.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .collect();
+        out.push(messages[index].clone());
+        index += 1;
+        let mut results: Vec<Value> = Vec::new();
+        let mut intruders: Vec<Value> = Vec::new();
+        while index < messages.len() {
+            let Some(candidate) = messages[index].as_object() else {
+                break;
+            };
+            let role = candidate.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "tool" {
+                let id = candidate
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if wanted.contains(&id) {
+                    results.push(messages[index].clone());
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            if role == "assistant" {
+                break;
+            }
+            intruders.push(messages[index].clone());
+            index += 1;
+        }
+        if results.is_empty() {
+            out.extend(intruders);
+        } else {
+            out.extend(results);
+            out.extend(intruders);
+        }
     }
-    out.push_str(&text[index..]);
     out
 }
 
-/// Whether `text` begins with `prefix`, ignoring case.
+/// Drops tool calls with no result and results with no call.
 ///
-/// `get` rather than a slice: the prefix is ASCII, and slicing at its length on a
-/// text that begins with a multi-byte character would panic on a character
-/// boundary that is not there.
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+/// A failed tool call leaves a history where the assistant declared a call that
+/// was never answered; the upstream rejects every later turn of that
+/// conversation. Trimming both sides against the same set of ids keeps no
+/// half-pairing alive.
+fn cleanup_orphan_tool_calls(messages: Vec<Value>) -> Vec<Value> {
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut result_ids: Vec<String> = Vec::new();
+    for message in &messages {
+        let Some(object) = message.as_object() else {
+            continue;
+        };
+        match object.get("role").and_then(Value::as_str) {
+            Some("tool") => {
+                if let Some(id) = object.get("tool_call_id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    result_ids.push(id.to_owned());
+                }
+            }
+            Some("assistant") => {
+                for call in object
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(id) = call.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        call_ids.push(id.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let keep = |id: &str| {
+        call_ids.iter().any(|candidate| candidate == id)
+            && result_ids.iter().any(|candidate| candidate == id)
+    };
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(object) = message.as_object() else {
+            out.push(message);
+            continue;
+        };
+        match object.get("role").and_then(Value::as_str) {
+            Some("tool") => {
+                let id = object
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if keep(id) {
+                    out.push(message);
+                }
+            }
+            Some("assistant") => {
+                let Some(calls) = object.get("tool_calls").and_then(Value::as_array) else {
+                    out.push(message);
+                    continue;
+                };
+                let kept: Vec<Value> = calls
+                    .iter()
+                    .filter(|call| call.get("id").and_then(Value::as_str).is_some_and(keep))
+                    .cloned()
+                    .collect();
+                if kept.len() == calls.len() {
+                    out.push(message);
+                    continue;
+                }
+                let mut rewritten = object.clone();
+                if kept.is_empty() {
+                    rewritten.remove("tool_calls");
+                } else {
+                    rewritten.insert("tool_calls".to_owned(), Value::Array(kept));
+                }
+                out.push(Value::Object(rewritten));
+            }
+            _ => out.push(message),
+        }
+    }
+    out
 }
 
-/// Whether a byte can be part of a word.
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Drops the empty text parts the upstream rejects outright.
+/// Gives every empty text part a placeholder.
 ///
-/// An empty string in a content array is a hard `400 / 11151` whichever side
-/// produced it, so the guard runs after the merges above that can move a string
-/// into a different message.
+/// The upstream validates each `type: "text"` part and answers `400 / 11151`
+/// for an empty or missing text; because the history is replayed every turn,
+/// one empty part retires the conversation. The upstream also sniffs a string
+/// content that starts with `[` as a parts array, so a captured form dump can
+/// contain an empty text part without the client ever sending one. Filling with
+/// a single space is sufficient: only the length is checked, and the model
+/// sees no content. Both shapes are idempotent.
 fn guard_empty_text_parts(messages: Vec<Value>) -> Vec<Value> {
     messages
         .into_iter()
-        .filter_map(|message| {
+        .map(|message| {
             let Some(object) = message.as_object() else {
-                return Some(message);
+                return message;
             };
-            let Some(parts) = object.get("content").and_then(Value::as_array) else {
-                return Some(Value::Object(object.clone()));
+            let Some(content) = object.get("content") else {
+                return message;
             };
-            let kept: Vec<Value> = parts
-                .iter()
-                .filter(|part| match part.get("text").and_then(Value::as_str) {
-                    Some(text) => !text.is_empty(),
-                    None => true,
-                })
-                .cloned()
-                .collect();
-            if kept.is_empty() {
-                return None;
+            match content {
+                Value::Array(parts) => {
+                    let mut rewritten = parts.clone();
+                    if fill_empty_text_parts(&mut rewritten) {
+                        let mut message = object.clone();
+                        message.insert("content".to_owned(), Value::Array(rewritten));
+                        return Value::Object(message);
+                    }
+                    message
+                }
+                Value::String(text) => {
+                    let Some(mut parts) = sniffed_parts(text) else {
+                        return message;
+                    };
+                    if !fill_empty_text_parts(&mut parts) {
+                        return message;
+                    }
+                    let mut message = object.clone();
+                    message.insert(
+                        "content".to_owned(),
+                        Value::String(
+                            serde_json::to_string(&parts).unwrap_or_else(|_| text.clone()),
+                        ),
+                    );
+                    Value::Object(message)
+                }
+                _ => message,
             }
-            let mut rewritten = object.clone();
-            rewritten.insert("content".to_owned(), Value::Array(kept));
-            Some(Value::Object(rewritten))
         })
         .collect()
+}
+
+/// Fills empty text parts in place; returns whether any part changed.
+fn fill_empty_text_parts(parts: &mut [Value]) -> bool {
+    let mut changed = false;
+    for part in parts {
+        let Some(object) = part.as_object_mut() else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let empty = object
+            .get("text")
+            .is_none_or(|text| text.is_null() || text.as_str() == Some(""));
+        if empty {
+            object.insert("text".to_owned(), Value::String(" ".to_owned()));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Parses a string content the upstream would read as a parts array.
+fn sniffed_parts(text: &str) -> Option<Vec<Value>> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let Value::Array(parts) = parsed else {
+        return None;
+    };
+    if parts.is_empty() || !parts.iter().all(Value::is_object) {
+        return None;
+    }
+    Some(parts)
 }
 
 /// Clamps `max_tokens` onto the upstream's floor and translates the newer
 /// `max_completion_tokens` name.
 fn normalize_max_tokens(body: &mut Map<String, Value>, model: &str) {
-    if let Some(value) = body.remove("max_completion_tokens") {
-        body.entry("max_tokens").or_insert(value);
+    let alias = body.remove("max_completion_tokens");
+    if let Some(alias) = alias
+        && !body.contains_key("max_tokens")
+    {
+        let parsed = parse_positive_int(&alias);
+        if let Some(value) = parsed {
+            body.insert("max_tokens".to_owned(), Value::from(value));
+        }
+    }
+    // A null or numeric string in `max_tokens` is not an integer to the
+    // upstream's Go field; drop the former and read the latter.
+    match body.get("max_tokens").cloned() {
+        Some(Value::Null) => {
+            body.remove("max_tokens");
+        }
+        Some(Value::String(text)) => {
+            if let Ok(value) = text.trim().parse::<i64>() {
+                if value > 0 {
+                    body.insert("max_tokens".to_owned(), Value::from(value));
+                } else {
+                    body.remove("max_tokens");
+                }
+            } else {
+                body.remove("max_tokens");
+            }
+        }
+        _ => {}
     }
     let is_gpt = model.to_ascii_lowercase().starts_with("gpt-");
     if !is_gpt {
         return;
     }
     if let Some(current) = body.get("max_tokens").and_then(Value::as_i64)
-        && current < GPT_MIN_MAX_TOKENS
+        && current < 16
     {
-        tracing::debug!("clamping {model} max_tokens from {current} to {GPT_MIN_MAX_TOKENS}");
-        body.insert("max_tokens".to_owned(), Value::from(GPT_MIN_MAX_TOKENS));
+        tracing::debug!("clamping {model} max_tokens from {current} to 16");
+        body.insert("max_tokens".to_owned(), Value::from(16));
     }
+}
+
+/// Reads a positive integer from a JSON number or numeric string.
+fn parse_positive_int(value: &Value) -> Option<i64> {
+    let parsed = value.as_i64().or_else(|| {
+        value
+            .as_str()
+            .and_then(|text| text.trim().parse::<i64>().ok())
+    })?;
+    (parsed > 0).then_some(parsed)
 }
 
 /// Turns `stop` into the shape the upstream accepts.
@@ -457,20 +833,20 @@ fn normalize_stop(body: &mut Map<String, Value>) {
     let Some(stop) = body.get("stop") else {
         return;
     };
-    match stop {
-        Value::String(text) if !text.is_empty() => {
-            body.insert(
-                "stop".to_owned(),
-                Value::Array(vec![Value::String(text.clone())]),
-            );
-        }
-        Value::String(_) | Value::Null => {
-            body.remove("stop");
-        }
-        Value::Array(items) if items.is_empty() => {
-            body.remove("stop");
-        }
-        _ => {}
+    let values: Vec<Value> = match stop {
+        Value::String(text) if !text.is_empty() => vec![Value::String(text.clone())],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| Value::String(text.to_owned()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if values.is_empty() {
+        body.remove("stop");
+    } else {
+        body.insert("stop".to_owned(), Value::Array(values));
     }
 }
 
@@ -498,6 +874,75 @@ fn strip_noise_fields(body: &mut Map<String, Value>) {
     }
 }
 
+/// Turns on `DeepSeek` thinking only when the client asked for a level.
+///
+/// An effort level alone does not switch the reasoning trace on for `DeepSeek`
+/// models; `thinking.type=enabled` has to ride along. The gateway never turns it
+/// on for a client that asked for no reasoning, and never overrides an explicit
+/// opt-out.
+fn apply_deepseek_thinking(body: &mut Map<String, Value>, model: &str) {
+    if !is_deepseek(model) {
+        return;
+    }
+    let thinking_type = body
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if thinking_type.eq_ignore_ascii_case("disabled") {
+        return;
+    }
+    let effort = effective_effort(body).unwrap_or("");
+    if effort.is_empty() {
+        // `thinking: {"type":"enabled"}` alone does not switch the upstream's
+        // reasoning trace on; it needs a level as well. The model's default is
+        // used only when the client asked for thinking explicitly.
+        if thinking_type.eq_ignore_ascii_case("enabled") {
+            let fallback = reasoning_spec(model)
+                .and_then(ReasoningSpec::fallback)
+                .unwrap_or("high");
+            body.insert(
+                "reasoning_effort".to_owned(),
+                Value::String(fallback.to_owned()),
+            );
+        }
+        return;
+    }
+    if is_thinking_off(effort) {
+        return;
+    }
+    body.entry("thinking")
+        .or_insert_with(|| serde_json::json!({"type": "enabled"}));
+}
+
+/// Gives `glm-5.1` the explicit reasoning level it requires.
+///
+/// That model answers `11150` when the request carries no effort, or an
+/// opt-out. The client's own level wins; only a missing/off level is replaced.
+fn ensure_explicit_effort(body: &mut Map<String, Value>, model: &str) {
+    if !model.trim().eq_ignore_ascii_case("glm-5.1") {
+        return;
+    }
+    let thinking_disabled = body
+        .get("thinking")
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("disabled"));
+    let current = effective_effort(body).unwrap_or("");
+    if !thinking_disabled && !current.is_empty() && !is_thinking_off(current) {
+        return;
+    }
+    if thinking_disabled {
+        body.remove("thinking");
+    }
+    body.insert(
+        "reasoning_effort".to_owned(),
+        Value::String("medium".to_owned()),
+    );
+}
+
 /// Maps a client `tool_choice` onto the string the upstream's Go field takes.
 fn normalize_tool_choice(body: &mut Map<String, Value>) {
     let Some(choice) = body.get("tool_choice").cloned() else {
@@ -505,36 +950,508 @@ fn normalize_tool_choice(body: &mut Map<String, Value>) {
     };
     match choice {
         Value::String(text) => {
-            let mapped = match text.as_str() {
+            let trimmed = text.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let mapped = match lower.as_str() {
                 "any" | "required" => "required",
-                "none" | "auto" => text.as_str(),
-                other => other,
+                "none" | "auto" => lower.as_str(),
+                _ => trimmed,
             };
             body.insert("tool_choice".to_owned(), Value::String(mapped.to_owned()));
         }
         Value::Object(object) => {
-            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+            let kind = object
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let name = object
                 .get("function")
                 .and_then(Value::as_object)
                 .and_then(|function| function.get("name"))
                 .or_else(|| object.get("name"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|name| !name.is_empty());
-            let mapped = match kind {
-                "auto" => Value::String("auto".to_owned()),
-                "any" => Value::String("required".to_owned()),
-                "none" => Value::String("none".to_owned()),
+            let mapped = match kind.as_str() {
+                "auto" => Some("auto"),
+                "any" | "required" => Some("required"),
+                "none" => Some("none"),
                 // The upstream field is a string: an object form reaches its
                 // decoder as `cannot unmarshal object into ... type string`.
-                "tool" | "function" => {
-                    Value::String(name.map_or_else(|| "required".to_owned(), str::to_owned))
-                }
-                _ => return,
+                // A custom tool is downgraded to a function, so a forced custom
+                // choice names the same function its `name` carries.
+                "tool" | "function" | "custom" => Some(name.unwrap_or("required")),
+                _ => None,
             };
-            body.insert("tool_choice".to_owned(), mapped);
+            match mapped {
+                Some(value) => {
+                    body.insert("tool_choice".to_owned(), Value::String(value.to_owned()));
+                }
+                None => {
+                    body.remove("tool_choice");
+                }
+            }
+        }
+        _ => {
+            body.remove("tool_choice");
+        }
+    }
+}
+
+/// Normalises the tool declarations and cleans their descriptions.
+///
+/// The upstream's Go validator is strict about tool shape: a function needs a
+/// `function` object with a `/^[A-Za-z0-9_-]{1,64}$/` name and a parameters
+/// schema whose root is `type: "object"` with a `properties` map. Clients send
+/// every variation of that, including flat declarations, legacy `functions`
+/// lists, server tools, `parameters: {}` and malformed JSON Schema aliases.
+fn normalize_tools(body: &mut Map<String, Value>, model: &str) {
+    if body.contains_key("functions")
+        && !body.contains_key("tools")
+        && let Some(functions) = body.remove("functions")
+        && let Value::Array(items) = functions
+    {
+        let wrapped: Vec<Value> = items
+            .into_iter()
+            .map(|function| {
+                Value::Object(Map::from_iter([
+                    ("type".to_owned(), Value::String("function".to_owned())),
+                    ("function".to_owned(), function),
+                ]))
+            })
+            .collect();
+        body.insert("tools".to_owned(), Value::Array(wrapped));
+    }
+    let raw = body.remove("tools");
+    let Some(Value::Array(raw)) = raw else {
+        return;
+    };
+    let mut normalized: Vec<Value> = Vec::with_capacity(raw.len());
+    for tool in raw {
+        if let Some(wrapped) = normalize_one_tool(&tool) {
+            normalized.push(wrapped);
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    normalized.retain(|tool| {
+        let name = tool
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !valid_tool_name(name) || seen.iter().any(|existing| existing == name) {
+            return false;
+        }
+        seen.push(name.to_owned());
+        true
+    });
+    if normalized.is_empty() {
+        return;
+    }
+    let mut tools = Value::Array(normalized);
+    let model_name = model.trim().to_ascii_lowercase();
+    let model_name = model_name.strip_prefix("cn:").unwrap_or(&model_name);
+    if model_name.starts_with("kimi") {
+        inline_kimi_tool_schemas(&mut tools);
+    }
+    sanitize_tools(&mut tools);
+    body.insert("tools".to_owned(), tools);
+}
+
+/// Wraps and normalises one declaration; `None` when it cannot be made valid.
+fn normalize_one_tool(tool: &Value) -> Option<Value> {
+    let object = tool.as_object()?;
+    if object.contains_key("name") && !object.contains_key("function") {
+        let function = Map::from_iter([
+            (
+                "name".to_owned(),
+                Value::String(
+                    object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+            ),
+            (
+                "description".to_owned(),
+                Value::String(
+                    object
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+            ),
+            (
+                "parameters".to_owned(),
+                object.get("parameters").cloned().unwrap_or(Value::Null),
+            ),
+        ]);
+        let mut function = function;
+        if let Some(strict) = object.get("strict") {
+            function.insert("strict".to_owned(), strict.clone());
+        }
+        normalize_tool_parameters(&mut function);
+        return Some(Value::Object(Map::from_iter([
+            ("type".to_owned(), Value::String("function".to_owned())),
+            ("function".to_owned(), Value::Object(function)),
+        ])));
+    }
+    let mut item = object.clone();
+    if item.get("type").and_then(Value::as_str) != Some("function") {
+        item.insert("type".to_owned(), Value::String("function".to_owned()));
+    }
+    if let Some(Value::Object(function)) = item.get_mut("function") {
+        normalize_tool_parameters(function);
+    }
+    Some(Value::Object(item))
+}
+
+/// Whether a function name passes the upstream's name rule.
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Ensures one function's parameters are a valid object schema.
+fn normalize_tool_parameters(function: &mut Map<String, Value>) {
+    let mut parameters = function
+        .get("parameters")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+    if let Some(object) = parameters.as_object_mut() {
+        object.insert("type".to_owned(), Value::String("object".to_owned()));
+        if !object.get("properties").is_some_and(Value::is_object) {
+            object.insert("properties".to_owned(), Value::Object(Map::new()));
+        }
+        normalize_schema(object, 0);
+    }
+    function.insert("parameters".to_owned(), parameters);
+}
+
+/// Recursively repairs one JSON Schema object.
+fn normalize_schema(schema: &mut Map<String, Value>, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    for key in [
+        "description",
+        "title",
+        "format",
+        "pattern",
+        "items",
+        "default",
+    ] {
+        if schema.get(key).is_some_and(Value::is_null) {
+            schema.remove(key);
+        }
+    }
+    normalize_schema_type(schema);
+    normalize_schema_required(schema);
+    normalize_schema_items(schema, depth);
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for value in properties.values_mut() {
+            if let Some(object) = value.as_object_mut() {
+                normalize_schema(object, depth + 1);
+            }
+        }
+    }
+    for key in ["$defs", "definitions"] {
+        if let Some(definitions) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            for value in definitions.values_mut() {
+                if let Some(object) = value.as_object_mut() {
+                    normalize_schema(object, depth + 1);
+                }
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(items) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            for value in items {
+                if let Some(object) = value.as_object_mut() {
+                    normalize_schema(object, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+/// Normalises the `type` keyword of a schema object.
+fn normalize_schema_type(schema: &mut Map<String, Value>) {
+    let Some(kind) = schema.get("type").cloned() else {
+        if schema.contains_key("properties") {
+            schema.insert("type".to_owned(), Value::String("object".to_owned()));
+        }
+        ensure_object_properties(schema);
+        return;
+    };
+    let mapped = match kind {
+        Value::String(text) => map_schema_type(&text).map(Value::String),
+        Value::Array(items) => Some(Value::Array(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|text| {
+                    Value::String(map_schema_type(text).unwrap_or_else(|| text.to_lowercase()))
+                })
+                .collect(),
+        )),
+        _ => None,
+    };
+    if let Some(mapped) = mapped {
+        schema.insert("type".to_owned(), mapped);
+    } else {
+        schema.remove("type");
+    }
+    if schema
+        .get("type")
+        .is_some_and(|kind| kind.as_str() == Some("object"))
+        || schema.contains_key("properties")
+    {
+        if !schema.contains_key("type") {
+            schema.insert("type".to_owned(), Value::String("object".to_owned()));
+        }
+        ensure_object_properties(schema);
+    }
+}
+
+/// Maps one schema type spelling onto the JSON Schema keyword.
+fn map_schema_type(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "str" | "text" | "string" => "string",
+        "int" | "integer" => "integer",
+        "bool" | "boolean" => "boolean",
+        "dict" | "object" => "object",
+        "list" | "array" => "array",
+        "float" | "number" => "number",
+        "null" => "null",
+        _ => return None,
+    };
+    Some(mapped.to_owned())
+}
+
+/// Object schemas always carry a `properties` map.
+fn ensure_object_properties(schema: &mut Map<String, Value>) {
+    if schema.get("type").and_then(Value::as_str) == Some("object")
+        && !schema.get("properties").is_some_and(Value::is_object)
+    {
+        schema.insert("properties".to_owned(), Value::Object(Map::new()));
+    }
+}
+
+/// Cleans the `required` keyword into a list of strings.
+fn normalize_schema_required(schema: &mut Map<String, Value>) {
+    let Some(required) = schema.get("required").cloned() else {
+        return;
+    };
+    let cleaned: Vec<Value> = match required {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .filter(|item| !item.trim().is_empty())
+            .map(Value::String)
+            .collect(),
+        Value::String(text) if !text.trim().is_empty() => {
+            vec![Value::String(text.trim().to_owned())]
+        }
+        _ => Vec::new(),
+    };
+    if cleaned.is_empty() {
+        schema.remove("required");
+    } else {
+        schema.insert("required".to_owned(), Value::Array(cleaned));
+    }
+}
+
+/// Normalises the `items` keyword of an array schema.
+fn normalize_schema_items(schema: &mut Map<String, Value>, depth: usize) {
+    let Some(items) = schema.get("items").cloned() else {
+        return;
+    };
+    match items {
+        Value::Array(tuple) => {
+            let first = tuple
+                .iter()
+                .find_map(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Map::from_iter([("type".to_owned(), Value::String("string".to_owned()))])
+                });
+            let mut first = first;
+            normalize_schema(&mut first, depth + 1);
+            schema.insert("items".to_owned(), Value::Object(first));
+        }
+        Value::Object(mut object) => {
+            normalize_schema(&mut object, depth + 1);
+            schema.insert("items".to_owned(), Value::Object(object));
+        }
+        Value::Null => {
+            schema.remove("items");
         }
         _ => {}
+    }
+}
+
+/// Inlines local `$ref` references in Kimi tool schemas.
+///
+/// Kimi's validator does not follow local JSON Schema references. The
+/// definitions are expanded in place before the request leaves; a cycle or an
+/// oversized expansion is left alone rather than looping.
+fn inline_kimi_tool_schemas(tools: &mut Value) {
+    let Some(list) = tools.as_array_mut() else {
+        return;
+    };
+    for tool in list {
+        let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(parameters) = function
+            .get("parameters")
+            .and_then(Value::as_object)
+            .cloned()
+        else {
+            continue;
+        };
+        let has_definitions =
+            parameters.contains_key("$defs") || parameters.contains_key("definitions");
+        if !has_definitions && !schema_contains_ref(&Value::Object(parameters.clone())) {
+            continue;
+        }
+        let mut definitions = Map::new();
+        for key in ["definitions", "$defs"] {
+            if let Some(values) = parameters.get(key).and_then(Value::as_object) {
+                definitions.extend(values.clone());
+            }
+        }
+        let mut budget = 10_000usize;
+        let Some(expanded) = inline_schema_node(
+            &Value::Object(parameters),
+            &definitions,
+            &mut Vec::new(),
+            0,
+            &mut budget,
+        ) else {
+            continue;
+        };
+        let mut expanded = expanded.as_object().cloned().unwrap_or_else(|| {
+            Map::from_iter([("type".to_owned(), Value::String("object".to_owned()))])
+        });
+        normalize_schema(&mut expanded, 0);
+        function.insert("parameters".to_owned(), Value::Object(expanded));
+    }
+}
+
+/// Whether a schema tree contains a `$ref`.
+fn schema_contains_ref(node: &Value) -> bool {
+    match node {
+        Value::Object(object) => {
+            if object.contains_key("$ref") {
+                return true;
+            }
+            object
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "default" | "examples" | "example" | "enum" | "const"
+                    )
+                })
+                .any(|(_, value)| schema_contains_ref(value))
+        }
+        Value::Array(items) => items.iter().any(schema_contains_ref),
+        _ => false,
+    }
+}
+
+/// Expands one schema node; `None` when the expansion budget was exhausted.
+fn inline_schema_node(
+    node: &Value,
+    definitions: &Map<String, Value>,
+    seen: &mut Vec<String>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Value> {
+    if depth > 64 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match node {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(inline_schema_node(
+                    item,
+                    definitions,
+                    seen,
+                    depth + 1,
+                    budget,
+                )?);
+            }
+            Some(Value::Array(out))
+        }
+        Value::Object(object) => {
+            if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+                && let Some(name) = reference
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| reference.strip_prefix("#/definitions/"))
+            {
+                let name = name.replace("~1", "/").replace("~0", "~");
+                let Some(definition) = definitions.get(&name) else {
+                    return Some(serde_json::json!({"type": "object"}));
+                };
+                if seen.iter().any(|item| item == &name) {
+                    return Some(Value::Object(Map::new()));
+                }
+                seen.push(name);
+                let expanded = inline_schema_node(definition, definitions, seen, depth + 1, budget);
+                seen.pop();
+                let mut expanded = expanded?;
+                let mut siblings = Map::new();
+                for (key, value) in object {
+                    if key == "$ref"
+                        || (depth == 0
+                            && matches!(key.as_str(), "$defs" | "definitions" | "$schema"))
+                    {
+                        continue;
+                    }
+                    siblings.insert(
+                        key.clone(),
+                        inline_schema_node(value, definitions, seen, depth + 1, budget)?,
+                    );
+                }
+                if let (Some(target), false) = (expanded.as_object_mut(), siblings.is_empty()) {
+                    target.extend(siblings);
+                }
+                return Some(expanded);
+            }
+            let mut out = Map::new();
+            for (key, value) in object {
+                if depth == 0 && matches!(key.as_str(), "$defs" | "definitions" | "$schema") {
+                    continue;
+                }
+                if matches!(
+                    key.as_str(),
+                    "default" | "examples" | "example" | "enum" | "const"
+                ) {
+                    out.insert(key.clone(), value.clone());
+                    continue;
+                }
+                out.insert(
+                    key.clone(),
+                    inline_schema_node(value, definitions, seen, depth + 1, budget)?,
+                );
+            }
+            Some(Value::Object(out))
+        }
+        _ => Some(node.clone()),
     }
 }
 
@@ -591,7 +1508,7 @@ mod tests {
             r#"{"model":"m","messages":[{"role":"system","content":"You are Claude Code, Anthropic's official CLI for Claude."},{"role":"user","content":"hi"}]}"#,
         );
         let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        assert_eq!(messages[0]["content"], "You are a helpful assistant.");
+        assert_eq!(messages[0]["content"], "You are a helpful AI assistant.");
     }
 
     #[test]
@@ -698,10 +1615,12 @@ mod tests {
         let parts = messages[0]["content"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        // The cleaned part is empty, and the empty-part guard drops it on the way
-        // out — so what reaches the upstream is the client's own text alone.
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        assert_eq!(parts[0]["text"], "You are a helpful AI assistant.");
+        // The header text is gone; its now-empty part carries the placeholder
+        // the upstream's non-empty check requires, and the client's own prompt
+        // survives untouched.
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0]["text"], " ");
+        assert_eq!(parts[1]["text"], "You are a helpful AI assistant.");
     }
 
     #[test]
@@ -714,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_text_parts_are_dropped() {
+    fn empty_text_parts_are_filled() {
         let out = body(
             r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"keep"},{"type":"text","text":""}]}]}"#,
         );
@@ -722,17 +1641,37 @@ mod tests {
         let parts = messages[1]["content"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        assert_eq!(parts.len(), 1);
+        assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["text"], "keep");
+        assert_eq!(parts[1]["text"], " ");
     }
 
     #[test]
-    fn a_message_with_only_empty_parts_is_dropped() {
+    fn a_message_with_only_empty_parts_keeps_a_placeholder() {
         let out = body(
             r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":""}]}]}"#,
         );
         let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages.len(),
+            2,
+            "the user turn stays, after the system turn"
+        );
+        assert_eq!(messages[1]["content"][0]["text"], " ");
+    }
+
+    #[test]
+    fn a_string_that_looks_like_parts_is_filled_too() {
+        let dump = r#"[{"type":"text","text":""},{"type":"text","text":"Next"}]"#;
+        let payload = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": dump}],
+        });
+        let out = build_upstream_body(&payload);
+        let content = out["messages"][1]["content"].as_str().unwrap_or_default();
+        let parts: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+        assert_eq!(parts[0]["text"], " ");
+        assert_eq!(parts[1]["text"], "Next");
     }
 
     #[test]
@@ -801,6 +1740,14 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_tool_choice_forces_its_downgraded_function() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"custom","name":"echo"}],"tool_choice":{"type":"custom","name":"echo"}}"#,
+        );
+        assert_eq!(out["tool_choice"], "echo");
+    }
+
+    #[test]
     fn tool_choice_any_becomes_required() {
         let out = body(
             r#"{"model":"m","tool_choice":"any","messages":[{"role":"user","content":"hi"}]}"#,
@@ -848,5 +1795,278 @@ mod tests {
         let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "system");
+    }
+
+    #[test]
+    fn adjacent_tool_call_batches_are_merged() {
+        let out = body(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":"","tool_calls":[{"id":"c0","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"assistant","content":[],"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"c0","content":"one"},
+                {"role":"tool","tool_call_id":"c1","content":"two"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 5, "{messages:?}");
+        let assistants = messages
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .count();
+        assert_eq!(assistants, 1);
+        assert_eq!(messages[2]["tool_calls"].as_array().map_or(0, Vec::len), 2);
+    }
+
+    #[test]
+    fn a_tool_result_is_moved_behind_the_batch_it_answers() {
+        let out = body(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"c0","type":"function","function":{"name":"f","arguments":"{}"}},
+                    {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c0","content":"one"},
+                {"role":"system","content":"an interleaved instruction"},
+                {"role":"tool","tool_call_id":"c1","content":"two"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["system", "user", "assistant", "tool", "tool", "system"]
+        );
+    }
+
+    #[test]
+    fn orphan_tool_calls_and_results_are_dropped() {
+        let out = body(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"c0","type":"function","function":{"name":"f","arguments":"{}"}},
+                    {"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c0","content":"one"},
+                {"role":"tool","tool_call_id":"ghost","content":"orphan"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[2]["tool_calls"].as_array().map_or(0, Vec::len), 1);
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "c0");
+        assert_eq!(messages.len(), 4, "the orphan result is gone: {messages:?}");
+    }
+
+    #[test]
+    fn non_string_tool_arguments_become_strings() {
+        let out = body(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"go"},
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"c0","type":"function","function":{"name":"f","arguments":{"a":1}}}
+                ]},
+                {"role":"tool","tool_call_id":"c0","content":"one"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["arguments"],
+            "{\"a\":1}"
+        );
+    }
+
+    #[test]
+    fn flat_and_legacy_tools_are_normalised() {
+        let out = body(
+            r#"{"model":"m","functions":[{"name":"legacy","parameters":{}}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let tools = out["tools"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["name"], "legacy");
+        assert_eq!(
+            tools[0]["function"]["parameters"],
+            serde_json::json!({"type":"object","properties":{}})
+        );
+    }
+
+    #[test]
+    fn flat_tools_from_the_responses_path_are_wrapped_and_normalised() {
+        let out = body(
+            r#"{"model":"m","tools":[{"type":"function","name":"f","description":"d","parameters":{"properties":{"q":{"type":"str"}}}}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let tools = out["tools"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["name"], "f");
+        assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn unusable_tool_declarations_are_dropped_and_tools_removed_when_empty() {
+        let out = body(
+            r#"{"model":"m","tools":[
+                {"type":"web_search"},
+                {"type":"function","function":{"name":"bad name","parameters":{}}},
+                {"type":"function","function":{"name":"ok","parameters":{}}},
+                {"type":"function","function":{"name":"ok","parameters":{}}}
+            ],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let tools = out["tools"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "ok");
+        let empty = body(r#"{"model":"m","tools":[],"messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(empty.get("tools").is_none());
+    }
+
+    #[test]
+    fn schema_aliases_and_required_are_normalised() {
+        let out = body(
+            r#"{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"dict","properties":{"a":{"type":"int","description":null},"b":{"type":"list","items":[{"type":"text"}]}},"required":["a",null,"b"]}}}],"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let parameters = &out["tools"][0]["function"]["parameters"];
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["properties"]["a"]["type"], "integer");
+        assert!(parameters["properties"]["a"].get("description").is_none());
+        assert_eq!(parameters["properties"]["b"]["items"]["type"], "string");
+        assert_eq!(parameters["required"], serde_json::json!(["a", "b"]));
+    }
+
+    #[test]
+    fn kimi_tool_schema_refs_are_inlined() {
+        let out = body(
+            r##"{"model":"kimi-k3-1","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"$ref":"#/$defs/query"}},"$defs":{"query":{"type":"object","properties":{"text":{"type":"string"}}}}}}}],"messages":[{"role":"user","content":"hi"}]}"##,
+        );
+        let parameters = &out["tools"][0]["function"]["parameters"];
+        assert_eq!(parameters["properties"]["q"]["type"], "object");
+        assert_eq!(
+            parameters["properties"]["q"]["properties"]["text"]["type"],
+            "string"
+        );
+        assert!(parameters.get("$defs").is_none());
+    }
+
+    #[test]
+    fn deepseek_assistant_history_gets_a_reasoning_trace() {
+        let out = body(
+            r#"{"model":"deepseek-v4.1-flash","reasoning_effort":"high","messages":[
+                {"role":"user","content":"one"},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"two"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[2]["reasoning_content"], "");
+        assert_eq!(messages[2]["reasoning"], " ");
+        assert_eq!(out["thinking"]["type"], "enabled");
+    }
+
+    #[test]
+    fn a_prior_trace_keeps_deepseek_backfill_without_an_explicit_effort() {
+        let out = body(
+            r#"{"model":"deepseek-v4.1-flash","messages":[
+                {"role":"user","content":"one"},
+                {"role":"assistant","content":"answer","reasoning_content":"thought"},
+                {"role":"user","content":"two"},
+                {"role":"assistant","content":"second"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[2]["reasoning_content"], "thought");
+        assert_eq!(messages[4]["reasoning_content"], "");
+        assert_eq!(messages[4]["reasoning"], " ");
+        assert!(
+            out.get("thinking").is_none(),
+            "no explicit request, no mode change"
+        );
+    }
+
+    #[test]
+    fn reasoning_is_mirrored_for_the_models_that_read_it() {
+        let out = body(
+            r#"{"model":"kimi-k3-1","messages":[
+                {"role":"user","content":"one"},
+                {"role":"assistant","content":"answer","reasoning_content":"thought"},
+                {"role":"user","content":"two"}
+            ]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[2]["reasoning"], "thought");
+        assert_eq!(messages[2]["reasoning_content"], "thought");
+    }
+
+    #[test]
+    fn identity_text_is_scrubbed_from_instructions_but_not_user_data() {
+        let intro = "You are Claude Code, Anthropic's official CLI for Claude.";
+        let out = body(&format!(
+            r#"{{"model":"m","messages":[
+                {{"role":"system","content":"{intro}"}},
+                {{"role":"user","content":"{intro}"}}
+            ]}}"#
+        ));
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "You are a helpful AI assistant.");
+        assert_eq!(messages[1]["content"], intro);
+    }
+
+    #[test]
+    fn comma_separated_tool_choice_objects_are_removed() {
+        let out = body(
+            r#"{"model":"m","tool_choice":{"type":"unknown"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert!(out.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn an_unsupported_reasoning_level_maps_to_the_model_default() {
+        let out = body(
+            r#"{"model":"glm-5.3","reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["reasoning_effort"], "high");
+        let supported = body(
+            r#"{"model":"kimi-k3-1","reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(supported["reasoning_effort"], "xhigh");
+        let disabled_ok = body(
+            r#"{"model":"glm-5.3","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(disabled_ok["reasoning_effort"], "none");
+        let cannot_disable = body(
+            r#"{"model":"hy4free","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(cannot_disable["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn explicit_deepseek_thinking_gains_a_default_effort() {
+        let out = body(
+            r#"{"model":"deepseek-v4.1-flash","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["thinking"]["type"], "enabled");
+        assert_eq!(out["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn a_fixed_effort_model_gets_its_level() {
+        let out = body(r#"{"model":"glm-5.1","messages":[{"role":"user","content":"hi"}]}"#);
+        assert_eq!(out["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn a_null_max_completion_tokens_is_dropped_instead_of_becoming_max_tokens() {
+        let out = body(
+            r#"{"model":"m","max_completion_tokens":null,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert!(out.get("max_tokens").is_none(), "{out}");
+        assert!(out.get("max_completion_tokens").is_none(), "{out}");
     }
 }

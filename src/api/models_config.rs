@@ -17,6 +17,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use super::ApiJson;
 use super::AppState;
 use super::admin;
 
@@ -42,7 +43,7 @@ impl ModelsRequest {
     /// entry would only make the answer harder to read.
     fn entries(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
-        let mut entries: Vec<String> = self
+        let entries: Vec<String> = self
             .models
             .iter()
             .map(|model| model.trim().to_owned())
@@ -51,7 +52,6 @@ impl ModelsRequest {
             // pasted from a picker arrives with the same model in several places.
             .filter(|model| seen.insert(model.clone()))
             .collect();
-        entries.truncate(MAX_ENTRIES);
         entries
     }
 }
@@ -68,7 +68,7 @@ pub async fn read(State(state): State<AppState>, headers: HeaderMap) -> Response
 pub async fn write(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<ModelsRequest>,
+    ApiJson(body): ApiJson<ModelsRequest>,
 ) -> Response {
     if !admin::authorized(&headers, &state) {
         return admin::deny();
@@ -144,9 +144,11 @@ mod tests {
     }
 
     #[test]
-    fn a_list_is_bounded() {
+    fn a_list_over_the_bound_is_left_for_the_handler_to_reject() {
         let many: Vec<String> = (0..300).map(|index| format!("model-{index}")).collect();
         let request = ModelsRequest { models: many };
-        assert_eq!(request.entries().len(), MAX_ENTRIES);
+        // `entries` no longer truncates: the handler compares the real length
+        // and answers an error instead of silently keeping the first 200.
+        assert!(request.entries().len() > MAX_ENTRIES);
     }
 }

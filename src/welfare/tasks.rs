@@ -234,6 +234,69 @@ pub const TASK_SPECS: &[TaskSpec] = &[
         unforgeable_reason: "",
     },
     TaskSpec {
+        code: "WorkBuddy_Valorant",
+        name: "体验「无畏契约拼豆专家」",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "workstation_expert",
+        name: "工作台搭建师",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "expert_use_maidehao",
+        name: "中国电商运营专家",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "expert_use_douyinyin",
+        name: "抖音策略师",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "expert_use_shangjia_xuanchuan",
+        name: "商家宣传页与海报设计师",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "expert_use_bowangwang",
+        name: "直播电商教练",
+        kind: TaskKind::Expert,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
+        code: "Sequential_Tasks_7",
+        name: "PC灵感功能",
+        kind: TaskKind::Playbook,
+        target: 1,
+        reward: 100,
+        desktop_only: false,
+        unforgeable_reason: "",
+    },
+    TaskSpec {
         code: "wb_wechat_oa_subscribe_task",
         name: "关注官方公众号",
         kind: TaskKind::Chat,
@@ -322,6 +385,26 @@ pub fn spec_for(code: &str) -> Option<&'static TaskSpec> {
     TASK_SPECS.iter().find(|spec| spec.code == code)
 }
 
+/// The fixed expert an activity task requires, when the upstream only accepts
+/// one real expert id for it.
+///
+/// The generic expert pool is right for `expert_5`; activity tasks such as
+/// `WorkBuddy_Valorant` only advance when the event names the expert's real id
+/// and title, so they carry their own pair here.
+#[must_use]
+pub fn fixed_expert(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "WorkBuddy_Valorant" => Some(("ex_xQHHD1u5Jkua", "无畏契约拼豆专家")),
+        "workstation_expert" => Some(("WorkspaceBuilder", "工作台搭建师")),
+        "expert_use_maidehao" => Some(("ex_GDl31WahyIH0", "中国电商运营专家")),
+        "expert_use_douyinyin" => Some(("ex_FbY5nlWTqDod", "抖音策略师")),
+        "expert_use_shangjia_xuanchuan" => Some(("ex_Weo3x2EZuSDm", "商家宣传页与海报设计师")),
+        "expert_use_bowangwang" => Some(("ex_WZY136wV5aMt", "直播电商教练")),
+        "Expert_lighthouse" => Some(("ex_2cvvUZQhDyeJ", "腾讯轻量云专家")),
+        _ => None,
+    }
+}
+
 /// One task as the upstream reports it.
 #[derive(Debug, Clone)]
 pub struct GrowthTask {
@@ -373,18 +456,12 @@ impl GrowthClient {
 
     /// Fetches the task list.
     ///
-    /// `miniprogram` asks with the `WeChat` mini-program header family, which
-    /// returns the mini-program-only task set.
-    ///
     /// # Errors
     ///
     /// Returns an error when the upstream cannot be reached.
-    pub async fn tasks(&self, account: &Account, miniprogram: bool) -> Result<Vec<GrowthTask>> {
+    pub async fn tasks(&self, account: &Account) -> Result<Vec<GrowthTask>> {
         let url = format!("{}/v2/activity/growth/tasks", Self::base(account));
-        let mut headers = account.headers(HeaderPurpose::Chat);
-        if miniprogram {
-            headers.push(("X-Client-Platform".to_owned(), "miniprogram".to_owned()));
-        }
+        let headers = account.headers(HeaderPurpose::Chat);
         let payload = self.client.get_json(&url, &headers).await?;
         let raw = payload
             .get("data")
@@ -402,17 +479,9 @@ impl GrowthClient {
     /// # Errors
     ///
     /// Returns an error when the request itself fails.
-    pub async fn accept(
-        &self,
-        account: &Account,
-        codes: &[String],
-        miniprogram: bool,
-    ) -> Result<AcceptOutcome> {
+    pub async fn accept(&self, account: &Account, codes: &[String]) -> Result<AcceptOutcome> {
         let url = format!("{}/v2/activity/growth/tasks/accept", Self::base(account));
-        let mut headers = account.headers(HeaderPurpose::Chat);
-        if miniprogram {
-            headers.push(("X-Client-Platform".to_owned(), "miniprogram".to_owned()));
-        }
+        let headers = account.headers(HeaderPurpose::Chat);
         let body =
             serde_json::to_vec(&serde_json::json!({"task_codes": codes})).unwrap_or_default();
         let payload = self.client.post_json(&url, &headers, Some(&body)).await?;

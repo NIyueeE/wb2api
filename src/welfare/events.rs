@@ -18,11 +18,31 @@ const LIBRARY_DOC_URL: &str = "https://www.workbuddy.cn/space/d/o0KWYeynteVv06Un
 /// expert and team ids.
 #[must_use]
 pub fn build_events(account: &Account, kind: TaskKind, index: u32) -> Vec<Value> {
+    build_events_for(account, kind, index, None)
+}
+
+/// Builds the events with an optional fixed expert for an activity task.
+///
+/// A task whose upstream only accepts one real expert id passes that pair in;
+/// the generic pool supplies every other expert and team event.
+#[must_use]
+pub fn build_events_for(
+    account: &Account,
+    kind: TaskKind,
+    index: u32,
+    expert: Option<(&'static str, &'static str)>,
+) -> Vec<Value> {
+    let expert = match kind {
+        TaskKind::Lighthouse => expert.or(Some(("ex_2cvvUZQhDyeJ", "腾讯轻量云专家"))),
+        _ => expert,
+    };
     match kind {
         TaskKind::Canvas => vec![canvas_event(account)],
         TaskKind::Template => vec![template_event(account, index)],
-        TaskKind::Expert | TaskKind::Lighthouse => vec![expert_event(account, index, "agent")],
-        TaskKind::Team => vec![expert_event(account, index, "team")],
+        TaskKind::Expert | TaskKind::Lighthouse => {
+            vec![expert_event(account, index, "agent", expert)]
+        }
+        TaskKind::Team => vec![expert_event(account, index, "team", expert)],
         TaskKind::Skill => vec![skill_event(account)],
         TaskKind::Automation => vec![automation_event(account)],
         TaskKind::Playbook => playbook_events(account),
@@ -89,16 +109,23 @@ fn template_event(account: &Account, index: u32) -> Value {
 }
 
 /// An expert or a team was used.
-fn expert_event(account: &Account, index: u32, expert_type: &str) -> Value {
+fn expert_event(
+    account: &Account,
+    index: u32,
+    expert_type: &str,
+    expert: Option<(&'static str, &'static str)>,
+) -> Value {
     let (conversation, request) = ids();
-    let (id, name) = expert_for(
-        if expert_type == "team" {
-            TaskKind::Team
-        } else {
-            TaskKind::Expert
-        },
-        index,
-    );
+    let (id, name) = expert.unwrap_or_else(|| {
+        expert_for(
+            if expert_type == "team" {
+                TaskKind::Team
+            } else {
+                TaskKind::Expert
+            },
+            index,
+        )
+    });
     event(
         "expert_actual_use",
         &[
@@ -626,6 +653,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_activity_task_names_its_fixed_expert() {
+        let fixed = crate::welfare::tasks::fixed_expert("WorkBuddy_Valorant").unwrap_or(("", ""));
+        let events = build_events_for(&account(), TaskKind::Expert, 0, Some(fixed));
+        assert_eq!(events[0]["id"], "ex_xQHHD1u5Jkua");
+        assert_eq!(events[0]["expertTitle"], "无畏契约拼豆专家");
+        let light = build_events(&account(), TaskKind::Lighthouse, 0);
+        assert_eq!(light[0]["id"], "ex_2cvvUZQhDyeJ");
+    }
+
+    #[test]
+    fn the_new_activity_tasks_are_catalogued() {
+        for code in [
+            "WorkBuddy_Valorant",
+            "workstation_expert",
+            "expert_use_maidehao",
+            "expert_use_douyinyin",
+            "expert_use_shangjia_xuanchuan",
+            "expert_use_bowangwang",
+            "Sequential_Tasks_7",
+        ] {
+            assert!(
+                crate::welfare::tasks::spec_for(code).is_some(),
+                "{code} is missing"
+            );
+        }
+        assert_eq!(
+            crate::welfare::tasks::spec_for("Sequential_Tasks_7").map(|spec| spec.kind),
+            Some(TaskKind::Playbook)
+        );
     }
 
     #[test]

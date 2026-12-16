@@ -62,6 +62,8 @@ pub enum PasswordError {
     Blank,
     /// The candidate is the password already in use.
     Unchanged,
+    /// The current password supplied for a change is wrong.
+    WrongCurrent,
     /// The stored record cannot be read.
     Corrupt(String),
 }
@@ -75,6 +77,7 @@ impl std::fmt::Display for PasswordError {
             ),
             Self::Blank => f.write_str("a password cannot be only whitespace"),
             Self::Unchanged => f.write_str("the new password must differ from the current one"),
+            Self::WrongCurrent => f.write_str("the current password is wrong"),
             Self::Corrupt(detail) => write!(f, "the stored password cannot be read: {detail}"),
         }
     }
@@ -165,7 +168,7 @@ impl PasswordRecord {
     /// or the validation error of the candidate.
     pub fn change(&mut self, current: &str, new: &str) -> Result<(), PasswordError> {
         if !self.verify(current) {
-            return Err(PasswordError::Unchanged);
+            return Err(PasswordError::WrongCurrent);
         }
         validate(new)?;
         if new == current {
@@ -400,7 +403,7 @@ mod tests {
         let Err(err) = record.change("wrong current one", "yet another one") else {
             panic!("a wrong current password must be refused");
         };
-        assert_eq!(err, PasswordError::Unchanged);
+        assert_eq!(err, PasswordError::WrongCurrent);
         assert!(
             record.verify("a brand new one"),
             "a refused change keeps the old one"

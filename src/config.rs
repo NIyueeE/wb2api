@@ -61,6 +61,8 @@ pub struct Settings {
     pub advertised_models: Vec<String>,
     /// How many chat requests may be in flight at once.
     pub max_concurrent_chat: usize,
+    /// The largest JSON request body the API will read, in bytes.
+    pub max_payload_bytes: usize,
     /// How long a request waits for a free per-account slot.
     pub account_slot_wait: Duration,
     /// The pause between two welfare calls, the upstream's anti-bot floor.
@@ -86,6 +88,7 @@ impl Default for Settings {
             cors_origins: Vec::new(),
             advertised_models: Vec::new(),
             max_concurrent_chat: 8,
+            max_payload_bytes: 16 * 1024 * 1024,
             account_slot_wait: Duration::from_secs(20),
             welfare_gap: Duration::from_millis(1000),
             models_cache_ttl: Duration::from_secs(300),
@@ -194,6 +197,9 @@ impl Settings {
         if let Some(value) = env_usize("WB_MAX_CONCURRENT_CHAT") {
             self.max_concurrent_chat = value;
         }
+        if let Some(value) = env_usize("WB_MAX_PAYLOAD_BYTES") {
+            self.max_payload_bytes = value;
+        }
         if let Some(value) = env_u64("WB_ACCOUNT_SLOT_WAIT_SECS") {
             self.account_slot_wait = Duration::from_secs(value);
         }
@@ -273,6 +279,12 @@ impl Settings {
                 if let Some(count) = value.as_u64() {
                     self.max_concurrent_chat =
                         usize::try_from(count).unwrap_or(self.max_concurrent_chat);
+                }
+            }
+            "max_payload_bytes" => {
+                if let Some(count) = value.as_u64() {
+                    self.max_payload_bytes =
+                        usize::try_from(count).unwrap_or(self.max_payload_bytes);
                 }
             }
             "models_cache_ttl_secs" => {

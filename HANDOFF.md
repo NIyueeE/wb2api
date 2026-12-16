@@ -40,11 +40,37 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   once at startup. Runtime state is JSON under `accounts/`; there is no
   database. One process owns an accounts directory.
 - The two reference projects under `reference/` are local and git-ignored.
-  Borrow WorkBuddy protocol and reliability ideas only.
+  Borrow WorkBuddy protocol and reliability ideas only; their review is
+  recorded below.
+- Static upstream API keys (`ck_` / `pt_`) are not supported. `POST
+  /admin/accounts` rejects them and a dropped credential is not dispatchable;
+  only device-code or exported OAuth credentials are served.
 
-## Current state (2026-12-16)
+## Current state (2026-12-17)
 
-- **The latest hardening pass tightened the WorkBuddy core.** Outbound chat
+- **The reference-review pass on 2026-12-17 hardened the WorkBuddy protocol and
+  its operator surface.** Outbound chat bodies clean known client fingerprints,
+  normalise tool schemas, pair tool calls and results, fill empty text parts,
+  backfill/mirror reasoning history and map unsupported reasoning efforts.
+  Conversations keep a two-hour, three-account affinity while respecting
+  priority bands. A `403 / 11140` parks a credential for two hours in its file,
+  does not rotate the request, and pauses the pool for 30 minutes after two
+  distinct accounts in 15 minutes. The API accepts `x-api-key`/`api-key`/
+  `x-auth-token` and case-insensitive bearer credentials, authenticates before
+  body parsing, enforces `WB_MAX_PAYLOAD_BYTES` (16 MiB default) and the global
+  `WB_MAX_CONCURRENT_CHAT` semaphore, and answers family-shaped `400`/`413`.
+  Responses now emits real output items in `response.completed`, supports custom
+  tools, namespaces, images, replayed items and a compactable `compaction`
+  item. Welfare runs the routines each window owns, remembers successes per
+  day while retrying failures, serialises cycles, fixes activity-task expert
+  ids, catalogues the PC activity tasks and refreshes credits after earning.
+  Credits, the catalogue and account storage reject numeric-string zeroes,
+  protect known-paid rates, refresh single-flight, preserve operator state, and
+  keep one file per uid; admin answers are `no-store`, a wrong current password
+  is `401`, PBKDF2 runs off the async worker, and a proxy HTML 401 no longer
+  marks a healthy credential dead. Static API keys are explicitly rejected.
+  **Tests: 448 unit + 94 router + 5 CLI.**
+- **The 2026-12-16 hardening pass tightened the WorkBuddy core.** Outbound chat
   attempts now merge the account's browser/CLI header set with the identity
   headers, the 120-second limit covers response headers instead of the whole
   stream, stream errors and a missing `[DONE]` reach the client as protocol
@@ -69,7 +95,7 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   activity and growth report events now carry JSON numbers, booleans, arrays
   and the schedule object instead of stringified fields; the newer
   `wb_finder_follow` and `Buddy_APP_Click` task codes are catalogued; unknown
-  task codes are logged. Tests: 366 unit + 85 router + 5 CLI.
+  task codes are logged. Tests at that point: 366 unit + 85 router + 5 CLI.
 - **The core feature groups are implemented and verified.** Account login
   (`POST /admin/login` + `GET /admin/login/{state}`, device-code OAuth with
   refresh-token rotation), the welfare cycle (`POST /admin/welfare`, run by hand
@@ -101,7 +127,8 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   repository.
 - **Dependencies are added only when their consumer lands**, so
   `cargo machete` stays honest. `flate2` arrived with the gzip body the CLI and
-  VSCode identities send; `tokio-util` with the scheduler's cancellation token.
+  VSCode identities send; `tokio-util` with the scheduler's cancellation token;
+  `regex` with prompt/tool fingerprint cleaning in `upstream::sanitize`.
 
 ## Decisions worth knowing
 
@@ -328,18 +355,84 @@ These were settled during the 2026-12-16 hardening and live-validation work:
   a real 429 on purpose would mean hammering a paid model until the upstream
   refuses, which is not worth doing to an account somebody owns.
 
+## Reference review (2026-12-17)
+
+Both local clones — `ardeyouxipianyi/workbuddy2api-hub` v2.0.6 and
+`hawklithm/workbuddy2api` — were re-read end to end. Their reliability rules
+were absorbed; their patch copies were not.
+
+**Absorbed:** role/tool-schema/tool-pairing normalisation; empty-text filling;
+DeepSeek reasoning backfill and non-DeepSeek reasoning mirroring; static
+reasoning-effort maps; fingerprint cleaning for messages, tool descriptions and
+arguments; `prompt_cache_key`-free conversation affinity; account-restriction
+`403 / 11140` handling and pool hold; HTML-vs-JSON refresh 401 classification;
+serialised refresh with stale-token reuse; x-api-key/bearer spellings and
+auth-before-body; request-body limit and global concurrency; Responses custom
+tools, namespaces, image replay, compaction items and terminal `output`; SSE
+keepalive and idle read timeout; catalogue TTL/single-flight/known-paid guard;
+per-window welfare routines and per-day success memory; activity-task fixed
+expert ids; credit numeric-string parsing and post-welfare snapshot refresh; and
+the missing PC growth tasks. Live checks on 2026-12-17 covered `/v1/models`,
+non-streaming and streaming Chat Completions, Messages, Responses streaming,
+forced custom tools, namespaced tools and compaction using only
+`hy4flash-free`.
+
+**Deliberately not ported (and why):**
+
+- **DSML / printed tool-call recovery.** The upstream already returns structured
+  tool calls; rewriting assistant text risks corrupting legitimate output.
+- **Web-tool execution and local tool emulation.** Out of scope and a security
+  surface; the gateway is a protocol proxy.
+- **Prompt-rewrite modes and the degrade gate.** Silently rewriting a caller's
+  prompt makes behaviour hard to explain; the default system prompt stays.
+- **`prompt_cache_key` injection and SQLite session routing.** Conversation
+  affinity gives the prompt-cache benefit without a database or a default key
+  the caller did not send.
+- **Persistent rate-limit/quota windows and active window probes.** Cooldowns
+  and quota windows are short-lived process state; probing spends requests to
+  discover refusals after a restart. Account restrictions are persisted because
+  they last hours.
+- **`402` / credit-exhaustion routing, the `6004` quota ladder and account-scope
+  429 ladders.** No live evidence justified inventing routing or global caps;
+  current status handling is documented instead.
+- **Reference-specific catalogue curation** (virtual aliases, hiding non-chat or
+  free siblings, `models.dev` enrichment, static vendor/tag tables). The live
+  catalogue is the truth; capability fields, bundled-row fallback and the
+  known-paid rate guard are ported.
+- **Mini-program task chain.** No live account exposed those tasks; removing the
+  dead flag is more honest than pretending it is wired.
+- **Static upstream API keys.** Rejected explicitly; device-code/OAuth
+  credentials are the supported identity.
+- **Dashboard, multi-key permissions, media generation, usage ledger, update
+  checker, other providers and the international region.** Out of scope by the
+  project agreement.
+
+Residual differences are listed under Open threads rather than hidden.
+
 ## Open threads
 
-- **Static API keys (`ck_` / `pt_`) are recognised but not usable.** The
-  identity headers send `X-API-Key` when the token has that prefix, but there is
-  no import path for one and the credits endpoints are not wired.
+- **Rate-limit, quota and affinity state is process-local.** Cooldowns, quota
+  windows and conversation bindings are deliberately not persisted; a restart
+  can spend one extra request on a cooled model and cold-starts a conversation's
+  cache. Account restrictions are the exception and live in the credential file.
+  Revisit only with evidence that the extra request matters.
+- **`402` insufficient credit and broad `5xx` breaker policy remain simple.**
+  A `402` is passed through as a request error rather than parking or rotating
+  the account; `5xx` failures use the 60-second account park, without the
+  reference's exponential ladder or active probes. No live evidence of a
+  misclassification has been observed; do not invent a policy without one.
 - **No usage ledger.** The counters in [`api::stats`] are since-start and in
   memory, which answers "is it working?" but not "what did yesterday cost"; the
-  reference's `usage.jsonl` is not ported. The log ring records what happened,
-  not how much each request cost — a per-request accounting would need its own
-  bounded store and is the next obvious panel feature.
+  reference's `usage.jsonl` is not ported. The log ring records accepted chats
+  with model/account prefix/timing, not per-request cost — a per-request
+  accounting would need its own bounded store and is the next obvious panel
+  feature.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
+- **Mini-program growth tasks are not implemented.** The live account exposed
+  no mini-program task set, so the dead `miniprogram` flag was removed and the
+  PC activity tasks that the reference documents are catalogued instead. Add the
+  chain only if a live account actually reports those tasks.
 
 ## Verification commands
 
@@ -502,3 +595,44 @@ upstream:
   the sixth wrong login with `429` and a `Retry-After`.
 - The account and password files were mode `0600`. The gateway was stopped after
   the checks.
+
+## Verification record (2026-12-17 reference-review pass)
+
+- **The local check chain is green on the current tree.** `just check` ran
+  `cargo fmt`, the secret scan, the docs gate, `cargo machete`, strict clippy,
+  `cargo audit` (one allowed `chrono` advisory), `cargo deny check` and the full
+  suite. Tests: **448 unit + 94 router + 5 CLI**, all passing.
+- **Live validation used only `hy4flash-free`.** A temporary local API/admin key
+  was supplied through the environment, `WB_WELFARE_ENABLED=false` kept the
+  scheduler off, no `/admin/welfare` call was made, and the process was stopped
+  after the checks. No paid model was called and no credential was printed.
+- **The catalogue and authentication worked live.** `GET /v1/models` with
+  `x-api-key` returned 24 models; `hy4flash-free` was the only `isFree` row and
+  carried the new `supports_images` and `architecture` fields.
+- **All three API families answered live.**
+  - Chat Completions non-streaming (`reasoning_effort: low`, 512-token cap)
+    returned `200`, `finish_reason: stop`, content `ok`, reasoning content, and
+    usage with `credit: 0`.
+  - Chat Completions streaming returned 30 SSE data frames plus `[DONE]`, with
+    content `ok`, a `stop` finish and usage on the trailing frame.
+  - Messages returned `200`, `stop_reason: end_turn`, a `thinking` block and a
+    two-character `text` block `ok`.
+  - Responses streaming returned 39 data events ending in `response.completed`;
+    its `output` held the reasoning item and the message item, and
+    `output_text` was `ok`.
+- **The new Responses paths worked live, still on `hy4flash-free`.**
+  - A forced custom tool returned a `custom_tool_call` named `echo` with
+    `input: "ok"` (the custom choice was mapped to its downgraded function).
+  - A forced namespaced tool returned a `function_call` named `query` with
+    `namespace: "db"` and `arguments: {"sql": "select 1"}`; the response echoed
+    the namespace tool list.
+  - `/v1/responses/compact` returned one `compaction` item whose base64
+    `encrypted_content` decoded to `{v: 1, summary: …}` (1078 summary chars).
+- **Admin observability worked live.** `/admin/stats` and `/admin/logs` answered
+  with the admin key, the response carried `Cache-Control: no-store`, and the
+  log ring contained the accepted-chat line with family, model, eight-character
+  account prefix, stream flag and elapsed time.
+- **No live `413`, `400`, concurrency-limit or restriction request was sent.**
+  Those paths are covered by deterministic router/unit tests; no real account
+  was subjected to an artificial refusal or paid call.
+

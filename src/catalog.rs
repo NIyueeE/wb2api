@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Map, Value};
 
@@ -19,9 +19,6 @@ use crate::realm::Realm;
 
 /// The path the catalogue is published on.
 const CONFIG_PATH: &str = "/v3/config";
-/// How long a fetched catalogue stays fresh.
-const TTL: Duration = Duration::from_secs(300);
-
 /// One model entry, as `/v1/models` advertises it.
 #[derive(Debug, Clone)]
 pub struct ModelEntry {
@@ -139,6 +136,7 @@ impl ModelEntry {
             }),
         );
         item.insert("supports_vision".to_owned(), Value::Bool(self.vision));
+        item.insert("supports_images".to_owned(), Value::Bool(self.vision));
         item.insert(
             "supports_tool_calls".to_owned(),
             Value::Bool(self.tool_calls),
@@ -151,6 +149,7 @@ impl ModelEntry {
             serde_json::json!({
                 "vision": self.vision,
                 "functionCall": self.tool_calls,
+                "function_call": self.tool_calls,
                 "reasoning": self.reasoning,
             }),
         );
@@ -162,6 +161,20 @@ impl ModelEntry {
         item.insert(
             "modalities".to_owned(),
             serde_json::json!({"input": inputs, "output": ["text"]}),
+        );
+        // OpenRouter's shape, read by several multi-provider clients.
+        let modality = if self.vision {
+            "text+image->text"
+        } else {
+            "text->text"
+        };
+        item.insert(
+            "architecture".to_owned(),
+            serde_json::json!({
+                "input_modalities": inputs,
+                "output_modalities": ["text"],
+                "modality": modality,
+            }),
         );
         if let Some(context) = self.context_length {
             item.insert("context_length".to_owned(), Value::from(context));
@@ -204,10 +217,21 @@ struct CacheEntry {
 }
 
 /// The catalogue, cached per region with a single in-flight fetch.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ModelCatalog {
     /// The per-region cache.
     cache: Mutex<HashMap<Realm, CacheEntry>>,
+    /// Serialises refreshes so a burst of requests spends one upstream call.
+    refresh: tokio::sync::Mutex<()>,
+}
+
+impl Default for ModelCatalog {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            refresh: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 impl ModelCatalog {
@@ -231,33 +255,57 @@ impl ModelCatalog {
     /// reasonable answer for a model list and a wrong one for "did the rate
     /// just change".
     async fn refresh(&self, settings: &Settings, realm: Realm, force: bool) -> Result<()> {
-        let cached = self
+        if !force && self.fresh(settings, realm)? {
+            return Ok(());
+        }
+        // One refresh per region at a time. A burst of cold /v1/models calls
+        // otherwise turns into a burst of /v3/config calls, which is exactly the
+        // traffic the upstream's WAF dislikes.
+        let _guard = self.refresh.lock().await;
+        if !force && self.fresh(settings, realm)? {
+            return Ok(());
+        }
+        let previous = self
             .cache
             .lock()
             .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
             .get(&realm)
-            .filter(|entry| !force && entry.at.elapsed() < TTL)
             .cloned();
-        if cached.is_some() {
-            return Ok(());
-        }
-
-        let (entries, source) = match fetch_remote(settings, realm).await {
-            Some(entries) => (entries, "remote"),
-            None => (bundled(realm), "bundled"),
+        let (entries, source, fetched_at) = match fetch_remote(settings, realm).await {
+            Some(entries) => (entries, "remote", now_millis()),
+            None => match previous {
+                Some(entry) if entry.source == "remote" => {
+                    tracing::warn!(
+                        "catalogue refresh failed; keeping the last remote list fetched at {}",
+                        entry.fetched_at
+                    );
+                    (entry.entries, "remote", entry.fetched_at)
+                }
+                _ => (bundled(realm), "bundled", now_millis()),
+            },
         };
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
                 realm,
                 CacheEntry {
                     at: Instant::now(),
-                    fetched_at: now_millis(),
+                    fetched_at,
                     entries,
                     source,
                 },
             );
         }
         Ok(())
+    }
+
+    /// Whether the cached list is still inside the configured freshness window.
+    fn fresh(&self, settings: &Settings, realm: Realm) -> Result<bool> {
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
+            .get(&realm)
+            .is_some_and(|entry| entry.at.elapsed() < settings.models_cache_ttl))
     }
 
     /// The entries of one region, refreshing when the cache is stale.
@@ -456,12 +504,44 @@ pub fn parse_remote_catalog(payload: &Value) -> Vec<ModelEntry> {
         return Vec::new();
     }
     let meta = collect_metadata(payload);
-    ids.into_iter()
+    let mut entries: Vec<ModelEntry> = ids
+        .into_iter()
         .map(|id| {
             let fields = meta.get(&id).cloned().unwrap_or(Value::Null);
             entry_from(&id, &fields)
         })
-        .collect()
+        .collect();
+    protect_known_rates(&mut entries);
+    entries
+}
+
+/// Refuses to let a live placeholder rate mark a known-paid model free.
+///
+/// The upstream has been observed to publish `x0.00` for a model the bundled
+/// snapshot knows is billed. Treating that placeholder as free would show a
+/// paid model in the free tier and understate what a request costs, so the known
+/// paid rate wins and the discrepancy is logged.
+fn protect_known_rates(entries: &mut [ModelEntry]) {
+    for entry in entries {
+        if !entry.credits.as_ref().is_some_and(CreditRate::is_free) {
+            continue;
+        }
+        let Some(row) = BUNDLED_CN.iter().find(|row| row.id == entry.id) else {
+            continue;
+        };
+        let Some(known) = CreditRate::parse(row.credits) else {
+            continue;
+        };
+        if known.is_free() {
+            continue;
+        }
+        tracing::warn!(
+            "catalogue prices {} at x0.00 but the bundled snapshot says {}; keeping the known rate",
+            entry.id,
+            known.raw
+        );
+        entry.credits = Some(known);
+    }
 }
 
 /// Collects the per-model metadata from anywhere in the answer.
@@ -502,41 +582,71 @@ fn walk(node: &Value, out: &mut HashMap<String, Value>) {
 
 /// Builds one entry from an id and its metadata.
 fn entry_from(id: &str, meta: &Value) -> ModelEntry {
-    let name = text(meta, "name");
+    let known = BUNDLED_CN.iter().find(|row| row.id == id);
+    let name = {
+        let live = text(meta, "name");
+        if live.is_empty() {
+            known.map_or_else(String::new, |row| row.name.to_owned())
+        } else {
+            live
+        }
+    };
     let description = text(meta, "descriptionEn");
     let description = if description.is_empty() {
         text(meta, "descriptionZh")
     } else {
         description
     };
-    // `disabledMultimodal` explicitly turns image input off; absent means allowed.
+    // `disabledMultimodal` explicitly turns image input off; absent means the
+    // live flag wins, and a missing live flag falls back to the bundled row.
     let vision = meta
         .get("supportsImages")
         .and_then(Value::as_bool)
+        .or_else(|| known.map(|row| row.vision))
         .unwrap_or(false)
         && !meta
             .get("disabledMultimodal")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let tool_calls = meta
+        .get("supportsToolCall")
+        .and_then(Value::as_bool)
+        .or_else(|| known.map(|row| row.tool_calls))
+        .unwrap_or(false);
+    let reasoning = meta
+        .get("supportsReasoning")
+        .and_then(Value::as_bool)
+        .or_else(|| known.map(|row| row.reasoning))
+        .unwrap_or(false);
+    let context_length = meta
+        .get("maxInputTokens")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .or_else(|| known.map(|row| row.context_length));
+    let max_output_tokens = meta
+        .get("maxOutputTokens")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .or_else(|| known.map(|row| row.max_output_tokens));
+    let live_rate = text(meta, "credits");
+    let credits = if live_rate.is_empty() {
+        known.and_then(|row| CreditRate::parse(row.credits))
+    } else {
+        CreditRate::parse(&live_rate)
+    };
     ModelEntry {
         id: id.to_owned(),
         name,
         description,
         vision,
-        tool_calls: meta
-            .get("supportsToolCall")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        reasoning: meta
-            .get("supportsReasoning")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        context_length: meta.get("maxInputTokens").and_then(Value::as_i64),
-        max_output_tokens: meta.get("maxOutputTokens").and_then(Value::as_i64),
+        tool_calls,
+        reasoning,
+        context_length,
+        max_output_tokens,
         // The rate is a string on the catalogue, not a number: `x0.34 credits`.
         // It is kept verbatim and parsed alongside, so a value the parser cannot
         // read is still shown to the operator in the upstream's own words.
-        credits: CreditRate::parse(&text(meta, "credits")),
+        credits,
     }
 }
 
@@ -1262,5 +1372,46 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(99)
         );
+    }
+
+    #[test]
+    fn a_live_zero_rate_does_not_downgrade_a_known_paid_model() {
+        let payload = serde_json::json!({
+            "data": {
+                "agents": {"cli": {"models": ["kimi-k3-1"]}},
+                "models": [{
+                    "id": "kimi-k3-1",
+                    "name": "Kimi-K3",
+                    "credits": "x0.00",
+                    "supportsReasoning": true,
+                }],
+            }
+        });
+        let entries = parse_remote_catalog(&payload);
+        assert_eq!(entries.len(), 1);
+        let rate = entries[0].credits.as_ref();
+        assert!(
+            rate.is_some_and(|rate| !rate.is_free()),
+            "{:?}",
+            entries[0].credits
+        );
+        assert_eq!(rate.map(|rate| rate.raw.as_str()), Some("x1.62"));
+    }
+
+    #[test]
+    fn missing_live_metadata_falls_back_to_the_bundled_row() {
+        let payload = serde_json::json!({
+            "data": {
+                "agents": {"cli": {"models": ["glm-5.3"]}},
+                "models": [{"id": "glm-5.3"}],
+            }
+        });
+        let entries = parse_remote_catalog(&payload);
+        let entry = &entries[0];
+        assert!(entry.vision, "the bundled row knows vision");
+        assert!(entry.tool_calls);
+        assert!(entry.reasoning);
+        assert_eq!(entry.context_length, Some(1_000_000));
+        assert!(entry.credits.as_ref().is_some_and(|rate| !rate.is_free()));
     }
 }

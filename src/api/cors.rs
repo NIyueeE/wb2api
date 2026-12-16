@@ -32,7 +32,7 @@ const MAX_AGE: &str = "600";
 const ALLOWED_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 
 /// The headers a panel sends, echoed on a preflight.
-const ALLOWED_HEADERS: &str = "Authorization, Content-Type";
+const ALLOWED_HEADERS: &str = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-session-id, x-conversation-id";
 
 /// Wraps every route in the origin policy.
 ///

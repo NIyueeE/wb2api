@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use super::ApiJson;
 use super::AppState;
 use crate::account::Account;
 use crate::auth::LoginStatus;
@@ -24,6 +25,10 @@ use crate::error::Result;
 use crate::pool::AccountPool;
 use crate::realm::Realm;
 use crate::welfare::WelfareRunner;
+
+/// Serialises admin password changes across concurrent requests.
+static PASSWORD_CHANGE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// The body of `POST /admin/login`.
 #[derive(Debug, Default, Deserialize)]
@@ -128,6 +133,7 @@ pub async fn config(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "adminKeys": settings.admin_keys.len(),
         "corsOrigins": settings.cors_origins.clone(),
         "maxConcurrentChat": settings.max_concurrent_chat,
+        "maxPayloadBytes": settings.max_payload_bytes,
         "accountSlotWaitSecs": settings.account_slot_wait.as_secs(),
         "modelsCacheTtlSecs": settings.models_cache_ttl.as_secs(),
         "welfare": {
@@ -168,13 +174,26 @@ pub async fn accounts(State(state): State<AppState>, headers: HeaderMap) -> Resp
 pub async fn import_account(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<serde_json::Value>,
+    ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
     }
     if !payload.is_object() {
         return Json(serde_json::json!({"error": "body must be a JSON object"})).into_response();
+    }
+    if payload
+        .get("accessToken")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(crate::credits::is_api_key)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "static API keys (ck_/pt_) are not supported; sign in with the device-code flow"
+            })),
+        )
+            .into_response();
     }
     let account = Account::from_json(&payload);
     if account.uid.is_empty() {
@@ -200,7 +219,7 @@ pub async fn patch_account(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(uid): Path<String>,
-    Json(patch): Json<AccountPatch>,
+    ApiJson(patch): ApiJson<AccountPatch>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
@@ -254,15 +273,16 @@ pub async fn refresh_account(
     if !authorized(&headers, &state) {
         return deny();
     }
-    let Some(mut account) = find(&state.pool, &uid) else {
+    let Some(account) = find(&state.pool, &uid) else {
         return Json(serde_json::json!({"error": format!("no account with uid {uid}")}))
             .into_response();
     };
-    match state.auth.refresh(&mut account).await {
-        Ok(()) => {
-            let _ = state.pool.update(&uid, |stored| {
-                *stored = account.clone();
-            });
+    match state
+        .auth
+        .refresh_for(&state.pool, &uid, &account.access_token)
+        .await
+    {
+        Ok(account) => {
             tracing::info!("an operator refreshed the token of {uid}");
             Json(serde_json::json!({
                 "ok": true,
@@ -274,11 +294,9 @@ pub async fn refresh_account(
         }
         Err(err) => {
             // A dead credential is a fact about the account, not a failed call:
-            // persist the flag so the listing and the dispatcher both see it.
-            let expired = account.token_expired;
-            let _ = state.pool.update(&uid, |stored| {
-                stored.token_expired = expired;
-            });
+            // the shared refresh helper persists the flag, so the listing and
+            // the dispatcher both see it.
+            let expired = find(&state.pool, &uid).is_some_and(|stored| stored.token_expired);
             tracing::warn!("the token refresh of {uid} failed: {err}");
             Json(serde_json::json!({
                 "ok": false,
@@ -302,12 +320,13 @@ pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap)
         .filter(Account::needs_refresh)
         .collect();
     let mut results = Vec::with_capacity(targets.len());
-    for mut account in targets {
+    for account in targets {
         let uid = account.uid.clone();
-        let ok = state.auth.refresh(&mut account).await.is_ok();
-        let _ = state.pool.update(&uid, |stored| {
-            *stored = account.clone();
-        });
+        let ok = state
+            .auth
+            .refresh_for(&state.pool, &uid, &account.access_token)
+            .await
+            .is_ok();
         results.push(serde_json::json!({"uid": uid, "ok": ok}));
     }
     Json(serde_json::json!({"data": results})).into_response()
@@ -321,7 +340,7 @@ pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap)
 pub async fn login_start(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<LoginRequest>,
+    ApiJson(body): ApiJson<LoginRequest>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
@@ -401,7 +420,7 @@ pub async fn login_cancel(
 pub async fn welfare(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<WelfareRequest>,
+    ApiJson(body): ApiJson<WelfareRequest>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
@@ -412,6 +431,15 @@ pub async fn welfare(
             return Json(serde_json::json!({"error": err.to_string()})).into_response();
         }
     };
+    if let Some(wait) = state.pool.restriction_hold_remaining() {
+        return Json(serde_json::json!({
+            "error": format!(
+                "upstream account restriction hold is active for another {}s; dispatch is paused to avoid a cross-account wave",
+                wait.as_secs().max(1)
+            )
+        }))
+        .into_response();
+    }
     let targets: Vec<Account> = match body.uid.as_deref() {
         Some(uid) => match find(&state.pool, uid) {
             Some(account) => vec![account],
@@ -436,8 +464,12 @@ pub async fn welfare(
         .into_response();
     }
 
+    let _cycle = crate::welfare::RUN_LOCK.lock().await;
     let mut results = Vec::with_capacity(targets.len());
-    for account in targets {
+    for (index, account) in targets.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         results.push(run_one(&state.pool, &state.welfare, account, &plan).await);
     }
     Json(serde_json::json!({
@@ -519,7 +551,7 @@ pub fn deny() -> Response {
 /// 600,000 PBKDF2 iterations must not occupy an async worker.
 pub async fn session_start(
     State(state): State<AppState>,
-    Json(body): Json<SessionRequest>,
+    ApiJson(body): ApiJson<SessionRequest>,
 ) -> Response {
     if let Err(wait) = state.login_limiter.record() {
         return too_many_attempts(wait);
@@ -590,33 +622,58 @@ pub async fn session_revoke(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn password_change(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<PasswordChangeRequest>,
+    ApiJson(body): ApiJson<PasswordChangeRequest>,
 ) -> Response {
     if !authorized(&headers, &state) {
         return deny();
     }
     let current = body.current.unwrap_or_default();
     let new = body.new.unwrap_or_default();
-    let mut record = match state.password.lock() {
-        Ok(record) => record,
-        Err(poisoned) => poisoned.into_inner(),
+    // Serialise password changes at the async level, then run the expensive
+    // derivation on a blocking thread. Holding the password mutex during
+    // 600,000 PBKDF2 iterations would block every other use of the record.
+    let _guard = PASSWORD_CHANGE_LOCK.lock().await;
+    let record = match state.password.lock() {
+        Ok(record) => record.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     };
-    let outcome = {
-        let mut candidate = record.clone();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        let mut candidate = record;
         let result = candidate.change(&current, &new);
-        if result.is_ok() {
-            *record = candidate;
+        (candidate, result)
+    })
+    .await
+    {
+        Ok((candidate, Ok(()))) => {
+            if let Ok(mut record) = state.password.lock() {
+                *record = candidate;
+            }
+            Ok(())
         }
-        result
+        Ok((_, Err(err))) => Err(err),
+        Err(err) => {
+            tracing::warn!("the password change could not run: {err}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "the password change could not run"})),
+            )
+                .into_response();
+        }
     };
     match outcome {
         Ok(()) => {
             // A change that cannot be written to disk is still a change for this
             // process, and the next start would mint a new bootstrap password —
             // so say so rather than letting an operator discover it later.
-            let persisted = record
-                .save(&state.settings.accounts_dir)
-                .map_err(|err| err.to_string());
+            let persisted = {
+                let record = match state.password.lock() {
+                    Ok(record) => record,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                record
+                    .save(&state.settings.accounts_dir)
+                    .map_err(|err| err.to_string())
+            };
             state.sessions.revoke_all();
             match persisted {
                 Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
@@ -627,11 +684,14 @@ pub async fn password_change(
                 .into_response(),
             }
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": err.to_string()})),
-        )
-            .into_response(),
+        Err(err) => {
+            let status = if err == crate::password::PasswordError::WrongCurrent {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({"error": err.to_string()}))).into_response()
+        }
     }
 }
 

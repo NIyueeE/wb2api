@@ -928,8 +928,8 @@ async fn changing_the_password_needs_the_current_one() {
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("must differ"), "{body}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("current password is wrong"), "{body}");
 
     let (status, body) = send(
         app.clone(),
@@ -2082,4 +2082,272 @@ async fn a_quiet_registry_lists_no_windows() {
     assert_eq!(parsed["count"], 0);
     assert_eq!(parsed["full"], 0);
     assert_eq!(parsed["data"].as_array().map_or(0, Vec::len), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Request-shape, authentication and Responses-output regressions.
+// ---------------------------------------------------------------------------
+
+/// Sends a raw body with one arbitrary header.
+async fn send_raw(
+    app: axum::Router,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request
+        .body(Body::from(body))
+        .unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn an_x_api_key_authenticates_the_api_routes() {
+    let app = admin_app("x-api-key");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("x-api-key", "chat-key")
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A lower-case bearer is accepted too.
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("authorization", "bearer chat-key")
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = router_base_for_auth("bearer-lowercase")
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// A second router over the same seeded layout, for independent oneshot use.
+fn router_base_for_auth(tag: &str) -> axum::Router {
+    admin_app(tag)
+}
+
+#[tokio::test]
+async fn admin_responses_are_not_cacheable() {
+    let app = admin_app("admin-no-store");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/admin/accounts")
+        .header("authorization", format!("Bearer {ADMIN_KEY}"))
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+
+    let denied = Request::builder()
+        .method("GET")
+        .uri("/admin/accounts")
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = admin_app("admin-no-store-denied")
+        .oneshot(denied)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn malformed_json_is_reported_in_the_route_family_shape() {
+    let key = [("authorization", "Bearer chat-key")];
+    let (status, body) = send_raw(
+        admin_app("bad-json-chat"),
+        "/v1/chat/completions",
+        &key,
+        "{".to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["error"]["type"], "invalid_request_error");
+
+    let (status, body) = send_raw(
+        admin_app("bad-json-msg"),
+        "/v1/messages",
+        &key,
+        "{".to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["type"], "error");
+    assert_eq!(parsed["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn auth_runs_before_the_body_is_parsed() {
+    let (status, body) = send_raw(
+        admin_app("early-auth"),
+        "/v1/chat/completions",
+        &[],
+        "{".to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["error"]["type"], "invalid_request_error");
+
+    let (status, body) = send_raw(
+        admin_app("early-auth-admin"),
+        "/admin/accounts",
+        &[],
+        "{".to_owned(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("admin credential"), "{body}");
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_refused_with_a_family_shaped_413() {
+    let dir = std::env::temp_dir().join(format!("wb2api-limit-{}", std::process::id()));
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.clone(),
+        api_keys: vec!["chat-key".to_owned()],
+        max_payload_bytes: 64,
+        ..Settings::default()
+    });
+    let app = router(AppState::new(
+        settings,
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ));
+    let big = serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "x".repeat(300)}],
+    });
+    let body = serde_json::to_string(&big).unwrap_or_default();
+    let (status, body) = send_raw(
+        app,
+        "/v1/chat/completions",
+        &[("authorization", "Bearer chat-key")],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn the_global_chat_limit_is_enforced() {
+    let dir = std::env::temp_dir().join(format!("wb2api-slots-{}", std::process::id()));
+    let state = AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            api_keys: vec!["chat-key".to_owned()],
+            max_concurrent_chat: 1,
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    );
+    let held = state
+        .chat_permit()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("a limit of one yields a permit"));
+    let app = router(state);
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, body) = post_json(app, "/v1/chat/completions", payload, Some("chat-key")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("concurrent chat"), "{body}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_responses_completed_event_carries_the_output_items() {
+    let payload = serde_json::json!({"model": "logical-model", "input": "hi", "stream": true});
+    let (status, body) =
+        post_json(responses_app(), "/v1/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let completed = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|frame| frame["type"] == "response.completed")
+        .unwrap_or(Value::Null);
+    let output = completed["response"]["output"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    assert_eq!(output.len(), 2, "{completed}");
+    assert_eq!(output[0]["type"], "reasoning");
+    assert_eq!(output[1]["type"], "message");
+    assert_eq!(output[1]["content"][0]["text"], "Hello");
+}
+
+#[tokio::test]
+async fn a_compaction_turn_returns_a_compaction_item() {
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "input": "compaction_trigger",
+        "stream": false,
+    });
+    let (status, body) = post_json(
+        responses_app(),
+        "/v1/responses/compact",
+        payload,
+        Some("test-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let output = parsed["output"].as_array().map_or(&[][..], Vec::as_slice);
+    assert_eq!(output.len(), 1, "{parsed}");
+    assert_eq!(output[0]["type"], "compaction");
+    assert!(
+        output[0]["encrypted_content"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "{parsed}"
+    );
+    assert_eq!(parsed["output_text"], "");
+}
+
+#[tokio::test]
+async fn a_static_api_key_import_is_refused_with_a_reason() {
+    let (status, body) = send(
+        admin_app("static-key"),
+        "POST",
+        "/admin/accounts",
+        Some(serde_json::json!({"accessToken": "ck_abc.secret"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("static API keys"), "{body}");
 }

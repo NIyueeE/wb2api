@@ -65,7 +65,40 @@ impl AccountStore {
                 }
             }
         }
+        accounts.retain(|account| {
+            if account.uid.is_empty() {
+                tracing::warn!(
+                    "skipping credential {}: it has no uid and no access token to read one from",
+                    account
+                        .path
+                        .as_deref()
+                        .map_or_else(|| "<unknown>".to_owned(), |path| path.display().to_string())
+                );
+                false
+            } else {
+                true
+            }
+        });
         accounts.sort_by(|a, b| a.uid.cmp(&b.uid));
+        accounts.dedup_by(|later, earlier| {
+            if later.uid == earlier.uid {
+                tracing::warn!(
+                    "ignoring duplicate credential {} for {}; keeping {}",
+                    later
+                        .path
+                        .as_deref()
+                        .map_or_else(|| "<unknown>".to_owned(), |path| path.display().to_string()),
+                    later.uid,
+                    earlier
+                        .path
+                        .as_deref()
+                        .map_or_else(|| "<unknown>".to_owned(), |path| path.display().to_string())
+                );
+                true
+            } else {
+                false
+            }
+        });
         Ok(Self {
             dir: dir.to_path_buf(),
             accounts,
@@ -115,6 +148,33 @@ impl AccountStore {
     /// Returns an error when the credential file cannot be written.
     pub fn upsert(&mut self, account: Account) -> Result<()> {
         let mut stored = account;
+        if let Some(existing) = self
+            .accounts
+            .iter()
+            .find(|existing| existing.uid == stored.uid)
+            .cloned()
+        {
+            // A re-login or re-import replaces the credential, not the
+            // operator's decisions about the account. Preserve the switches,
+            // preference, restriction window and history so a fresh token does
+            // not silently re-enable a disabled account or erase a restriction.
+            stored.enabled = existing.enabled;
+            stored.tasks_enabled = existing.tasks_enabled;
+            stored.priority = existing.priority;
+            stored.restricted_until = existing.restricted_until;
+            stored.added_at = existing.added_at;
+            stored.last_checkin = existing.last_checkin;
+            stored.last_activity_report = existing.last_activity_report;
+            if stored.credits.is_none() {
+                stored.credits = existing.credits;
+            }
+            if stored.device_token.is_empty() {
+                stored.device_token = existing.device_token;
+            }
+            if stored.nickname.is_empty() {
+                stored.nickname = existing.nickname;
+            }
+        }
         crate::account::save_to(&mut stored, &self.dir).map_err(Error::from)?;
         match self
             .accounts
@@ -139,10 +199,13 @@ impl AccountStore {
             .iter()
             .position(|account| account.uid == uid)
             .ok_or_else(|| Error::Store(format!("no account with uid {uid}")))?;
+        let original = self.accounts[position].clone();
         mutate(&mut self.accounts[position]);
-        let account = self.accounts[position].clone();
-        crate::account::save_to(&mut self.accounts[position], &self.dir).map_err(Error::from)?;
-        let _ = account;
+        if let Err(err) = crate::account::save_to(&mut self.accounts[position], &self.dir) {
+            // A failed write must not leave the in-memory store ahead of disk.
+            self.accounts[position] = original;
+            return Err(Error::from(err));
+        }
         Ok(())
     }
 
@@ -343,6 +406,85 @@ mod tests {
         parked.enabled = false;
         store.upsert(parked).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(store.usable(crate::realm::Realm::Cn).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relogin_keeps_the_operators_decisions() {
+        let dir = unique_dir("merge");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        store
+            .upsert(account("a1"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        store
+            .update("a1", |stored| {
+                stored.enabled = false;
+                stored.tasks_enabled = false;
+                stored.priority = 7;
+                stored.restricted_until = 4_000_000_000.0;
+                stored.last_checkin = "2026-01-01".to_owned();
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut fresh = account("a1");
+        fresh.access_token = "new-token".to_owned();
+        store.upsert(fresh).unwrap_or_else(|e| panic!("{e}"));
+        let stored = store.get("a1");
+        assert!(stored.is_some_and(|a| !a.enabled && !a.tasks_enabled));
+        assert_eq!(stored.map(|a| a.priority), Some(7));
+        assert_eq!(stored.map(|a| a.access_token.as_str()), Some("new-token"));
+        assert_eq!(
+            stored.map(|a| a.restricted_until),
+            Some(4_000_000_000.0),
+            "a fresh login must not erase an upstream restriction"
+        );
+        assert_eq!(stored.map(|a| a.last_checkin.as_str()), Some("2026-01-01"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_credential_keeps_the_file_name_it_was_loaded_from() {
+        let dir = unique_dir("seeded");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let seeded = dir.join("seeded.json");
+        let value = account("a1").to_json();
+        std::fs::write(
+            &seeded,
+            serde_json::to_string_pretty(&value).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        store
+            .update("a1", |stored| stored.nickname = "renamed".to_owned())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(seeded.exists(), "the original file must still exist");
+        assert!(
+            !dir.join("a1.json").exists(),
+            "a second file for the same uid must not be created"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn junk_and_duplicate_credentials_are_skipped() {
+        let dir = unique_dir("junk");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("junk.json"), "{}").unwrap_or_else(|e| panic!("{e}"));
+        let one = account("same");
+        std::fs::write(
+            dir.join("one.json"),
+            serde_json::to_string(&one.to_json()).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            dir.join("two.json"),
+            serde_json::to_string(&one.to_json()).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        assert_eq!(store.len(), 1, "one account for the shared uid");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

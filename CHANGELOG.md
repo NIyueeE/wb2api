@@ -9,6 +9,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Outbound chat bodies now follow the upstream's stricter protocol.**
+  `developer` becomes `system`; tool schemas are wrapped, validated, deduplicated
+  and repaired; tool-call batches and their results are paired and repacked;
+  empty text parts are filled instead of producing `11151`; DeepSeek reasoning
+  history is backfilled and mirrored for the other model families; unsupported
+  reasoning efforts map to the model's default; and known client fingerprints
+  (billing headers, intro sentences, the `11128` marker) are cleaned from
+  instruction text, tool descriptions and tool arguments without touching user
+  or tool data.
+- **Conversations remember the accounts that served them.** The pool prefers the
+  account that recently served the same conversation (two-hour binding, last
+  three accounts, 5,000 conversations), while still respecting priority bands;
+  failures demote an account instead of discarding the whole history. Session
+  keys come from headers, payload/metadata fields, `prompt_cache_key`, or a
+  stable derivation from the first system and first user messages.
+- **The API surface enforces size and concurrency in every route family.**
+  `x-api-key`, `api-key`, `x-auth-token` and case-insensitive/quoted bearer
+  credentials are accepted (admin routes keep `Authorization`); authentication
+  runs before JSON parsing; malformed JSON answers `400` and an oversized body
+  `413` in the route family's own error shape; `WB_MAX_CONCURRENT_CHAT` is now a
+  real global semaphore and `WB_MAX_PAYLOAD_BYTES` defaults to 16 MiB.
+- **Long-lived account state is preserved and restrictions are remembered.** A
+  `403 / 11140` restriction parks the credential for two hours in its file,
+  answers without rotating the request, and pauses the pool for 30 minutes once
+  two distinct accounts are hit in 15 minutes; other `403` responses are request
+  errors. Re-login/re-import keeps operator switches, priority, restriction
+  state, credits and welfare timestamps; refresh writes only the credential
+  fields it changed and is serialised per account.
+- **Credits, catalogues and welfare are more defensive.** Numeric strings parse
+  in credit answers; a cycle that earns credits refreshes that account's
+  snapshot; a credit sweep clears its busy flag through a drop guard and tries
+  expired tokens; the API balance summary counts only enabled accounts; the
+  catalogue honours `WB_MODELS_CACHE_TTL_SECS`, refreshes single-flight, keeps
+  the last remote list on a failed refresh, falls back to bundled metadata for
+  missing fields, and refuses to downgrade a known-paid model on a live `x0.00`.
+- **The welfare scheduler runs the routines each window owns.** Check-in hours
+  run check-in, activity and growth; travel hours run travel, box and butler;
+  the cat window runs growth; keepalive refreshes any account that needs it.
+  Successful routines are remembered per account per day while failures remain
+  eligible for the next window; manual and scheduled cycles share a lock and
+  stagger accounts, and enterprise/static-key accounts skip personal welfare.
+- **The growth-task catalogue now covers the PC activity tasks.** The
+  `WorkBuddy_Valorant`, `workstation_expert`, `expert_use_*` and
+  `Sequential_Tasks_7` codes are known, and activities that require a specific
+  expert send that expert's fixed id instead of a rotating placeholder. The
+  unused mini-program flag is removed; a live task code that is still unknown is
+  logged and skipped rather than guessed.
+- **Static `ck_` / `pt_` API keys are refused explicitly.** Imports answer a
+  `400` naming the limitation and such a credential is never dispatchable;
+  device-code and exported OAuth credentials are the only supported identities.
 - **The project agreements now live in the repository.** The READMEs record the
   China-only scope, free-model validation rule, credential handling, storage
   model and MIT/tag rules. Usage adds a real-account checklist, architecture
@@ -21,12 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catalogue fallback and their tests were removed, and an account `realm` from
   an imported credential is normalised to `cn`. The six feature groups target
   workbuddy.cn; no other region or provider is part of the product.
-- **The scheduler gives each account one welfare cycle per local day.** The loop
-  wakes every minute, so an hour window used to repeat every routine sixty
-  times. A matching window now opens the day's cycle once; the check-in routine
-  also skips an account whose credential already records today's check-in. A
-  token refresh still runs on its own window, and the night-owl window now opens
-  the cycle too. A restart in the same window can repeat the cycle once.
+- **The scheduler gives each account the routines its matching window owns.**
+  The loop wakes every minute, so an hour window used to repeat every routine
+  sixty times; a success is now remembered for the local day and skipped by
+  later windows, while a failure stays eligible for the next window. The
+  check-in routine also skips an account whose credential already records
+  today's check-in, and a restart in the same window can repeat a success once.
 - **Chat attempts carry the complete browser/CLI header set.** The identity
   builder and the account's chat headers are merged without duplicates, so
   `Content-Type`, `Accept`, origin and the browser markers are present on every
@@ -44,6 +94,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A proxy's HTML 401 no longer marks an account's token dead.** A refresh
+  failure is treated as an expired credential only when the upstream answers a
+  JSON 401 envelope; a gateway page containing "401" leaves the credential alive
+  for the next refresh. Anthropic pass-through errors now use the type matching
+  their status (`invalid_request_error`, `permission_error`, `not_found_error`,
+  `rate_limit_error` and so on) instead of a blanket `api_error`, and admin
+  responses carry `Cache-Control: no-store`.
+- **A forced custom-tool choice now forces its downgraded function.** A
+  Responses `tool_choice` of type `custom` is rewritten to the flat function
+  name instead of being dropped by the upstream body normaliser.
+- **Responses output and streaming now carry the real items.** Non-streaming
+  output includes reasoning, tool calls, custom calls (`custom_tool_call`) and
+  namespaces restored on the way out; `response.completed` carries the full
+  output list; a compaction turn returns one opaque `compaction` item that can
+  be replayed; custom-tool and namespace deltas are named for what they are; a
+  reasoning-only turn fails instead of looking empty, and truncated tool
+  arguments are dropped rather than closed as complete.
+- **An empty or broken stream is an error everywhere.** Chat folds, Claude
+  Messages and Responses now report an empty upstream stream, and Responses
+  reasoning-only output as `empty_reasoning_only`; streaming replies send SSE
+  keepalives and wait for an idle read rather than a fixed total body timeout.
+- **Credit parsing and refreshing no longer lose or invent numbers.** Numeric
+  strings no longer parse as zero; an enterprise credit lookup is marked paid;
+  a stored empty snapshot is not silently refetched on `GET`; and a failed
+  balance sweep cannot leave `busy: true` behind.
+- **Changing the admin password distinguishes a wrong current password from an
+  unchanged one.** A wrong current password is `401` with its own message, and
+  the 600,000-round derivation runs on a blocking worker under an async change
+  lock instead of holding the password mutex on the runtime.
+- **The advertised-model list really enforces its 200-entry bound.** The
+  validation no longer tests a list that was already truncated before the check.
+- **Account files keep one path and one truthful snapshot.** A credential loaded
+  from a differently named file is updated in place, duplicate/empty uid files
+  are skipped, a failed write rolls memory back, and a credit/refresh cycle keeps
+  the operator's switches and timestamps.
 - **Activity and growth report events now match the upstream JSON schema.**
   Counts and flags are JSON numbers and booleans rather than strings, list
   fields are arrays, and the automation schedule is an object. Desktop-chain

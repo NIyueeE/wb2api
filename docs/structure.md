@@ -13,7 +13,7 @@
 | `src/account.rs` | the credential model, JWT claims, header sets |
 | `src/store.rs` | one JSON file per account under `accounts/` |
 | `src/storage.rs` | atomic owner-only writes for credential and password files |
-| `src/pool.rs` | selection, cooldowns and in-flight slots |
+| `src/pool.rs` | priority selection, conversation affinity, cooldowns, restriction holds and in-flight slots |
 | `src/http.rs` | the shared `reqwest` client and JSON helpers |
 | `src/auth.rs` | device-code login and token rotation |
 | `src/password.rs` | the admin password: PBKDF2 digest, verification, change |
@@ -21,8 +21,9 @@
 | `src/session.rs` | the in-memory sessions and the login rate budget |
 | `src/catalog.rs` | the model catalogue and its bundled fallback |
 | `src/upstream/mod.rs` | the `ChatChannel` trait: the test and replacement channel seam |
-| `src/upstream/body.rs` | outbound body building and sanitisation |
-| `src/upstream/open.rs` | the `WorkBuddy` channel with account failover |
+| `src/upstream/body.rs` | outbound body building, tool-schema normalisation, tool-call repair and reasoning history |
+| `src/upstream/sanitize.rs` | client-fingerprint cleaning for messages, tool descriptions and tool arguments |
+| `src/upstream/open.rs` | the `WorkBuddy` channel with retries, failover, refresh and restriction handling |
 | `src/upstream/sse.rs` | frame reading and the non-streaming fold |
 | `src/api/mod.rs` | router, shared state, client-facing error mapping |
 | `src/api/openai.rs` | `GET /v1/models`, `POST /v1/chat/completions` |
@@ -41,12 +42,12 @@
 | `src/api/models_config.rs` | the advertised-model list: read, set, clear |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
-| `src/api/session.rs` | session-key extraction and derivation |
-| `src/welfare/mod.rs` | the cycle runner |
+| `src/api/session.rs` | session-key extraction and the stable opening used for account affinity |
+| `src/welfare/mod.rs` | the cycle runner, routine outcomes and post-earning credit refresh |
 | `src/welfare/tasks.rs` | the task catalogue and its calls |
 | `src/welfare/events.rs` | the event payloads that light a task |
 | `src/welfare/routines.rs` | check-in, activity, travel, box, butler |
-| `src/scheduler.rs` | the background loop and its hour windows |
+| `src/scheduler.rs` | the background loop, per-window routines and per-day completion memory |
 | `tests/cli.rs` | binary smoke tests |
 | `tests/api.rs` | router tests over a stub upstream channel |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |

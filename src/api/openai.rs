@@ -4,13 +4,13 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use futures_util::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::session;
-use crate::api::{ApiError, AppState, authorized};
+use crate::api::{ApiError, ApiJson, AppState, authorized};
 use crate::error::Error;
 use crate::realm::Realm;
 use crate::upstream::{ChatRequest, ChatStream};
@@ -42,7 +42,7 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<serde_json::Value>,
+    ApiJson(payload): ApiJson<serde_json::Value>,
 ) -> Response {
     if !authorized(&headers, &state.settings) {
         return ApiError::openai(Error::TokenExpired("missing or invalid API key".to_owned()))
@@ -64,6 +64,11 @@ pub async fn chat_completions(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let request = chat_request(&headers, &payload);
+    let started = std::time::Instant::now();
+    let permit = match state.chat_permit() {
+        Ok(permit) => permit,
+        Err(err) => return ApiError::openai(err).into_response(),
+    };
 
     let stream = match state.channel.chat(&request).await {
         Ok(stream) => stream,
@@ -73,6 +78,15 @@ pub async fn chat_completions(
     // A request that reached an account spent a slot on it, whether or not the
     // turn produced anything worth counting.
     state.stats.note_account(&uid, false);
+    tracing::info!(
+        target: "wb2api::chat",
+        family = "chat",
+        model = %model,
+        account = %&uid[..uid.len().min(8)],
+        stream = want_stream,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "chat request accepted"
+    );
 
     if want_stream {
         return Sse::new(chat_frames(
@@ -80,9 +94,12 @@ pub async fn chat_completions(
             model,
             std::sync::Arc::clone(&state.stats),
             std::sync::Arc::clone(&state.quotas),
+            permit,
         ))
+        .keep_alive(KeepAlive::default())
         .into_response();
     }
+    let _permit = permit;
     match stream.aggregate().await {
         Ok(folded) => {
             if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
@@ -121,10 +138,12 @@ fn chat_frames(
     model: String,
     stats: std::sync::Arc<crate::stats::Stats>,
     quotas: std::sync::Arc<crate::throttle::Quotas>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> ReceiverStream<Result<Event, std::convert::Infallible>> {
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(FRAME_BUFFER);
     tokio::spawn(async move {
+        let _permit = permit;
         let uid = stream.account_uid.clone();
         let mut converter = super::stream::ChatStreamConverter::new(&model);
         let mut lines = stream.lines;
