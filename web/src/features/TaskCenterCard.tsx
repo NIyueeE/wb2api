@@ -18,7 +18,10 @@ import {
 
 export interface TaskCenterCardProps {
   accounts: AccountSummary[];
+  /** Accounts with any in-flight action; used to disable their buttons. */
   pendingUids?: ReadonlySet<string>;
+  /** Accounts whose task check is currently running. */
+  checkingUids?: ReadonlySet<string>;
   onCheckTasks: (account: AccountSummary) => void;
 }
 
@@ -48,11 +51,18 @@ function taskDeadline(entry: TaskRecord, lang: "zh" | "en", t: ReturnType<typeof
   return t("tasks.validUntil", { time: formatBeijingShort(entry.validEnd, lang) });
 }
 
-export function TaskCenterCard({ accounts, pendingUids, onCheckTasks }: TaskCenterCardProps) {
+export function TaskCenterCard({
+  accounts,
+  pendingUids,
+  checkingUids,
+  onCheckTasks,
+}: TaskCenterCardProps) {
   const { t, lang } = useI18n();
   const titleId = useId();
   const nowSecs = Math.floor(Date.now() / 1000);
-  const taskAccounts = accounts.filter((account) => account.realm === "cn" && account.tasksEnabled);
+  const taskAccounts = accounts.filter(
+    (account) => account.personalWelfare && account.tasksEnabled,
+  );
   const totalActive = taskAccounts.reduce(
     (sum, account) => sum + taskCounts(account.tasks.entries, nowSecs).active,
     0,
@@ -92,7 +102,8 @@ export function TaskCenterCard({ accounts, pendingUids, onCheckTasks }: TaskCent
             const entries = sortTaskEntries(account.tasks.entries, nowSecs);
             const counts = taskCounts(entries, nowSecs);
             const scan = account.tasks.scan;
-            const pending = pendingUids?.has(account.uid) ?? false;
+            const busy = pendingUids?.has(account.uid) ?? false;
+            const checking = checkingUids?.has(account.uid) ?? false;
             return (
               <div className="task-account" key={account.uid}>
                 <div className="task-account-head">
@@ -104,7 +115,9 @@ export function TaskCenterCard({ accounts, pendingUids, onCheckTasks }: TaskCent
                         "task-scan-note",
                         !scan.lastOk && scan.lastAt > 0 && "task-scan-failed",
                       )}
-                      title={scan.lastError || undefined}
+                      title={
+                        scan.lastError ? `${t("tasks.lastError")}: ${scan.lastError}` : undefined
+                      }
                     >
                       {!scan.lastOk && scan.lastAt > 0 ? (
                         <AlertCircle size={12} aria-hidden="true" />
@@ -112,20 +125,25 @@ export function TaskCenterCard({ accounts, pendingUids, onCheckTasks }: TaskCent
                         <Clock size={12} aria-hidden="true" />
                       )}
                       {scanText(scan)}
+                      {scan.lastError ? (
+                        <span className="visually-hidden">
+                          {t("tasks.lastError")}: {scan.lastError}
+                        </span>
+                      ) : null}
                     </span>
                   </div>
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={pending}
+                    disabled={busy}
                     onClick={() => onCheckTasks(account)}
                   >
                     <RefreshCw
                       size={12}
-                      className={pending ? "spin" : undefined}
+                      className={checking ? "spin" : undefined}
                       aria-hidden="true"
                     />
-                    {pending ? t("tasks.checking") : t("tasks.check")}
+                    {checking ? t("tasks.checking") : t("tasks.check")}
                   </Button>
                 </div>
 

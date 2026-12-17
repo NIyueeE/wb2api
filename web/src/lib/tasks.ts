@@ -48,23 +48,28 @@ const STATUS_ORDER: Record<TaskViewStatus, number> = {
 
 /** The operator-facing state of one task, combining upstream and local facts. */
 export function taskViewStatus(entry: TaskRecord, nowSecs: number): TaskViewStatus {
-  if (entry.status === "claimed") {
+  // A local claim is terminal even when a stale scan still reports the old
+  // upstream status; the backend preserves claimedAt for exactly that case.
+  if (entry.status === "claimed" || entry.claimedAt !== null) {
     return "claimed";
+  }
+  // Expiry and retirement are facts about the campaign, not about how it would
+  // have to be completed. They must win over manual/unknown/locked so retired
+  // work does not stay in the active and "needs attention" counts forever.
+  if (entry.validEnd !== null && entry.validEnd <= nowSecs) {
+    return "expired";
+  }
+  if (!entry.present) {
+    return "retired";
+  }
+  if (entry.locked) {
+    return "locked";
   }
   if (entry.disposition === "manual") {
     return "manual";
   }
   if (entry.disposition === "unknown") {
     return "unknown";
-  }
-  if (entry.validEnd !== null && entry.validEnd <= nowSecs) {
-    return "expired";
-  }
-  if (entry.locked) {
-    return "locked";
-  }
-  if (!entry.present) {
-    return "retired";
   }
   if (entry.status === "completed" || entry.progress >= entry.target) {
     return "ready";

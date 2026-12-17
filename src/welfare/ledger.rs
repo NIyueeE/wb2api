@@ -15,10 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use super::tasks::{GrowthTask, spec_for};
 
-/// How many task records one account keeps.
+/// How many retired task records one account keeps.
 ///
-/// Claimed records are the valuable history and are dropped last; an account
-/// that has seen hundreds of campaigns still keeps its recent ledger bounded.
+/// Absent unclaimed records are dropped first, then absent claimed history.
+/// Records still present in the live task list are never evicted for this
+/// cap: losing a currently claimable task is worse than an oversized ledger.
+/// Campaigns retire over time, so a normal account still settles below the
+/// cap.
 const MAX_ENTRIES: usize = 120;
 
 /// How a task can be completed.
@@ -52,7 +55,9 @@ pub struct TaskRecord {
     pub target: u32,
     /// The live current count.
     pub progress: u32,
-    /// The last upstream `accept_status` (`not_accepted`, `accepted`, ...).
+    /// The current task status: the upstream `accept_status`
+    /// (`not_accepted`, `accepted`, ...) with local progress/claim
+    /// observations applied (`completed`, `claimed`).
     pub status: String,
     /// The upstream `task_type` (`single`, `auto`, ...).
     pub task_type: String,
@@ -133,8 +138,9 @@ impl TaskLedger {
     ///
     /// Tasks present in the answer are updated and marked present; records
     /// missing from it are kept as history but marked absent. A claimed task
-    /// keeps the first claim timestamp the gateway observed, so a daily task
-    /// that resets upstream does not erase the history.
+    /// is terminal: it keeps the first claim timestamp the gateway observed and
+    /// a later stale list cannot regress its status or progress, so one-time
+    /// history is not erased by a pre-claim cache answer.
     pub fn observe(&mut self, tasks: &[GrowthTask], now: DateTime<FixedOffset>) {
         let now_secs = now.timestamp();
         let seen: HashSet<&str> = tasks.iter().map(|task| task.code.as_str()).collect();
@@ -147,12 +153,17 @@ impl TaskLedger {
                 .iter_mut()
                 .find(|entry| entry.code == task.code)
             {
+                let claimed = entry.claimed_at.is_some() || task.status == "claimed";
                 entry.title.clone_from(&task.name);
                 entry.description.clone_from(&task.description);
                 entry.reward = task.reward_credit;
                 entry.target = task.target;
-                entry.progress = task.current;
-                entry.status.clone_from(&task.status);
+                entry.progress = if claimed { task.target } else { task.current };
+                if claimed {
+                    "claimed".clone_into(&mut entry.status);
+                } else {
+                    entry.status.clone_from(&task.status);
+                }
                 entry.task_type.clone_from(&task.task_type);
                 entry.disposition = disposition;
                 entry.jump_url.clone_from(&task.jump_url);
@@ -161,18 +172,23 @@ impl TaskLedger {
                 entry.locked = task.locked;
                 entry.present = true;
                 entry.last_seen_at = now_secs;
-                if task.status == "claimed" && entry.claimed_at.is_none() {
-                    entry.claimed_at = Some(now_secs);
+                if claimed {
+                    entry.claimed_at.get_or_insert(now_secs);
                 }
             } else {
+                let claimed = task.status == "claimed";
                 self.entries.push(TaskRecord {
                     code: task.code.clone(),
                     title: task.name.clone(),
                     description: task.description.clone(),
                     reward: task.reward_credit,
                     target: task.target,
-                    progress: task.current,
-                    status: task.status.clone(),
+                    progress: if claimed { task.target } else { task.current },
+                    status: if claimed {
+                        "claimed".to_owned()
+                    } else {
+                        task.status.clone()
+                    },
                     task_type: task.task_type.clone(),
                     disposition,
                     jump_url: task.jump_url.clone(),
@@ -182,7 +198,7 @@ impl TaskLedger {
                     present: true,
                     first_seen_at: now_secs,
                     last_seen_at: now_secs,
-                    claimed_at: (task.status == "claimed").then_some(now_secs),
+                    claimed_at: claimed.then_some(now_secs),
                 });
             }
         }
@@ -220,10 +236,11 @@ impl TaskLedger {
     /// Records observed progress when the upstream accepted an event batch.
     pub fn mark_progress(&mut self, code: &str, current: u32, status: &str) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.code == code) {
-            entry.progress = current;
-            if entry.status != "claimed" {
-                status.clone_into(&mut entry.status);
+            if entry.claimed_at.is_some() || entry.status == "claimed" {
+                return;
             }
+            entry.progress = current;
+            status.clone_into(&mut entry.status);
         }
     }
 }
@@ -306,6 +323,45 @@ mod tests {
         assert_eq!(ledger.entries.len(), 1);
         assert!(!ledger.entries[0].present);
         assert_eq!(ledger.entries[0].claimed_at, Some(now.timestamp()));
+    }
+
+    #[test]
+    fn a_claimed_task_cannot_regress_on_a_stale_scan() {
+        let mut ledger = TaskLedger::default();
+        let now = at(1_800_000_000);
+        ledger.observe(&[task("first_buddy", "领取一只 Buddy", "accepted")], now);
+        ledger.mark_claimed("first_buddy", now);
+        ledger.mark_progress("first_buddy", 0, "accepted");
+        assert_eq!(ledger.entries[0].status, "claimed");
+        assert_eq!(ledger.entries[0].progress, ledger.entries[0].target);
+
+        let stale = task("first_buddy", "领取一只 Buddy", "accepted");
+        ledger.observe(&[stale], now + Duration::minutes(15));
+        let entry = &ledger.entries[0];
+        assert_eq!(entry.status, "claimed");
+        assert_eq!(entry.progress, entry.target);
+        assert_eq!(entry.claimed_at, Some(now.timestamp()));
+        assert!(entry.present);
+
+        ledger.observe(&[], now + Duration::minutes(30));
+        let entry = &ledger.entries[0];
+        assert_eq!(entry.status, "claimed");
+        assert_eq!(entry.claimed_at, Some(now.timestamp()));
+        assert!(!entry.present);
+    }
+
+    #[test]
+    fn an_upstream_claimed_task_reads_as_fully_progressed() {
+        let mut ledger = TaskLedger::default();
+        let now = at(1_800_000_000);
+        let mut claimed = task("chat_5", "发起 5 次对话", "claimed");
+        claimed.target = 5;
+        claimed.current = 0;
+        ledger.observe(&[claimed], now);
+        let entry = &ledger.entries[0];
+        assert_eq!(entry.status, "claimed");
+        assert_eq!(entry.progress, 5);
+        assert_eq!(entry.claimed_at, Some(now.timestamp()));
     }
 
     #[test]

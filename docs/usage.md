@@ -336,23 +336,41 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```json
 {"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
-          "ready":true,"state":"ready","expiresAt":4102444800,
+          "personalWelfare":true,"ready":true,"state":"ready",
+          "expiresAt":4102444800,
           "welfare":{"day":"2026-12-17","done":["checkin"],
-                     "attempts":{"growth":{"lastAt":1766000000,
-                                           "failures":1,"nextAt":1766000600}}}},
+                     "attempts":{"travel":{"lastAt":1766000000,
+                                           "failures":1,"nextAt":1766000600}}},
+          "tasks":{"entries":[{"code":"first_buddy","title":"领取一只 Buddy",
+                     "description":"新建 1 个任务并发起对话","reward":300,
+                     "target":1,"progress":1,"status":"claimed",
+                     "taskType":"single","disposition":"auto","jumpUrl":"",
+                     "validStart":null,"validEnd":null,"locked":false,
+                     "present":true,"firstSeenAt":1766000000,
+                     "lastSeenAt":1766000900,"claimedAt":1766000100}],
+                   "scan":{"lastAt":1766000000,"lastOk":true,
+                           "nextAt":1766000900,"failures":0,"lastError":""}}},
          {"uid":"demo-uid-0002","nickname":"备用账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "personalWelfare":true,
           "ready":false,"state":"login expired — sign in again with POST /admin/login",
           "expiresAt":4102444800,
-          "welfare":{"day":"","done":[],"attempts":{}}}]}
+          "welfare":{"day":"","done":[],"attempts":{}},
+          "tasks":{"entries":[],"scan":{"lastAt":0,"lastOk":false,
+                                         "nextAt":0,"failures":0,
+                                         "lastError":""}}}]}
 ```
 
 The listing never carries a token: it has to be safe to log and to hand to a
 browser. `welfare` is a read-only summary of the account's persisted Beijing-day
 progress (the internal block also stored on its credential file): `day` is the
-date it belongs to, `done` lists finished routine names, and `attempts` maps a
-routine to its last attempt, consecutive failures and next retry instant. An
-account that has never run welfare carries the empty shape. `state` is the
+date it belongs to, `done` lists the five daily routines that finished, and
+`attempts` maps a daily routine to its last attempt, consecutive failures and
+next retry instant. `personalWelfare` says whether the account has the personal
+(non-enterprise, non-static-key) China welfare system. `tasks` is the activity
+ledger with its `entries` and `scan` state; `entries` is empty on an account
+that has never scanned. An account that has never run welfare carries the empty
+shape. `state` is the
 account's own explanation of why it cannot serve —
 `ready`, `disabled`, `access token expired`, `login expired — sign in again
 with POST /admin/login`, `cooling down for Ns`, `restricted by upstream for Ns`,
@@ -1145,9 +1163,12 @@ Daily scheduling works like this:
 - The task scanner's state lives with the per-account ledger, not in the daily
   `done` list. A successful scan schedules the next check 15 minutes later; a
   failed scan backs off 5 minutes, 15 minutes, 30 minutes, one hour, then two
-  hours; a scan whose only remaining work is the night task waits for the next
-  23:00 opening. A scan runs even when all five daily routines are already
-  done, and a new Beijing day does not reset the ledger.
+  hours; a scan whose only remaining work is the night task keeps its 15-minute
+  discovery cadence while waking at the next 23:00 opening when that comes
+  sooner. The next-check instant is clamped to the attempt window, so a scan at
+  23:25 schedules 00:05 rather than a time the scheduler cannot use. A scan
+  runs even when all five daily routines are already done, and a new Beijing
+  day does not reset the ledger.
 - A routine is due when its Beijing day has not recorded it as done and its
   retry time has passed. At startup, or on any tick, a late process catches up
   immediately instead of waiting for another slot.
@@ -1166,8 +1187,9 @@ Daily scheduling works like this:
 The one real upstream clock window is the night-only `black_cat` growth task:
 it only counts between 23:00 and 08:00 Beijing time. Growth still runs for its
 ordinary tasks during the day; when only night-only work remains outside that
-window, the routine is reported as `deferred` and the account becomes due again
-at the next 23:00 opening (with the 23:00–23:30 fallback on the same day). A
+window, the routine is reported as `deferred`, the scanner keeps looking for
+new daytime campaigns every 15 minutes, and it wakes at the next 23:00 opening
+to attempt the night task (with the 23:00–23:30 fallback on the same day). A
 growth routine that leaves work unclaimed or unfinished is reported as `failed`
 and retried with the normal backoff. Deferred is not a failure. The official
 [WorkBuddy night-plan page](https://cloud.tencent.com/act/pro/workbuddy)
@@ -1267,8 +1289,13 @@ presence in the latest scan, first and last seen time, and claimed time.
 Claimed records stay as history even after the campaign disappears from the live
 list; one-time tasks are never claimed twice, and deleting local state cannot
 make the upstream grant them again. `scan` records the last check, next check,
-failure count and last error. The ledger lives inside the account's internal
-`welfare` block and survives the Beijing-day reset.
+failure count and last error. A claimed task is terminal in both the ledger and
+the panel: a stale scan that still reports the pre-claim status cannot regress
+its claimed status or progress. Expiry and absence likewise win over manual or
+locked presentation, so retired work does not stay in the active count. The
+ledger lives inside the account's internal `welfare` block and survives the
+Beijing-day reset; the five daily `done`/`attempts` fields no longer include
+growth.
 
 The scanner runs at startup and every 15 minutes between 00:05 and 23:30
 Beijing time, independently of the five daily routines. `POST /admin/welfare`
@@ -1278,13 +1305,18 @@ routines for API compatibility, while the panel's daily dialog sends only the
 five daily routines. The panel's Activity tasks card shows each account's
 pending, manual, claimed, expired and retired tasks with reward, deadline and
 the live instruction; `GET /admin/accounts` carries the same data. Tasks absent
-from the latest scan are marked retired but remain visible as history.
+from the latest scan are marked retired but remain visible as history. The task
+list parser requires a successful envelope with a `data.tasks` array: an
+application error or malformed answer backs off instead of looking like an
+empty list, while a valid empty list is a successful scan that retires missing
+campaigns. The panel's Check tasks button shows its own progress indicator;
+the shared account busy state only disables the button.
 
 To drive one cycle by hand — outside the daily schedule, or to check what an
 account would get:
 
 ```bash
-# every task-enabled China account, claiming
+# every task-enabled China account with personal welfare, claiming
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{}' \
   http://127.0.0.1:8788/admin/welfare
@@ -1339,8 +1371,8 @@ One claiming cycle reports the streak, lights and claims the growth tasks, walks
 the cat travel, opens the buddy boxes and asks the streak butler, then writes
 `lastCheckin`, `lastActivityReport` and the internal `welfare` progress back to
 the credential file so the next cycle can tell "already done" from "not yet".
-Only China accounts with `tasksEnabled` are touched, and every routine swallows
-its own errors: one failed task never stops the rest of the cycle. In the
+Only personal China accounts with `tasksEnabled` are touched, and every routine
+swallows its own errors: one failed task never stops the rest of the cycle. In the
 `/admin/welfare` answer, `completed`, `deferred` and `failed` name the routines
 that finished, wait for the night window, or need a retry respectively; `ok` is
 false only when something failed.
@@ -1517,7 +1549,7 @@ Use an account you own, not a primary account.
 | a `PATCH /admin/pool` mode switch is gone after restart | it was saved to an unwritable panel state, or the request was not a successful PATCH | check logs; `PATCH /admin/pool` saves `accounts/panel/settings.json` |
 | an environment change to `WB_MODELS`/`WB_POOL_MODE`/`WB_WELFARE_ENABLED` has no effect | panel-saved state wins over environment/config seeds | change the value in the panel, or remove the block from `accounts/panel/settings.json` |
 | the API stays closed after revoking the last managed key | revoking every managed key closes the API by design | create a new key, or add a static `WB_API_KEYS` key |
-| `/admin/welfare` lists `"deferred":["growth"]` | only the night task remains and the 23:00–08:00 Beijing window is closed | wait for the 23:00 Beijing opening or the next 00:05 pass; this is not a failure |
+| `/admin/welfare` lists `"deferred":["growth"]` | only the night task remains and the 23:00–08:00 Beijing window is closed | discovery keeps scanning every 15 minutes and the night task runs at the next 23:00 opening; this is not a failure |
 | a welfare routine has not succeeded before the day ends | retries reached the internal 23:30 Beijing cutoff | progress resets on the next Beijing day; a manual run can still try immediately |
 | `401` with `the current password is wrong` when changing the password | the current-password field does not match | send the password that currently opens the session |
 | `400` with `invalid JSON body` | the request body was not valid JSON | check the body; the error names the parse failure |

@@ -44,6 +44,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const logs = useLogTail(true, diagnosticsOpen ? 2000 : 4000);
 
   const [pendingUids, setPendingUids] = useState<ReadonlySet<string>>(new Set());
+  const [taskCheckingUids, setTaskCheckingUids] = useState<ReadonlySet<string>>(new Set());
   const [creditsRefreshing, setCreditsRefreshing] = useState(false);
   const [tokensRefreshing, setTokensRefreshing] = useState(false);
   const [creditDetails, setCreditDetails] = useState<Record<string, CreditsDetail>>({});
@@ -210,6 +211,18 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     });
   };
 
+  const setTaskChecking = (uid: string, checking: boolean) => {
+    setTaskCheckingUids((current) => {
+      const next = new Set(current);
+      if (checking) {
+        next.add(uid);
+      } else {
+        next.delete(uid);
+      }
+      return next;
+    });
+  };
+
   const actionError = (error: unknown) => {
     const detail = errorMessage(error);
     toast.push("error", `${t("errors.requestFailed")}: ${detail}`);
@@ -220,6 +233,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
       return;
     }
     setAccountPending(account.uid, true);
+    setTaskChecking(account.uid, true);
     try {
       await api.patchAccount(account.uid, { enabled });
       refreshAccounts();
@@ -277,10 +291,11 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
       } else {
         toast.push("error", t("tasks.checkFailed"));
       }
-      refreshAccounts();
+      onAccountDataChanged();
     } catch (error) {
       actionError(error);
     } finally {
+      setTaskChecking(account.uid, false);
       setAccountPending(account.uid, false);
     }
   };
@@ -401,7 +416,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
 
   const openWelfareForAll = () => {
     const eligible = accounts.filter(
-      (account) => account.realm === "cn" && account.enabled && account.tasksEnabled,
+      (account) => account.personalWelfare && account.tasksEnabled,
     ).length;
     setWelfareTarget({ uid: null, name: "", eligibleCount: eligible });
   };
@@ -497,6 +512,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
         taskCenter={{
           accounts,
           pendingUids,
+          checkingUids: taskCheckingUids,
           onCheckTasks: (account) => void handleCheckTasks(account),
         }}
         keys={{

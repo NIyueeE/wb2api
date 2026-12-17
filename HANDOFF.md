@@ -89,6 +89,25 @@ the scope was later extended for the planned control panel:
   (`POST /admin/welfare {"routine":"growth"}`). The daily welfare dialog and
   `今日福利 N/5` count now cover only the five daily routines; the API still
   accepts all six routine names for manual calls.
+- **Activity task audit fixes (2026-12-17).** Claimed tasks are terminal in the
+  ledger and panel: `TaskLedger::observe` preserves `claimed` status/progress
+  and `claimedAt` against a stale pre-claim answer, and the UI also treats
+  `claimedAt` as terminal. `Expired`/`retired` now outrank `manual`/`unknown`/
+  `locked` so retired work leaves active counts. Growth no longer enters daily
+  `done`/`attempts` (`record_progress` filters to `Routine::DAILY`), so
+  `/admin/accounts` exposes only the five daily routines there. Growth-client
+  parsing now requires `code: 0` and a `data.tasks` array; application errors
+  and malformed answers back off, while a valid empty list is a successful
+  scan that retires absent campaigns. Deferred night work keeps the 15-minute
+  discovery cadence (waking at 23:00 when sooner), and all persisted scan
+  times are clamped to the 00:05–23:30 attempt window. `record_task_scan` uses
+  per-routine failure notes instead of the last `!` log line. Manual
+  `/admin/welfare` takes `RUN_LOCK` before reading targets and `run_account`
+  only mirrors the task ledger when growth ran, preventing a queued run from
+  overwriting a claim/scan; every-account runs filter `has_personal_welfare`.
+  `GET /admin/accounts` adds `personalWelfare`; the Activity tasks card shows
+  only personal, task-enabled accounts and has a separate check spinner.
+  Docs examples now show daily attempts and the `tasks` block.
 - **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
   Generic growth chat/expert/automation/desktop-chain events now use an
   explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the

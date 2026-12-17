@@ -194,12 +194,55 @@ pub(crate) fn next_night_opening_epoch(now: &DateTime<FixedOffset>) -> i64 {
     now_epoch.saturating_add(backoff_secs(1))
 }
 
+/// The Unix instant of the next ordinary attempt-window opening at or after
+/// `now`, when `now` itself is outside the window.
+///
+/// Before 00:05 this is the same day's guard; from 23:30 onward it is the
+/// next day's guard. The caller only passes a time outside the window.
+fn next_attempt_opening_epoch(now: &DateTime<FixedOffset>) -> i64 {
+    let minute = clock::minute_of_day(now);
+    let second = i64::from(now.second());
+    if minute < RESET_GUARD_MINUTE {
+        now.timestamp().saturating_add(
+            i64::from(RESET_GUARD_MINUTE - minute)
+                .saturating_mul(60)
+                .saturating_sub(second),
+        )
+    } else {
+        let until_midnight = i64::from(24 * 60 - minute)
+            .saturating_mul(60)
+            .saturating_sub(second);
+        now.timestamp()
+            .saturating_add(until_midnight)
+            .saturating_add(i64::from(RESET_GUARD_MINUTE * 60))
+    }
+}
+
+/// The first instant at or after `now + delay_secs` when a scan may run.
+///
+/// A candidate outside the 00:05–23:30 attempt window moves to the next
+/// opening, so persisted `nextAt` values name a time the scheduler can
+/// actually act on instead of an instant during the closed window.
+#[must_use]
+pub(crate) fn next_scan_after(now: &DateTime<FixedOffset>, delay_secs: i64) -> i64 {
+    let candidate = DateTime::from_timestamp(now.timestamp().saturating_add(delay_secs), 0)
+        .map_or(*now, |utc| utc.with_timezone(now.offset()));
+    if attempt_window_open(&candidate) {
+        candidate.timestamp()
+    } else {
+        next_attempt_opening_epoch(&candidate)
+    }
+}
+
 /// Applies one cycle's outcome to the persistent progress block.
 ///
-/// `completed` routines are remembered for the day, `deferred` routines wait
-/// for the next night opening, and `failed` routines back off. The day is reset
-/// first when it changed, so an attempt that starts just before midnight cannot
-/// mark tomorrow's routines as done.
+/// Only the five daily routines are recorded. Growth tasks have their own
+/// ledger and scanner state, so a growth result must not enter `done` or
+/// `attempts`; legacy `growth` entries are dropped when the block is next
+/// written. `completed` routines are remembered for the day, `deferred`
+/// routines wait for the next night opening, and `failed` routines back off.
+/// The day is reset first when it changed, so an attempt that starts just
+/// before midnight cannot mark tomorrow's routines as done.
 pub fn record_progress(
     progress: &mut WelfareProgress,
     day: &str,
@@ -209,15 +252,23 @@ pub fn record_progress(
     failed: &[Routine],
 ) {
     progress.reset_for_day(day);
+    progress.done.retain(|name| name != Routine::Growth.name());
+    progress.attempts.remove(Routine::Growth.name());
     let now_secs = now.timestamp();
-    for routine in completed {
+    for routine in completed
+        .iter()
+        .filter(|routine| Routine::DAILY.contains(routine))
+    {
         let name = routine.name();
         if !progress.done.iter().any(|existing| existing == name) {
             progress.done.push(name.to_owned());
         }
         progress.attempts.remove(name);
     }
-    for routine in deferred {
+    for routine in deferred
+        .iter()
+        .filter(|routine| Routine::DAILY.contains(routine))
+    {
         let name = routine.name();
         if progress.done.iter().any(|existing| existing == name) {
             continue;
@@ -227,7 +278,10 @@ pub fn record_progress(
         attempt.failures = 0;
         attempt.next_at = next_night_opening_epoch(now);
     }
-    for routine in failed {
+    for routine in failed
+        .iter()
+        .filter(|routine| Routine::DAILY.contains(routine))
+    {
         let name = routine.name();
         if progress.done.iter().any(|existing| existing == name) {
             continue;
@@ -289,6 +343,26 @@ mod tests {
     }
 
     #[test]
+    fn next_scan_times_land_inside_the_attempt_window() {
+        assert_eq!(
+            next_scan_after(&at(2026, 12, 17, 23, 25, 0), 15 * 60),
+            at(2026, 12, 18, 0, 5, 0).timestamp()
+        );
+        assert_eq!(
+            next_scan_after(&at(2026, 12, 17, 23, 20, 0), 5 * 60),
+            at(2026, 12, 17, 23, 25, 0).timestamp()
+        );
+        assert_eq!(
+            next_scan_after(&at(2026, 12, 17, 0, 2, 0), 5 * 60),
+            at(2026, 12, 17, 0, 7, 0).timestamp()
+        );
+        assert_eq!(
+            next_scan_after(&at(2026, 12, 17, 23, 40, 0), 5 * 60),
+            at(2026, 12, 18, 0, 5, 0).timestamp()
+        );
+    }
+
+    #[test]
     fn retry_backoff_grows_then_caps() {
         assert_eq!(backoff_secs(0), 5 * 60);
         assert_eq!(backoff_secs(1), 5 * 60);
@@ -343,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_growth_waits_for_the_night_window() {
+    fn growth_results_stay_out_of_daily_progress() {
         let day = "2026-12-17";
         let now = at(2026, 12, 17, 10, 0, 0);
         let mut progress = WelfareProgress::default();
@@ -351,33 +425,13 @@ mod tests {
             &mut progress,
             day,
             &now,
-            &[
-                Routine::Checkin,
-                Routine::Activity,
-                Routine::Travel,
-                Routine::Box,
-                Routine::Butler,
-            ],
+            &[Routine::Checkin, Routine::Growth],
             &[Routine::Growth],
-            &[],
+            &[Routine::Growth],
         );
-        let opening = at(2026, 12, 17, 23, 0, 0);
-        assert_eq!(
-            progress
-                .attempts
-                .get("growth")
-                .map(|attempt| attempt.next_at),
-            Some(opening.timestamp())
-        );
-        assert!(
-            !progress
-                .due_routines(day, now.timestamp())
-                .contains(&Routine::Growth)
-        );
-        assert_eq!(
-            progress.due_routines(day, opening.timestamp()),
-            vec![Routine::Growth]
-        );
+        assert!(progress.done.iter().any(|name| name == "checkin"));
+        assert!(!progress.done.iter().any(|name| name == "growth"));
+        assert!(!progress.attempts.contains_key("growth"));
     }
 
     #[test]
@@ -411,8 +465,9 @@ mod tests {
             &now,
             &[Routine::Checkin],
             &[],
-            &[Routine::Growth],
+            &[Routine::Travel],
         );
+        assert!(progress.attempts.contains_key("travel"));
         assert!(
             !progress
                 .due_routines(day, now.timestamp())
@@ -434,6 +489,6 @@ mod tests {
         );
         assert_eq!(progress.day, next);
         assert!(progress.done.iter().any(|name| name == "checkin"));
-        assert!(!progress.attempts.contains_key("growth"));
+        assert!(!progress.attempts.contains_key("travel"));
     }
 }

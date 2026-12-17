@@ -601,17 +601,15 @@ impl GrowthClient {
     ///
     /// # Errors
     ///
-    /// Returns an error when the upstream cannot be reached.
+    /// Returns an error when the upstream cannot be reached or its answer is
+    /// not a successful envelope with a `data.tasks` array. A valid empty array
+    /// is a successful answer (there are simply no active campaigns), not an
+    /// error and not a reason to keep stale records present.
     pub async fn tasks(&self, account: &Account) -> Result<Vec<GrowthTask>> {
         let url = format!("{}/v2/activity/growth/tasks", Self::base(account));
         let headers = account.headers(HeaderPurpose::Chat);
         let payload = self.client.get_json(&url, &headers).await?;
-        let raw = payload
-            .get("data")
-            .and_then(|data| data.get("tasks"))
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        Ok(raw.iter().map(parse_task).collect())
+        parse_task_list(&payload)
     }
 
     /// Accepts a batch of tasks.
@@ -723,6 +721,40 @@ impl GrowthClient {
         let payload = self.client.post_json(&url, &headers, Some(&body)).await?;
         Ok(payload.get("code").and_then(Value::as_i64) == Some(0))
     }
+}
+
+/// Parses one task-list envelope.
+///
+/// Only `code: 0` with a `data.tasks` array is authoritative. A missing array
+/// or an application-level error must not collapse to an empty list: observing
+/// that as "no tasks" would retire still-active records, and treating an empty
+/// list as a failure would prevent legitimate empty answers from retiring old
+/// campaigns.
+fn parse_task_list(payload: &Value) -> Result<Vec<GrowthTask>> {
+    let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        let message = text(payload, "msg");
+        let detail = if message.is_empty() {
+            format!("growth tasks: code={code}")
+        } else {
+            format!("growth tasks: code={code}: {message}")
+        };
+        return Err(crate::error::Error::Upstream {
+            status: 502,
+            detail,
+        });
+    }
+    let Some(raw) = payload
+        .get("data")
+        .and_then(|data| data.get("tasks"))
+        .and_then(Value::as_array)
+    else {
+        return Err(crate::error::Error::Upstream {
+            status: 502,
+            detail: "growth tasks: response has no data.tasks array".to_owned(),
+        });
+    };
+    Ok(raw.iter().map(parse_task).collect())
 }
 
 /// The outcome of an accept call.
@@ -1079,5 +1111,34 @@ mod tests {
         let outcome = parse_claim(&serde_json::json!({"code": 500}));
         assert!(!outcome.ok);
         assert_eq!(outcome.message, "code=500");
+    }
+
+    #[test]
+    fn a_task_list_must_be_a_successful_envelope_with_an_array() {
+        let valid = parse_task_list(&serde_json::json!({
+            "code": 0,
+            "data": {"tasks": [{"task_code": "first_buddy", "title": "领取一只 Buddy"}]},
+        }))
+        .unwrap_or_else(|err| panic!("valid task list: {err}"));
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].code, "first_buddy");
+
+        let empty = parse_task_list(&serde_json::json!({"code": 0, "data": {"tasks": []}}))
+            .unwrap_or_else(|err| panic!("valid empty task list: {err}"));
+        assert!(empty.is_empty());
+
+        let Err(error) = parse_task_list(&serde_json::json!({
+            "code": 401,
+            "msg": "token expired"
+        })) else {
+            panic!("an application error is not an empty task list");
+        };
+        assert!(error.to_string().contains("code=401"), "{error}");
+        assert!(error.to_string().contains("token expired"), "{error}");
+
+        let Err(malformed) = parse_task_list(&serde_json::json!({"code": 0, "data": {}})) else {
+            panic!("a missing task array is malformed");
+        };
+        assert!(malformed.to_string().contains("data.tasks"), "{malformed}");
     }
 }

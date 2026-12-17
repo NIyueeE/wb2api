@@ -659,6 +659,18 @@ mod tests {
     }
 
     #[test]
+    fn personal_welfare_excludes_enterprise_and_static_key_accounts() {
+        assert!(account().has_personal_welfare());
+        for value in [
+            serde_json::json!({"realm": "cn", "accessToken": "tok", "enterpriseId": "ent-1"}),
+            serde_json::json!({"realm": "cn", "accessToken": "ck_static"}),
+        ] {
+            let candidate = Account::from_json(&value);
+            assert!(!candidate.has_personal_welfare(), "{value}");
+        }
+    }
+
+    #[test]
     fn welfare_progress_round_trips_and_old_files_default_empty() {
         let original = Account::from_json(&serde_json::json!({
             "uid": "u9",

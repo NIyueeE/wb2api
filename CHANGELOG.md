@@ -75,8 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Growth tasks now have a persistent activity-task ledger and a 15-minute
   scanner.** The five daily routines keep their Beijing-day `done` state, but
   growth tasks are no longer gated by it: a separate scanner runs at startup and
-  every 15 minutes inside 00:05–23:30, backs off on failure, waits for the night
-  window when needed, and keeps one-time campaigns discoverable. Each account's
+  every 15 minutes inside 00:05–23:30, backs off on failure, keeps the 15-minute
+  discovery cadence while a night task is deferred, and keeps one-time campaigns
+  discoverable. Each account's
   internal `welfare.taskLedger` records every task seen (title, instruction,
   reward, progress, status, disposition, deep link, validity, presence, first/last
   seen, claimed time) plus the scan state; claimed one-time tasks stay as history
@@ -85,6 +86,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pending/manual/claimed/expired/retired states and a Check tasks button (which
   sends `routine=growth`), while the daily welfare dialog and count use only the
   five daily routines. The manual API still accepts all six routine names.
+- **Activity task history and discovery were hardened.** A claimed task is now
+  terminal in both the ledger and the panel: a stale scan reporting the
+  pre-claim status cannot regress its status, progress or claim timestamp, and
+  expiry/retirement win over manual or locked presentation so retired work
+  leaves the active counts. The task-list parser requires `code: 0` plus a
+  `data.tasks` array; an application error or malformed answer backs off
+  instead of looking empty, while a valid empty list is a successful scan that
+  retires missing campaigns. A night-only deferral keeps scanning every 15
+  minutes for new daytime campaigns and wakes at 23:00 when that is sooner;
+  persisted next-scan times are clamped to the 00:05–23:30 attempt window.
+  Growth results no longer enter the daily `done`/`attempts` block. Manual
+  welfare reads its targets under the welfare lock (so a queued run cannot
+  overwrite a scanner claim) and every-account runs skip accounts without
+  personal welfare, mirrored by a new `personalWelfare` flag on
+  `GET /admin/accounts`. The Activity tasks card filters to personal,
+  task-enabled accounts, keeps its check spinner separate from other account
+  work, and docs examples now show the five daily routines and the `tasks`
+  ledger.
 - **Account priority is now a drag-and-drop block order in the control panel.**
   The per-account numeric priority input is gone. The accounts list is sorted
   highest-priority-first and every row has a drag handle; dropping a block above

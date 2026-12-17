@@ -183,21 +183,35 @@ validates before saving. A pool-mode change clears conversation bindings.
 
 `GET /admin/accounts` rows carry a read-only welfare summary derived from the
 internal per-account progress (always present, empty when the account has never
-run welfare):
+run welfare), the `personalWelfare` eligibility flag, and the top-level activity
+ledger as `tasks: {entries, scan}`:
 
 ```json
 "welfare": {
   "day": "2026-12-17",
   "done": ["checkin", "activity"],
   "attempts": {
-    "growth": {"lastAt": 1766000000, "failures": 1, "nextAt": 1766000600}
+    "travel": {"lastAt": 1766000000, "failures": 1, "nextAt": 1766000600}
   }
+},
+"tasks": {
+  "entries": [{
+    "code": "first_buddy", "title": "领取一只 Buddy", "reward": 300,
+    "target": 1, "progress": 1, "status": "claimed", "disposition": "auto",
+    "present": true, "claimedAt": 1766000100
+  }],
+  "scan": {"lastAt": 1766000000, "lastOk": true, "nextAt": 1766000900,
+           "failures": 0, "lastError": ""}
 }
 ```
 
 `day` is the Beijing date the persisted progress belongs to. The UI treats a
 different day as "not started today" and never presents old `done` entries as
-today's progress. `attempts` are retry backoffs; `nextAt` is a Unix instant.
+today's progress. `attempts` are retry backoffs for the five daily routines;
+`nextAt` is a Unix instant. The task entry in the example is abbreviated; see
+[Usage](usage.md#activity-task-ledger-and-scanner) for every ledger field and
+scan rule. `personalWelfare` is true only for a China account with the personal
+welfare system (not enterprise or a static API key).
 Login states are held in memory only, valid for ten minutes; credentials are
 written only after a login completes. No credential or token is ever included in
 the summary.
@@ -275,16 +289,18 @@ focus); the diagnostics view is a bottom sheet.
   pasted JSON or a `.json` file; the credential is sent only to the gateway and
   cleared from the form.
 - **Activity tasks**: a card under the accounts list shows each task-enabled
-  China account's persistent growth-task ledger. It lists active, manual,
-  claimed, expired and retired tasks with reward, progress, deadline, live
-  instruction and the automatic/manual/desktop disposition; each account has a
-  Check tasks button and a last/next scan summary. The scanner runs every 15
-  minutes independently of the daily routines; claimed one-time tasks stay as
-  history and are never repeated.
+  China account with personal welfare's persistent growth-task ledger. It lists
+  active, manual, claimed, expired and retired tasks with reward, progress,
+  deadline, live instruction and the automatic/manual/desktop disposition; each
+  account has a Check tasks button and a last/next scan summary. The scanner
+  runs every 15 minutes independently of the daily routines and keeps
+  discovering new tasks while a night task is deferred; claimed one-time tasks
+  stay as history and never regress on a stale scan.
 - **Manual welfare**: a dialog selects any subset of the five daily routines and
-  whether to claim rewards; it can target one account or every enabled,
-  task-enabled China account. Results list completed/deferred/failed routines,
-  earned credit and errors per account; a restriction hold (429) is explained.
+  whether to claim rewards; it can target one account or every task-enabled
+  China account with personal welfare. Results list completed/deferred/failed
+  routines, earned credit and errors per account; a restriction hold (429) is
+  explained.
   Activity tasks are checked separately from the Activity tasks card. The
   request locks while running so it cannot be submitted twice.
 - **API keys**: create with an optional label; the complete key is revealed once

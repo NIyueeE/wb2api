@@ -296,21 +296,38 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```json
 {"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
-          "ready":true,"state":"ready","expiresAt":4102444800,
+          "personalWelfare":true,"ready":true,"state":"ready",
+          "expiresAt":4102444800,
           "welfare":{"day":"2026-12-17","done":["checkin"],
-                     "attempts":{"growth":{"lastAt":1766000000,
-                                           "failures":1,"nextAt":1766000600}}}},
+                     "attempts":{"travel":{"lastAt":1766000000,
+                                           "failures":1,"nextAt":1766000600}}},
+          "tasks":{"entries":[{"code":"first_buddy","title":"领取一只 Buddy",
+                     "description":"新建 1 个任务并发起对话","reward":300,
+                     "target":1,"progress":1,"status":"claimed",
+                     "taskType":"single","disposition":"auto","jumpUrl":"",
+                     "validStart":null,"validEnd":null,"locked":false,
+                     "present":true,"firstSeenAt":1766000000,
+                     "lastSeenAt":1766000900,"claimedAt":1766000100}],
+                   "scan":{"lastAt":1766000000,"lastOk":true,
+                           "nextAt":1766000900,"failures":0,"lastError":""}}},
          {"uid":"demo-uid-0002","nickname":"备用账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "personalWelfare":true,
           "ready":false,"state":"login expired — sign in again with POST /admin/login",
           "expiresAt":4102444800,
-          "welfare":{"day":"","done":[],"attempts":{}}}]}
+          "welfare":{"day":"","done":[],"attempts":{}},
+          "tasks":{"entries":[],"scan":{"lastAt":0,"lastOk":false,
+                                         "nextAt":0,"failures":0,
+                                         "lastError":""}}}]}
 ```
 
 列表永远不带令牌：它必须能安全地进日志、进浏览器。`welfare` 是该账号持久化的
 北京日福利进度的只读摘要（凭证文件里还存有内部块）：`day` 是所属日期，`done`
-是已完成例程名，`attempts` 把例程映射到最近尝试、连续失败次数和下次重试时刻。从未
-运行过福利的账号给空形状。`state` 是账号自己对"为什么不能服务"的解释——`ready`、`disabled`、`access token expired`、
+是五个每日例程里已完成的例程名，`attempts` 把每日例程映射到最近尝试、连续失败次数
+和下次重试时刻。`personalWelfare` 表示账号是否有个人（非企业、非静态 Key）中国区
+福利体系。`tasks` 是活动任务台账：`entries` 为任务记录，`scan` 为扫描状态；从未扫描
+过的账号 `entries` 为空。从未运行过福利的账号给空形状。`state` 是账号自己对
+"为什么不能服务"的解释——`ready`、`disabled`、`access token expired`、
 `login expired — sign in again with POST /admin/login`、`cooling down for Ns`、
 `restricted by upstream for Ns`，或者对静态 `ck_`/`pt_` Key 的明确拒绝。
 
@@ -997,8 +1014,10 @@ curl -s -H 'Authorization: Bearer <token>' \
   一次（见下文）。
 - 任务扫描器的状态和每账号台账放在一起，不写入每日 `done` 列表。扫描成功后下一次
   检查安排在 15 分钟后；失败后按 5 分钟、15 分钟、30 分钟、1 小时、之后每 2 小时
-  退避；只剩夜间任务时等到下一个 23:00 窗口。五个每日例程都已经完成时扫描仍会跑，
-  新的北京日也不会清空台账。
+  退避；只剩夜间任务时仍按 15 分钟发现新活动，并在下一个 23:00 窗口（若更早）
+  醒来执行夜间任务。下次检查时间会夹在允许时段内，例如 23:25 的扫描安排到次日
+  00:05，而不是调度器不会执行的时间。五个每日例程都已经完成时扫描仍会跑，新的北京日
+  也不会清空台账。
 - 当北京日还没记录某个例程成功、且它的重试时间已过，这个例程就到期。启动时或任意
   一次 tick，晚起的进程都会立刻补做，而不是等下一个整点。
 - 失败后按 5 分钟、15 分钟、30 分钟、1 小时、之后每 2 小时重试，直到截止时间。新
@@ -1011,7 +1030,8 @@ curl -s -H 'Authorization: Bearer <token>' \
 
 唯一真实的上游时钟窗口是夜间专属成长任务 `black_cat`：只在 23:00–08:00（北京
 时间）计数。成长例程白天照常处理普通任务；如果窗口关闭时只剩夜间任务，就报告为
-`deferred`，账号在当天 23:00 的窗口重新到期（23:00–23:30 是当天最后一次机会）。
+`deferred`，扫描器仍每 15 分钟寻找新的白天活动，并在下一个 23:00 窗口尝试夜间任务
+（23:00–23:30 是当天最后一次机会）。
 如果成长任务有未领取或未完成的工作，就报告为 `failed` 并按正常退避重试。
 deferred 不算失败。官方的
 [WorkBuddy 夜猫子计划页面](https://cloud.tencent.com/act/pro/workbuddy) 把时段写成
@@ -1087,20 +1107,25 @@ deferred 不算失败。官方的
 处理方式（`auto`、`desktop`、`manual`、`unknown`）、深链、有效期、锁定、最近一次
 扫描是否仍出现、首次/最近出现时间与领取时间。已领取记录即使活动从实时列表消失也
 保留为历史；一次性任务不会被领取第二次，删除本地状态也不能让上游重新发放。`scan`
-记录上次检查、下次检查、失败次数和最近错误。台账位于账号内部 `welfare` 块中，
-跨北京日保留。
+记录上次检查、下次检查、失败次数和最近错误。已领取任务在台账和面板中都是终态：
+滞后扫描仍报领取前状态时，不会把 claimed 状态或进度改回去。过期和缺席也会压过
+“需手动/已锁定”的展示，退场任务不会留在活跃计数里。台账位于账号内部 `welfare`
+块中，跨北京日保留；五个每日 `done`/`attempts` 字段不再写入成长任务。
 
 扫描器在启动时以及北京时间 00:05–23:30 每 15 分钟运行一次，独立于五个每日例程。
 `POST /admin/welfare` 带 `routine=growth`（活动任务卡的“检查任务”按钮）会立即触发
 同一次扫描；不带 routine 的默认请求为了 API 兼容仍会跑六个例程，而面板的每日福利
 对话框只发送五个每日例程。活动任务卡显示每个账号的待处理、需手动、已领取、已过期
 和已下架任务，含奖励、截止时间与实时操作说明；`GET /admin/accounts` 携带同样数据。
-最新扫描没返回的任务会标成已下架，但仍保留为历史。
+最新扫描没返回的任务会标成已下架，但仍保留为历史。任务列表解析要求成功信封和
+`data.tasks` 数组：应用层错误或畸形应答会退避，而不是装成空列表；合法空列表则是
+成功扫描并下架缺失活动。面板的“检查任务”按钮显示自己的进度指示，共享忙碌状态只
+禁用按钮。
 
 想手动跑一轮——在每日调度之外，或者看看某个账号会拿到什么：
 
 ```bash
-# 所有开了任务的国内账号，领取
+# 所有开了任务且有个人福利的国内账号，领取
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{}' \
   http://127.0.0.1:8788/admin/welfare
@@ -1303,7 +1328,7 @@ SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 | 重启后 `PATCH /admin/pool` 的切换没了 | 面板状态文件写不进去，或那次 PATCH 没成功 | 看日志；`PATCH /admin/pool` 会保存到 `accounts/panel/settings.json` |
 | 改了 `WB_MODELS`/`WB_POOL_MODE`/`WB_WELFARE_ENABLED` 没生效 | 面板保存过的值盖过环境变量/配置种子 | 在面板里改，或者删除 `accounts/panel/settings.json` 里对应的块 |
 | 撤销最后一个托管 Key 后 API 仍然拒绝 | 按设计，撤销所有托管 Key 会让 API 保持关闭 | 创建新 Key，或加一个静态 `WB_API_KEYS` Key |
-| `/admin/welfare` 返回 `"deferred":["growth"]` | 只剩夜间任务，而北京时间 23:00–08:00 窗口已关闭 | 等当天 23:00 窗口或下一个 00:05 扫描；这不是失败 |
+| `/admin/welfare` 返回 `"deferred":["growth"]` | 只剩夜间任务，而北京时间 23:00–08:00 窗口已关闭 | 发现扫描仍每 15 分钟运行，夜间任务在下一个 23:00 窗口执行；这不是失败 |
 | 某个福利例程到当天结束仍未成功 | 重试到了内部 23:30（北京时间）截止点 | 下一个北京日会重置进度；手动运行仍可立即尝试 |
 | 改密码时 `401` 带 `the current password is wrong` | 当前密码字段不对 | 发当前真正能登录的那个密码 |
 | `400` 带 `invalid JSON body` | 请求体不是合法 JSON | 检查请求体；错误里写了解析失败的位置 |

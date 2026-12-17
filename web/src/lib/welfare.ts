@@ -25,7 +25,7 @@ export interface RoutineStatus {
   dueNow?: boolean;
 }
 
-/** Splits one account's progress into the six fixed routines. */
+/** Splits one account's progress into the five daily routines. */
 export function routineStatuses(
   progress: WelfareProgress | null | undefined,
   today: string,

@@ -29,9 +29,12 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
 }
 
 describe("activity task helpers", () => {
-  test("the upstream claimed status wins over every other state", () => {
+  test("a claimed task wins over every other state", () => {
     expect(taskViewStatus(task({ status: "claimed", claimedAt: NOW }), NOW)).toBe("claimed");
-    expect(taskViewStatus(task({ claimedAt: NOW - 10, present: false }), NOW)).toBe("retired");
+    expect(taskViewStatus(task({ claimedAt: NOW - 10, present: false }), NOW)).toBe("claimed");
+    expect(taskViewStatus(task({ status: "claimed", present: false, locked: true }), NOW)).toBe(
+      "claimed",
+    );
   });
 
   test("manual, desktop, unknown, expired and retired states are distinct", () => {
@@ -41,6 +44,25 @@ describe("activity task helpers", () => {
     expect(taskViewStatus(task({ validEnd: NOW - 1 }), NOW)).toBe("expired");
     expect(taskViewStatus(task({ present: false }), NOW)).toBe("retired");
     expect(taskViewStatus(task({ locked: true }), NOW)).toBe("locked");
+  });
+
+  test("expiry, retirement and locks win over manual and unknown dispositions", () => {
+    expect(taskViewStatus(task({ disposition: "manual", validEnd: NOW - 1 }), NOW)).toBe("expired");
+    expect(taskViewStatus(task({ disposition: "unknown", present: false }), NOW)).toBe("retired");
+    expect(taskViewStatus(task({ disposition: "manual", present: false }), NOW)).toBe("retired");
+    expect(
+      taskViewStatus(task({ disposition: "desktop", present: false, locked: true }), NOW),
+    ).toBe("retired");
+    expect(taskViewStatus(task({ disposition: "manual", locked: true }), NOW)).toBe("locked");
+  });
+
+  test("expired and retired manual work is not counted as active", () => {
+    const entries = [
+      task({ code: "expired-manual", disposition: "manual", validEnd: NOW - 1 }),
+      task({ code: "retired-unknown", disposition: "unknown", present: false }),
+      task({ code: "ready", status: "completed", progress: 1 }),
+    ];
+    expect(taskCounts(entries, NOW)).toEqual({ active: 1, manual: 0, claimed: 0 });
   });
 
   test("completed and ready tasks sort before history", () => {

@@ -1214,6 +1214,48 @@ async fn the_welfare_route_reports_an_unknown_account() {
 }
 
 #[tokio::test]
+async fn the_welfare_route_skips_accounts_without_personal_welfare() {
+    let dir =
+        std::env::temp_dir().join(format!("wb2api-welfare-enterprise-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(
+        dir.join("enterprise-1.json"),
+        r#"{"uid":"enterprise-1","nickname":"enterprise","realm":"cn",
+            "product":"workbuddy","accessToken":"tok","enterpriseId":"ent-1"}"#,
+    )
+    .unwrap_or_else(|e| panic!("write: {e}"));
+    let app = router(AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ));
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"data\":[]"), "{body}");
+    assert!(body.contains("personal welfare"), "{body}");
+
+    let (status, body) = get(app, "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["data"][0]["personalWelfare"], false);
+    assert_eq!(parsed["data"][0]["tasksEnabled"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_login_start_reports_an_unreachable_upstream() {
     let (status, body) = send(
         admin_app("login"),
@@ -3089,6 +3131,7 @@ async fn accounts_expose_read_only_welfare_progress() {
     assert_eq!(row["tasks"]["entries"][0]["code"], "first_buddy");
     assert_eq!(row["tasks"]["entries"][0]["claimedAt"], 1_766_000_100i64);
     assert_eq!(row["tasks"]["scan"]["nextAt"], 1_766_000_900i64);
+    assert_eq!(row["personalWelfare"], true);
     assert!(!body.contains("accessToken"), "{body}");
     assert!(!body.contains("refreshToken"), "{body}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -3109,4 +3152,5 @@ async fn accounts_without_progress_still_carry_an_empty_welfare_block() {
     assert_eq!(row["welfare"]["done"], serde_json::json!([]));
     assert_eq!(row["welfare"]["attempts"], serde_json::json!({}));
     assert_eq!(row["tasks"]["entries"], serde_json::json!([]));
+    assert_eq!(row["personalWelfare"], true);
 }

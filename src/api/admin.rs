@@ -79,7 +79,8 @@ const PRIORITY_MAX: i32 = 100;
 /// The body of `POST /admin/welfare`.
 #[derive(Debug, Default, Deserialize)]
 pub struct WelfareRequest {
-    /// Only this account; defaults to every task-enabled China account.
+    /// Only this account; defaults to every task-enabled China account with
+    /// personal welfare.
     pub uid: Option<String>,
     /// Whether to claim the rewards; defaults to `true`.
     pub claim: Option<bool>,
@@ -533,11 +534,11 @@ pub async fn login_cancel(
 
 /// `POST /admin/welfare`: run one cycle now, outside the daily schedule.
 ///
-/// With no `uid` this walks every task-enabled China account, staggered, exactly
-/// as the background scheduler does — including the part where each routine
-/// swallows its own errors. `routine` narrows the cycle to the named routines,
-/// which is how an operator re-runs the check-in alone after a partial failure
-/// instead of the whole sequence.
+/// With no `uid` this walks every task-enabled China account with personal
+/// welfare, staggered, exactly as the background scheduler does — including the
+/// part where each routine swallows its own errors. `routine` narrows the cycle
+/// to the named routines, which is how an operator re-runs the check-in alone
+/// after a partial failure instead of the whole sequence.
 pub async fn welfare(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -550,6 +551,10 @@ pub async fn welfare(
         Ok(plan) => plan,
         Err(err) => return bad_request(err.to_string()),
     };
+    // Serialise with the scheduler before reading the target snapshots. Taking
+    // the account list first would let a run that queued behind another cycle
+    // merge its older task ledger back over a claim or scan just recorded.
+    let _cycle = crate::welfare::RUN_LOCK.lock().await;
     if let Some(wait) = state.pool.restriction_hold_remaining() {
         let seconds = wait.as_secs().max(1);
         let mut response = (
@@ -577,18 +582,17 @@ pub async fn welfare(
         None => list(&state.pool)
             .unwrap_or_default()
             .into_iter()
-            .filter(|account| account.realm_enum() == Realm::Cn && account.tasks_enabled)
+            .filter(|account| account.has_personal_welfare() && account.tasks_enabled)
             .collect(),
     };
     if targets.is_empty() {
         return Json(serde_json::json!({
             "data": [],
-            "note": "no task-enabled China accounts — start a login first",
+            "note": "no task-enabled China account with personal welfare — add or sign in one first",
         }))
         .into_response();
     }
 
-    let _cycle = crate::welfare::RUN_LOCK.lock().await;
     let mut results = Vec::with_capacity(targets.len());
     for (index, account) in targets.into_iter().enumerate() {
         if index > 0 {
@@ -1086,6 +1090,7 @@ fn summary(account: &Account) -> serde_json::Value {
         "product": account.product,
         "enabled": account.enabled,
         "tasksEnabled": account.tasks_enabled,
+        "personalWelfare": account.has_personal_welfare(),
         "priority": account.priority,
         "ready": account.is_ready(),
         "state": if account.is_ready() {

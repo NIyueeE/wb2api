@@ -59,6 +59,7 @@ export interface AccountSummary {
   product: string;
   enabled: boolean;
   tasksEnabled: boolean;
+  personalWelfare: boolean;
   priority: number;
   ready: boolean;
   state: string;

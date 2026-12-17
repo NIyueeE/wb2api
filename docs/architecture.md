@@ -179,18 +179,23 @@ campaigns, so their scanner has its own state and the account keeps a persistent
 `taskLedger` inside `welfare`: seen tasks, current upstream state, validity,
 presence in the latest list, first/last seen and claim time, plus the last/next
 scan. The scanner runs at startup and every 15 minutes inside the attempt
-window; a success schedules the next check, a failure backs off, and a night-only
-deferral waits for 23:00. Claimed one-time tasks are terminal and remain as
-history; a new Beijing day clears only the five daily routines. The panel's
-Activity tasks card and `GET /admin/accounts` read this ledger, and
+window; a success schedules the next check, a failure backs off, and a
+night-only deferral keeps the 15-minute discovery cadence while waking at the
+next 23:00 opening when that comes sooner. Persisted next-scan times are clamped
+to the attempt window. Claimed one-time tasks are terminal and remain as
+history; a stale scan cannot regress their claimed status or progress. A new
+Beijing day clears only the five daily routines; growth is not written into
+their `done`/`attempts` state. The panel's Activity tasks card and
+`GET /admin/accounts` read this ledger, and
 `POST /admin/welfare {"routine":"growth"}` triggers the same scan immediately.
 
 The one real upstream clock constraint is the night window (23:00–08:00 Beijing)
 for `black_cat`. Growth runs for ordinary tasks during the day; when only a
 night-only task remains outside that window, the routine is reported as deferred
-and the account is due again at the next 23:00 opening. A growth routine that
-leaves tasks unclaimed or unfinished is reported as failed and retried like any
-other routine. Deferred work is not a failure: `/admin/welfare` reports
+while discovery continues every 15 minutes, and the night task is attempted at
+the next 23:00 opening. A growth routine that leaves tasks unclaimed or
+unfinished is reported as failed and retried like any other routine. Deferred
+work is not a failure: `/admin/welfare` reports
 `completed`, `deferred` and `failed` routine names separately. Growth campaigns
 come from the live task list; a task that is locked or past its `valid_end` is
 skipped as done, while one before `valid_start` is retried, and unknown codes
@@ -554,10 +559,13 @@ git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
 `enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and
-an old file without it follows `enabled`. The optional internal `welfare` block
-records the current Beijing day, completed routines and retry attempts plus the
-persistent `taskLedger` of growth-task history and scanner state; a file without
-it starts with empty progress and the upstream state fills the gap. `priority` is clamped to ±100 and is
+an old file without it follows `enabled`. Only China accounts with the personal
+(non-enterprise, non-static-key) welfare system are eligible; the admin listing
+reports that as `personalWelfare`. The optional internal `welfare` block records
+the current Beijing day, the five daily routines' completed state and retry
+attempts plus the persistent `taskLedger` of growth-task history and scanner
+state; a file without it starts with empty progress and the upstream state fills
+the gap. `priority` is clamped to ±100 and is
 the primary order in manual mode; in auto mode it only breaks ties within the
 same credit urgency, and in both modes an existing conversation keeps its warm
 binding while usable.
