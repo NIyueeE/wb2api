@@ -3,7 +3,7 @@
 > A Rust gateway that turns workbuddy.cn accounts into OpenAI- and
 > Claude-compatible API endpoints, with automated daily welfare claiming.
 
-[![CI](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml)
+[![CI](https://github.com/NIyueeE/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/wb2api/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh.md)
@@ -108,7 +108,7 @@ What the crate does:
 ## Quick start
 
 ```bash
-git clone https://github.com/ardeyouxipianyi/wb2api.git
+git clone https://github.com/NIyueeE/wb2api.git
 cd wb2api
 
 # one-time setup per clone: activate hooks + install Rust tools and pinned Bun
@@ -120,10 +120,14 @@ cargo run -- serve
 # run the full local check chain (pre-commit + pre-push) any time
 just check
 
-# optional: build and smoke-test the GHCR image locally
+# optional: build and smoke-test the container image locally
 # (Linux; needs musl-tools and docker or podman)
 just image
 ```
+
+For production, [Deployment](docs/deploy.md) covers Podman Quadlet, Compose and
+standalone-binary deployments; both container manifests pull the published GHCR
+image directly.
 
 `serve` is the only command. The gateway is a long-running service, so signing
 an account in, listing the pool, refreshing a token and running a welfare cycle
@@ -165,6 +169,7 @@ workflow.
 |----------|---------|
 | [docs/architecture.md](docs/architecture.md) | module layout, request flow, extension points, configuration |
 | [docs/usage.md](docs/usage.md) | the operator path: accounts, models, endpoints, troubleshooting |
+| [docs/deploy.md](docs/deploy.md) | deployment: Podman Quadlet, Compose, standalone binary |
 | [docs/panel.md](docs/panel.md) | embedded control panel: screens, API contract, build and development |
 | [docs/using-this-template.md](docs/using-this-template.md) | where this project came from, and how to derive further |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |

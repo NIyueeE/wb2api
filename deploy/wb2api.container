@@ -1,0 +1,28 @@
+# /etc/containers/systemd/wb2api.container
+# System-level Podman Quadlet. Install to /etc/containers/systemd/, run
+# `systemctl daemon-reload`, then `systemctl start wb2api.service`.
+# The image is pulled directly from GHCR; pin a vX.Y.Z tag for production.
+[Unit]
+Description=wb2api WorkBuddy gateway
+Documentation=https://github.com/NIyueeE/wb2api/blob/main/docs/deploy.md
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/niyueee/wb2api:latest
+ContainerName=wb2api
+PublishPort=127.0.0.1:8788:8788
+Environment=WB_HOST=0.0.0.0
+Environment=WB_PORT=8788
+Environment=WB_ACCOUNTS_DIR=/accounts
+Exec=serve
+Volume=/var/lib/wb2api/accounts:/accounts:Z
+
+[Service]
+Restart=on-failure
+RestartSec=2
+
+# Quadlet applies this Install section during generator reload; the service
+# starts at boot without `systemctl enable`.
+[Install]
+WantedBy=multi-user.target

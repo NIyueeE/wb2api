@@ -1360,27 +1360,19 @@ The model ids are the upstream's own, so read them from `/v1/models` rather than
 assuming a vendor's naming. The Anthropic SDK sends its key as `x-api-key`, which
 the gateway accepts alongside the bearer form.
 
-## Running it in a container
+## Deploying the gateway
 
-```bash
-podman run -d --rm -p 8788:8788 \
-  -e WB_HOST=0.0.0.0 \
-  -e WB_API_KEYS=key-one \
-  -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+Three production deployment paths are supported: Podman Quadlet, Compose, and
+the standalone release binary with a systemd user unit. Both container
+definitions under `deploy/` pull the published GHCR image directly:
+`ghcr.io/niyueee/wb2api:latest` (pin a `vX.Y.Z` tag for production). The image
+contains only the static binary and embedded panel, so it needs no Bun, Node or
+static directory at runtime.
 
-The admin password is minted on the first start inside the container, so read it
-from the logs — `podman logs <container>` — before you need it. Mounting the
-accounts directory keeps the password, panel settings and managed keys across
-restarts; a fresh container with no volume mints a new one.
-```
-
-Two details matter. `WB_HOST=0.0.0.0` is required for a published port to reach
-the process, because the default binds the container's own loopback. And a
-rootless engine maps the container's uid onto a subuid by default, which leaves
-a bind-mounted `accounts/` unwritable — the symptom is a `500` with
-`io error: Permission denied (os error 13)` after a chat that otherwise
-succeeded. Add `--userns=keep-id` to run as the host user, or copy the directory
-in instead of mounting it.
+See [Deployment](deploy.md) for copy-paste commands, persistent accounts
+directory permissions (container UID 1000), registry login and package
+visibility, health checks, and upgrade/backup notes. The default port is `8788`
+and the control panel is served at `/`.
 
 ## Verify with a real account
 

@@ -1176,24 +1176,16 @@ export ANTHROPIC_AUTH_TOKEN=key-one     # 或者 ANTHROPIC_API_KEY
 模型 id 是上游自己的，所以从 `/v1/models` 读，别照着某家的命名猜。Anthropic
 SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 
-## 在容器里跑
+## 部署网关
 
-```bash
-podman run -d --rm -p 8788:8788 \
-  -e WB_HOST=0.0.0.0 \
-  -e WB_API_KEYS=key-one \
-  -v ./accounts:/accounts:Z localhost/wb2api:dev serve --accounts-dir /accounts
+支持三种生产部署方式：Podman Quadlet、Compose，以及发布二进制配合 systemd 用户
+单元。`deploy/` 下的两个容器定义都直接从 GHCR 拉取已发布镜像：
+`ghcr.io/niyueee/wb2api:latest`（生产请固定 `vX.Y.Z` tag）。镜像里只有静态二进制
+和内嵌面板，运行时不需要 Bun、Node 或静态目录。
 
-管理密码是在容器里第一次启动时生成的，所以要用它之前先从日志里读——
-`podman logs <container>`。挂上 accounts 目录能让密码、面板设置与托管 Key 跨重启
-存活；一个没有卷的新容器会生成一个新的。
-```
-
-两个细节要紧。`WB_HOST=0.0.0.0` 是发布端口能连上进程的前提，因为默认绑的是容器
-自己的回环。另外 rootless 引擎默认把容器里的 uid 映射到某个 subuid，挂进来的
-`accounts/` 因此不可写——现象是聊天明明成功了，却回一个 `500` 带
-`io error: Permission denied (os error 13)`。加 `--userns=keep-id` 以宿主机用户
-身份运行，或者干脆把目录拷进去而不是挂载。
+完整命令、accounts 持久目录权限（容器 UID 1000）、镜像仓库登录和包可见性、健康
+检查以及升级/备份说明见[部署](deploy.zh.md)。默认端口是 `8788`，控制面板挂在
+`/`。
 
 ## 用真实账号验证
 

@@ -388,6 +388,31 @@ for page in docs/structure.md docs/structure.zh.md; do
   expect "Biome config listed ($page)" "$page" 'web/biome.json'
 done
 
+# 18) deployment manifests: three supported paths, container files pull GHCR.
+for manifest in deploy/wb2api.container deploy/compose.yaml deploy/wb2api.service; do
+  if [ -f "$manifest" ]; then
+    echo "  ok    $manifest is present"
+  else
+    fail "$manifest is missing"
+  fi
+done
+expect "Quadlet pulls the GHCR image" deploy/wb2api.container 'Image=ghcr.io/niyueee/wb2api:'
+expect "Quadlet runs serve" deploy/wb2api.container 'Exec=serve'
+expect "Compose pulls the GHCR image" deploy/compose.yaml 'image: ghcr.io/niyueee/wb2api:'
+if grep -Eq '^[[:space:]]*build:' deploy/compose.yaml; then
+  fail "deploy/compose.yaml builds locally instead of pulling the GHCR image"
+fi
+expect "binary unit runs wb2api serve" deploy/wb2api.service 'wb2api serve'
+for page in docs/deploy.md docs/deploy.zh.md; do
+  expect "Quadlet documented ($page)" "$page" 'Quadlet'
+  expect "Compose manifest documented ($page)" "$page" 'compose.yaml'
+  expect "standalone binary unit documented ($page)" "$page" 'wb2api.service'
+  expect "GHCR image documented ($page)" "$page" 'ghcr.io/niyueee/wb2api'
+done
+for page in docs/structure.md docs/structure.zh.md; do
+  expect "deployment manifests listed ($page)" "$page" 'deploy/'
+done
+
 # soft notice: placeholders are expected in the template repo itself
 if grep -qF '{{' README.md README.zh.md; then
   echo "  note: {{...}} placeholders still present (normal for this template repo)"

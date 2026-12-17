@@ -1,0 +1,17 @@
+# User systemd unit for a standalone release binary.
+# Install at ~/.config/systemd/user/wb2api.service; see docs/deploy.md.
+[Unit]
+Description=wb2api WorkBuddy gateway
+Documentation=https://github.com/NIyueeE/wb2api/blob/main/docs/deploy.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wb2api serve --accounts-dir %h/.local/share/wb2api/accounts
+EnvironmentFile=-%h/.config/wb2api/wb2api.env
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

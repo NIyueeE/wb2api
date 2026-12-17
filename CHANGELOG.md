@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Three deployment paths: Podman Quadlet, Compose and standalone binary.**
+  `deploy/wb2api.container` and `deploy/compose.yaml` pull the published image
+  directly from GHCR (`ghcr.io/niyueee/wb2api:latest`; no local build), and
+  `deploy/wb2api.service` runs the release binary as a user systemd service.
+  New `docs/deploy.md` / `docs/deploy.zh.md` cover registry visibility/login,
+  the UID 1000 accounts-directory permissions, ports and first-start password,
+  health checks, upgrades and backups, with copy-paste commands and release
+  archive/checksum names. Usage, release, structure, template-derivation and
+  README pages link to it. Documentation and metadata URLs now use the
+  canonical `NIyueeE/wb2api` repository.
 - **Embedded bilingual control panel at `/`.** A single-screen console built
   with Bun, Vite, React, TypeScript and Tailwind is compiled into the binary
   and served by the gateway on the same origin. It signs in with the admin

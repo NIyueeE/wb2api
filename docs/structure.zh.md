@@ -82,6 +82,9 @@
 | `LICENSE` | MIT |
 | `Containerfile` | scratch 镜像；`BIN` 构建参数来自 `just image` |
 | `.dockerignore` | 镜像构建上下文：只有二进制与 `Containerfile` |
+| `deploy/wb2api.container` | 系统级 Podman Quadlet；从 GHCR 拉取 `ghcr.io/niyueee/wb2api:latest` |
+| `deploy/compose.yaml` | Compose 服务；从 GHCR 拉取 `ghcr.io/niyueee/wb2api:latest` 并挂载 `./accounts` |
+| `deploy/wb2api.service` | 直接运行发布二进制时使用的用户 systemd 单元 |
 | `tests/check-docs.sh` | 自测：镜像坏掉必须失败 |
 | `.editorconfig` | 跨编辑器格式化基础 |
 | `.agents/skills/` | 项目级 skill 根：每个 `<name>/SKILL.md`（或 `<name>.md`）会被本仓库的会话发现；`.gitkeep` 让空目录被跟踪 |

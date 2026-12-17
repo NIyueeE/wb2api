@@ -1,0 +1,18 @@
+# Docker Compose (or rootful Podman Compose) deployment.
+# The image is pulled directly from GHCR; pin a vX.Y.Z tag for production.
+# The container runs as UID/GID 1000, so the bind-mounted accounts directory
+# must be writable by that ID (see docs/deploy.md).
+services:
+  wb2api:
+    image: ghcr.io/niyueee/wb2api:latest
+    container_name: wb2api
+    restart: unless-stopped
+    command: ["serve"]
+    environment:
+      WB_HOST: "0.0.0.0"
+      WB_PORT: "8788"
+      WB_ACCOUNTS_DIR: "/accounts"
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - ./accounts:/accounts

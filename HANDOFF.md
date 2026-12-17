@@ -61,6 +61,19 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **Deployment is documented and packaged for three paths (2026-12-17).**
+  `deploy/wb2api.container` is a system-level Podman Quadlet and
+  `deploy/compose.yaml` a Compose service; both pull
+  `ghcr.io/niyueee/wb2api:latest` directly from GHCR with no build step.
+  `deploy/wb2api.service` is a user systemd unit for the standalone release
+  binary. `docs/deploy.md` / `docs/deploy.zh.md` cover registry access and
+  package visibility, the UID 1000 accounts-directory rules, port 8788 and
+  `WB_HOST=0.0.0.0` for containers, first-start password, health checks,
+  release archive/checksum names, updates and backups. `docs/usage.md` points
+  to it instead of the old local-image `podman run` example; README, release,
+  structure, template-derivation docs and CHANGELOG are synced, and the
+  docs gate asserts the manifests pull GHCR. README/Cargo metadata URLs were
+  corrected to the canonical `NIyueeE/wb2api` repository.
 - **Account priority is now a draggable block order (2026-12-17).** The
   numeric per-account priority editor is gone. Accounts are sorted by priority
   (highest first, ties stable) and each row has a drag handle; dropping a row
@@ -1141,3 +1154,30 @@ upstream:
   401 under `env -i` with no Bun; `just image` built and smoke-tested
   `wb2api:dev` as `wb2api 0.1.0`. `githooks/check-docs`, its self-test,
   `actionlint` and `shellcheck` passed. No backend API contract changed.
+
+## Verification record (2026-12-17 deployment docs and manifests)
+
+- **Three deployment paths are documented and packaged.** Added
+  `deploy/wb2api.container` (system Podman Quadlet), `deploy/compose.yaml`
+  (Compose) and `deploy/wb2api.service` (user systemd unit for the standalone
+  binary), with bilingual `docs/deploy.md` / `docs/deploy.zh.md`. Both
+  container manifests pull `ghcr.io/niyueee/wb2api:latest` directly from GHCR
+  and have no `build:` step; the image path matches the release workflow's
+  lowercased `GITHUB_REPOSITORY`.
+- **The deployment guide covers the operational details:** registry auth and
+  package visibility, no artifacts before the first `v*` release, UID 1000
+  accounts-directory permissions, ports and `WB_HOST=0.0.0.0`, first-start
+  password and health check, release archive/checksum names, updates, backups,
+  and rootless/Compose caveats. README, usage, release and structure docs link
+  to it; README/Cargo repository URLs were corrected to `NIyueeE/wb2api`.
+- **Manifest validation and gates.** `/usr/libexec/podman/quadlet -dryrun -user`
+  parsed `deploy/wb2api.container` into `wb2api.service` and showed
+  `Image=ghcr.io/niyueee/wb2api:latest`, `Exec=serve`,
+  `PublishPort=127.0.0.1:8788:8788` and the accounts volume. Bun's YAML parser
+  parsed `deploy/compose.yaml` as a valid service with the GHCR image and no
+  build key. `systemd-analyze verify deploy/wb2api.service` was clean except
+  for the absent local `~/.local/bin/wb2api` executable. `githooks/check-docs`
+  (including the new deployment assertions), `just fmt` and `just verify`
+  passed: 477 unit + 108 router + 5 CLI and 24 frontend tests. The image could
+  not be pulled from GHCR while no release tag exists; the manifests are ready
+  for the first published release.

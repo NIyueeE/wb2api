@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A Rust gateway that turns workbuddy.cn accounts into OpenAI- and Claude-compatible API endpoints, with automated daily welfare claiming."
 license = "MIT"
-repository = "https://github.com/ardeyouxipianyi/wb2api"
+repository = "https://github.com/NIyueeE/wb2api"
 
 [dependencies]
 axum = "0.8"

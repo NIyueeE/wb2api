@@ -15,3 +15,6 @@
 # Frontend build output and dependencies (built by build.rs; never committed).
 /web/node_modules/
 /web/dist/
+
+# Compose runtime data when running deploy/compose.yaml from the checkout.
+/deploy/accounts/

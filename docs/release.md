@@ -65,6 +65,9 @@ before a release.
 The image is pushed to `ghcr.io/<owner>/<repo>` with the release tag and, for
 stable releases only, `latest`. A pre-release tag (`vX.Y.Z-rc.N`) is marked as
 a GitHub prerelease and does not move `latest`, matching the release itself.
+The [`deploy/`](../deploy) directory carries ready-to-use Quadlet and Compose
+files that pull this image directly from GHCR, plus a systemd unit for the
+standalone binary; see [Deployment](deploy.md).
 The OCI `org.opencontainers.image.source` label links the package to the
 repository.
 

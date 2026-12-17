@@ -83,6 +83,9 @@
 | `LICENSE` | MIT |
 | `Containerfile` | scratch image; the `BIN` build arg comes from `just image` |
 | `.dockerignore` | image build context: only the binary and `Containerfile` |
+| `deploy/wb2api.container` | system-level Podman Quadlet; pulls `ghcr.io/niyueee/wb2api:latest` from GHCR |
+| `deploy/compose.yaml` | Compose service; pulls `ghcr.io/niyueee/wb2api:latest` from GHCR and mounts `./accounts` |
+| `deploy/wb2api.service` | user systemd unit for the standalone release binary |
 | `tests/check-docs.sh` | self-test: a broken docs mirror must fail |
 | `.editorconfig` | cross-editor formatting basics |
 | `.agents/skills/` | project-level skill root: each `<name>/SKILL.md` (or `<name>.md`) is discovered for sessions in this repo; `.gitkeep` keeps the empty directory tracked |

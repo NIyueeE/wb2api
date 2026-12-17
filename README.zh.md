@@ -3,7 +3,7 @@
 > 一个把 workbuddy.cn（国内版）账号包装成 OpenAI / Claude 兼容 API 端点的 Rust
 > 网关，附带每日福利自动领取。
 
-[![CI](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ardeyouxipianyi/wb2api/actions/workflows/ci.yml)
+[![CI](https://github.com/NIyueeE/wb2api/actions/workflows/ci.yml/badge.svg)](https://github.com/NIyueeE/wb2api/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
@@ -85,7 +85,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/ardeyouxipianyi/wb2api.git
+git clone https://github.com/NIyueeE/wb2api.git
 cd wb2api
 
 # 每个 clone 一次性 setup：激活 hooks + 安装 Rust 工具和固定版本 Bun
@@ -97,10 +97,13 @@ cargo run -- serve
 # 随时跑一遍完整的本地检查链（pre-commit + pre-push）
 just check
 
-# 可选：本地构建并冒烟测试 GHCR 镜像
+# 可选：本地构建并冒烟测试容器镜像
 # （Linux；需要 musl-tools 与 docker 或 podman）
 just image
 ```
+
+生产部署见[部署](docs/deploy.zh.md)：包含 Podman Quadlet、Compose 与直接运行
+二进制三种方式；两个容器部署文件都直接从 GHCR 拉取已发布镜像。
 
 `serve` 是唯一的命令。网关是常驻服务，所以登录账号、看池子、刷令牌和跑一轮
 福利都是它上面的 HTTP 路由，不是一次性命令。`--host` 与 `--port`（或
@@ -137,6 +140,7 @@ agent 的模型列表之间挑、每种路由家族一个可跑的例子，以�
 |------|------|
 | [docs/architecture.zh.md](docs/architecture.zh.md) | 模块布局、请求流转、扩展点、配置 |
 | [docs/usage.zh.md](docs/usage.zh.md) | 运维路径：账号、模型、端点、排查 |
+| [docs/deploy.zh.md](docs/deploy.zh.md) | 部署：Podman Quadlet、Compose、直接运行二进制 |
 | [docs/panel.zh.md](docs/panel.zh.md) | 嵌入控制台：界面、API 契约、构建与开发 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |

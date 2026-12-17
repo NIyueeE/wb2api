@@ -58,7 +58,9 @@ smoke test。[Containerfile](../Containerfile) 是镜像配方;构建上下文�
 
 镜像推送到 `ghcr.io/<owner>/<repo>`,带发布标签;只有稳定版发布才额外推
 `latest`。预发布标签(`vX.Y.Z-rc.N`)会标记为 GitHub prerelease,且不移动
-`latest`,与 release 本身一致。OCI `org.opencontainers.image.source` label
+`latest`,与 release 本身一致。[`deploy/`](../deploy) 目录提供从 GHCR 直接拉取
+该镜像的 Quadlet 与 Compose 文件，以及直接运行二进制的 systemd 单元；见
+[部署](deploy.zh.md)。OCI `org.opencontainers.image.source` label
 会把包链接到仓库。
 
 GHCR 包的可见性是仓库设置:首次推送会创建 private 包。如果模板要公开发布,
