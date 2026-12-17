@@ -30,8 +30,8 @@ archives and the scratch GHCR image still contain one binary and need no Bun,
 Node or static directory at runtime. Bun is a build prerequisite only.
 
 This repository is private, so its GitHub Release, assets, checksums, SBOM and
-attestations are visible only to users with repository access. The GHCR package
-stays private too; keep its visibility private for this repository.
+attestations are visible only to users with repository access. The GHCR image
+is public so container hosts can pull it without a GitHub login.
 
 ## Tag review
 
@@ -75,10 +75,10 @@ The OCI `org.opencontainers.image.source` label links the package to the
 repository.
 
 GHCR package visibility is a repository setting: the first push creates a
-private package. This repository keeps that package private. A derived template
-that wants a public image can change the package visibility in its settings.
-To add `linux/arm64`, build a second musl binary into `bin/arm64` and extend the
-recipe with buildx.
+private package. This repository makes the `wb2api` package public so container
+deployments can pull it anonymously; a derived image that should stay private
+can leave it private. To add `linux/arm64`, build a second musl binary into
+`bin/arm64` and extend the recipe with buildx.
 
 The image job runs after every release binary and before the draft release is
 published. If it fails, the GitHub Release stays a draft.

@@ -29,7 +29,7 @@ macOS arm64 与 x86_64、Windows x86_64。二进制名来自 `Cargo.toml`;releas
 Bun 只是构建期前置条件。
 
 这个仓库是私有的，所以 GitHub Release、发布产物、校验和、SBOM 与 attestation
-只对拥有仓库访问权限的用户可见。GHCR 包也保持私有；本仓库不要把它改成公开。
+只对拥有仓库访问权限的用户可见。GHCR 镜像公开，容器主机无需登录 GitHub 即可拉取。
 
 ## 标签审查
 
@@ -66,9 +66,10 @@ smoke test。[Containerfile](../Containerfile) 是镜像配方;构建上下文�
 [部署](deploy.zh.md)。OCI `org.opencontainers.image.source` label
 会把包链接到仓库。
 
-GHCR 包的可见性是仓库设置:首次推送会创建 private 包。本仓库保持该包为私有。
-派生模板如果需要公开镜像,可以在自己的包设置里修改可见性。要加 `linux/arm64`,
-把第二个 musl 二进制放进 `bin/arm64`,并用 buildx 扩展 recipe。
+GHCR 包的可见性是仓库设置:首次推送会创建 private 包。本仓库会把 `wb2api`
+包设为 public,供容器部署匿名拉取;派生镜像如果需要保持私有,可以维持 private。
+要加 `linux/arm64`,把第二个 musl 二进制放进 `bin/arm64`,并用 buildx 扩展
+recipe。
 
 镜像 job 在所有发布二进制之后、draft release 发布之前运行。它失败时,GitHub
 Release 会保持 draft。

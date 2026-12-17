@@ -85,8 +85,8 @@ What the crate does:
   plus panel-managed state (`accounts/panel/settings.json`); runtime state is
   JSON under `accounts/`. There is no database.
 - The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
-  `v0.1.0` (2026-12-17) is the first release. The repository, its release
-  assets and the GHCR package are private.
+  `v0.1.0` (2026-12-17) is the first release. The repository and its release
+  assets are private; the GHCR image is public for container deploys.
 
 ## Features
 

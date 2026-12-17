@@ -48,8 +48,8 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
-  `v0.1.0` (2026-12-17) is the first release. The repository, release assets
-  and the GHCR package are private.
+  `v0.1.0` (2026-12-17) is the first release. The repository and release assets
+  are private; the GHCR image is public for container deploys.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
   database. One process owns an accounts directory.
@@ -110,8 +110,9 @@ the scope was later extended for the planned control panel:
   only personal, task-enabled accounts and has a separate check spinner.
   Docs examples now show daily attempts and the `tasks` block.
 - **v0.1.0 is the first release (2026-12-17).** The release state is dated in
-  `CHANGELOG.md`; the repository, GitHub Release assets and GHCR package remain
-  private.
+  `CHANGELOG.md`; the repository and GitHub Release assets remain private, while
+  the GHCR image is public so container deployments can pull it without a
+  GitHub login.
 - **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
   Generic growth chat/expert/automation/desktop-chain events now use an
   explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the
