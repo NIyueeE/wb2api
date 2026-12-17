@@ -1,0 +1,108 @@
+import { useId } from "react";
+
+import type { Stats } from "../api/types";
+import { Spinner } from "../components/ui";
+import { useI18n } from "../i18n";
+import { formatNumber, formatUptime } from "../lib/format";
+import { chatTotals, tokenTotals, topModels } from "../lib/stats";
+
+export interface OverviewCardProps {
+  stats: Stats | null;
+  statsError: string | null;
+}
+
+export function OverviewCard({ stats, statsError }: OverviewCardProps) {
+  const { t, lang } = useI18n();
+  const titleId = useId();
+
+  const chat = stats ? chatTotals(stats) : null;
+  const tokens = stats ? tokenTotals(stats) : null;
+  const models = stats ? topModels(stats) : [];
+  const maxTokens = models.reduce((max, row) => Math.max(max, row.totalTokens), 1);
+
+  return (
+    <section className="card overview-card" aria-labelledby={titleId}>
+      <header className="card-head">
+        <div className="overview-heading">
+          <div className="title-line">
+            <h2 id={titleId}>{t("overview.title")}</h2>
+          </div>
+          <p className="section-note">{t("overview.subtitle")}</p>
+        </div>
+      </header>
+
+      {stats === null ? (
+        statsError ? (
+          <p className="section-note card-pad">{statsError}</p>
+        ) : (
+          <div className="card-pad loading-row">
+            <Spinner />
+            <span>{t("common.loading")}</span>
+          </div>
+        )
+      ) : (
+        <div className="overview-body">
+          <div className="stat-grid">
+            <div className="stat-cell" title={t("overview.chatHint")}>
+              <span className="stat-label">{t("overview.chatRequests")}</span>
+              <strong>{formatNumber(chat?.requests ?? 0, lang, 0)}</strong>
+            </div>
+            <div className="stat-cell" title={t("overview.chatHint")}>
+              <span className="stat-label">{t("overview.chatFailures")}</span>
+              <strong>{formatNumber(chat?.failures ?? 0, lang, 0)}</strong>
+            </div>
+            <div className="stat-cell">
+              <span className="stat-label">{t("overview.promptTokens")}</span>
+              <strong>{formatNumber(tokens?.promptTokens ?? 0, lang, 0)}</strong>
+            </div>
+            <div className="stat-cell">
+              <span className="stat-label">{t("overview.completionTokens")}</span>
+              <strong>{formatNumber(tokens?.completionTokens ?? 0, lang, 0)}</strong>
+            </div>
+            <div className="stat-cell" title={t("overview.inFlightHint")}>
+              <span className="stat-label">{t("diag.inFlight")}</span>
+              <strong>{formatNumber(stats.inFlight, lang, 0)}</strong>
+            </div>
+            <div className="stat-cell">
+              <span className="stat-label">{t("diag.uptime")}</span>
+              <strong>{formatUptime(stats.uptimeSecs, lang)}</strong>
+            </div>
+          </div>
+
+          <div className="overview-models">
+            <h3>{t("overview.models")}</h3>
+            {models.length === 0 ? (
+              <p className="section-note">{t("overview.noModels")}</p>
+            ) : (
+              <div className="overview-model-list">
+                {models.map((row) => (
+                  <div className="overview-model" key={row.model}>
+                    <div className="overview-model-head">
+                      <span className="overview-model-name mono" title={row.model}>
+                        {row.model}
+                      </span>
+                      <span className="overview-model-meta">
+                        {t("overview.modelUsage", {
+                          requests: formatNumber(row.requests, lang, 0),
+                          tokens: formatNumber(row.totalTokens, lang, 0),
+                        })}
+                      </span>
+                    </div>
+                    <div className="progress-track" aria-hidden="true">
+                      <span
+                        className="progress-fill"
+                        style={{
+                          width: `${Math.max(3, Math.round((row.totalTokens / maxTokens) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

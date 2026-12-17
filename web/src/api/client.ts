@@ -15,6 +15,7 @@ import type {
   PasswordChangeResponse,
   PendingLoginsResponse,
   QuotasResponse,
+  RefreshAccountResponse,
   RefreshAccountsResponse,
   SessionStartResponse,
   SessionStatusResponse,
@@ -27,29 +28,48 @@ import type {
 const SESSION_KEY = "wb2api.session";
 
 let tokenCache: string | null = null;
-let tokenLoaded = false;
 let sessionExpiredHandler: (() => void) | null = null;
 
-/** The session token: in memory, mirrored to sessionStorage for a reload. */
-export function sessionToken(): string | null {
-  if (!tokenLoaded) {
-    tokenLoaded = true;
-    try {
-      tokenCache = sessionStorage.getItem(SESSION_KEY);
-    } catch {
-      tokenCache = null;
+/** Reads the token from the chosen browser store. */
+function readSessionToken(): string | null {
+  try {
+    const tab = sessionStorage.getItem(SESSION_KEY);
+    if (tab) {
+      return tab;
     }
+  } catch {
+    // Storage can be disabled; try the remembered store below.
+  }
+  try {
+    return localStorage.getItem(SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** The session token: in memory, mirrored to the browser's chosen store. */
+export function sessionToken(): string | null {
+  if (tokenCache === null) {
+    tokenCache = readSessionToken();
   }
   return tokenCache;
 }
 
-export function setSessionToken(token: string | null): void {
+/**
+ * Keeps a session token for this tab, or in localStorage when the operator
+ * chose to remember this browser. A null token always clears both stores.
+ */
+export function setSessionToken(token: string | null, remember = false): void {
   tokenCache = token;
-  tokenLoaded = true;
   try {
     if (token === null) {
       sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(SESSION_KEY);
+    } else if (remember) {
+      sessionStorage.removeItem(SESSION_KEY);
+      localStorage.setItem(SESSION_KEY, token);
     } else {
+      localStorage.removeItem(SESSION_KEY);
       sessionStorage.setItem(SESSION_KEY, token);
     }
   } catch {
@@ -233,8 +253,8 @@ export const api = {
       body: payload,
     });
   },
-  refreshAccount(uid: string): Promise<unknown> {
-    return request<unknown>(`/admin/accounts/${encodeURIComponent(uid)}/refresh`, {
+  refreshAccount(uid: string): Promise<RefreshAccountResponse> {
+    return request<RefreshAccountResponse>(`/admin/accounts/${encodeURIComponent(uid)}/refresh`, {
       method: "POST",
     });
   },
@@ -264,8 +284,8 @@ export const api = {
   credits(signal?: AbortSignal): Promise<CreditsSummary> {
     return request<CreditsSummary>("/admin/credits", { signal });
   },
-  refreshCredits(): Promise<unknown> {
-    return request<unknown>("/admin/credits", { method: "POST" });
+  refreshCredits(): Promise<CreditsSummary> {
+    return request<CreditsSummary>("/admin/credits", { method: "POST" });
   },
   creditDetail(uid: string, refresh = false, signal?: AbortSignal): Promise<CreditsDetail> {
     return request<CreditsDetail>(

@@ -3,8 +3,8 @@ import { AlertTriangle } from "lucide-react";
 import type { LogLine, Stats } from "../api/types";
 import { AccountsCard, type AccountsCardProps } from "../features/AccountsCard";
 import { KeysCard, type KeysCardProps } from "../features/KeysCard";
+import { OverviewCard } from "../features/OverviewCard";
 import { SettingsCard, type SettingsCardProps } from "../features/SettingsCard";
-import { TaskCenterCard, type TaskCenterCardProps } from "../features/TaskCenterCard";
 import { useI18n } from "../i18n";
 import { StatusBar } from "./StatusBar";
 import { TopBar } from "./TopBar";
@@ -13,10 +13,10 @@ export interface ConsoleProps {
   version: string | null;
   apiOpen: boolean | null;
   accounts: AccountsCardProps;
-  taskCenter: TaskCenterCardProps;
   keys: KeysCardProps;
   settings: SettingsCardProps;
   stats: Stats | null;
+  statsError: string | null;
   throttleCount: number;
   latestLog: LogLine | null;
   onChangePassword: () => void;
@@ -30,10 +30,10 @@ export function Console({
   version,
   apiOpen,
   accounts,
-  taskCenter,
   keys,
   settings,
   stats,
+  statsError,
   throttleCount,
   latestLog,
   onChangePassword,
@@ -66,11 +66,11 @@ export function Console({
       <main className="workspace">
         <div className="workspace-col workspace-main">
           <AccountsCard {...accounts} />
-          <TaskCenterCard {...taskCenter} />
         </div>
         <div className="workspace-col workspace-side">
           <KeysCard {...keys} />
           <SettingsCard {...settings} />
+          <OverviewCard stats={stats} statsError={statsError} />
         </div>
       </main>
       <StatusBar

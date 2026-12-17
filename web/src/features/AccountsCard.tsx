@@ -49,7 +49,9 @@ import {
   shortUid,
 } from "../lib/format";
 import { moveAccountBySteps, moveAccountByUid, sortAccountsByPriority } from "../lib/priority";
+import { taskCounts } from "../lib/tasks";
 import { nextWelfareRetry, ROUTINE_KEYS, routineStatuses, welfareDoneCount } from "../lib/welfare";
+import { AccountTasks } from "./AccountTasks";
 
 const CREDIT_STATE_KEYS: Record<string, TranslationKey> = {
   active: "credits.state.active",
@@ -94,6 +96,9 @@ export interface AccountsCardProps {
   onRunWelfareAll: () => void;
   onDelete: (account: AccountSummary) => void;
   pendingUids?: ReadonlySet<string>;
+  /** Accounts whose task check is currently running. */
+  checkingUids: ReadonlySet<string>;
+  onCheckTasks: (account: AccountSummary) => void;
   pendingLogins?: PendingLogin[];
   onResumePendingLogin?: (state: string) => void;
   onCancelPendingLogin?: (state: string) => void;
@@ -385,6 +390,25 @@ export function AccountsCard(props: AccountsCardProps) {
             const dayMatches = Boolean(progress && progress.day === today);
             const done = welfareDoneCount(progress, today);
             const retry = nextWelfareRetry(progress, today);
+            const taskChecking = props.checkingUids.has(account.uid);
+            let taskSummary: string | null = null;
+            let taskSummaryWarn = false;
+            if (account.personalWelfare && account.tasksEnabled) {
+              const counts = taskCounts(account.tasks.entries, nowSecs);
+              if (account.tasks.scan.lastAt === 0) {
+                taskSummary = t("tasks.summaryUnchecked");
+              } else if (counts.active === 0) {
+                taskSummary = t("tasks.summaryNone");
+              } else if (counts.manual > 0) {
+                taskSummary = t("tasks.summaryManual", {
+                  active: counts.active,
+                  manual: counts.manual,
+                });
+                taskSummaryWarn = true;
+              } else {
+                taskSummary = t("tasks.summaryActive", { active: counts.active });
+              }
+            }
             return (
               <div
                 key={account.uid}
@@ -485,6 +509,13 @@ export function AccountsCard(props: AccountsCardProps) {
                             {t("accounts.welfareNotStarted")}
                           </span>
                         )}
+                        {taskSummary ? (
+                          <span
+                            className={cx("account-task-summary", taskSummaryWarn && "is-warn")}
+                          >
+                            {taskSummary}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                     <ChevronRight
@@ -673,6 +704,13 @@ export function AccountsCard(props: AccountsCardProps) {
                         <p className="section-note">{t("accounts.welfareNotStarted")}</p>
                       ) : null}
                     </section>
+
+                    <AccountTasks
+                      account={account}
+                      pending={isPending}
+                      checking={taskChecking}
+                      onCheckTasks={props.onCheckTasks}
+                    />
 
                     <CreditDetailSection
                       uid={account.uid}

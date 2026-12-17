@@ -30,11 +30,12 @@ export function LoginScreen({
   onLogin,
   notice,
 }: {
-  onLogin: (password: string) => Promise<void>;
+  onLogin: (password: string, remember: boolean) => Promise<void>;
   notice: string | null;
 }) {
   const { t } = useI18n();
   const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,7 +47,7 @@ export function LoginScreen({
     setPending(true);
     setError(null);
     try {
-      await onLogin(password);
+      await onLogin(password, remember);
     } catch (caught) {
       setError(loginError(caught, t));
     } finally {
@@ -76,6 +77,15 @@ export function LoginScreen({
             onChange={(event) => setPassword(event.target.value)}
           />
         </label>
+        <label className="remember-row">
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(event) => setRemember(event.target.checked)}
+          />
+          <span>{t("login.remember")}</span>
+        </label>
+        <p className="field-hint">{t("login.rememberHint")}</p>
         {error ? (
           <div className="form-error" role="alert">
             <AlertCircle size={14} aria-hidden="true" />

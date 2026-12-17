@@ -7,7 +7,7 @@ import { Button, Chip, IconButton, Spinner } from "../components/ui";
 import type { LogTail } from "../hooks/useLogTail";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import { formatBeijingTime, formatUptime, poolModeLabel, shortUid } from "../lib/format";
+import { formatBeijingTime, poolModeLabel, shortUid } from "../lib/format";
 
 type LevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
 
@@ -232,24 +232,6 @@ export function DiagnosticsDrawer({
                 <p className="diag-error">{statsError}</p>
               ) : stats ? (
                 <>
-                  <div className="stat-grid">
-                    <div className="stat-cell">
-                      <span className="stat-label">{t("diag.uptime")}</span>
-                      <strong>{formatUptime(stats.uptimeSecs, lang)}</strong>
-                    </div>
-                    <div className="stat-cell">
-                      <span className="stat-label">{t("diag.requests")}</span>
-                      <strong>{stats.requests}</strong>
-                    </div>
-                    <div className="stat-cell">
-                      <span className="stat-label">{t("diag.failures")}</span>
-                      <strong>{stats.failures}</strong>
-                    </div>
-                    <div className="stat-cell">
-                      <span className="stat-label">{t("diag.inFlight")}</span>
-                      <strong>{stats.inFlight}</strong>
-                    </div>
-                  </div>
                   {statsRows.length > 0 ? (
                     <div className="route-table">
                       <div className="route-row route-head">

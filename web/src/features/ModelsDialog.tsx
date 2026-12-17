@@ -1,11 +1,43 @@
 import { AlertCircle, Check, ListChecks, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
-import type { ModelsConfig, ModelsResponse } from "../api/types";
+import type { ModelEntry, ModelsConfig, ModelsResponse } from "../api/types";
 import { Dialog } from "../components/Dialog";
 import { Button, Chip, Spinner } from "../components/ui";
-import { useI18n } from "../i18n";
+import { type TranslationKey, useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
+import { formatBeijingShort, formatTokenCount } from "../lib/format";
+import { modelSummary } from "../lib/models";
+
+const SOURCE_KEYS: Record<string, TranslationKey> = {
+  remote: "models.source.remote",
+  bundled: "models.source.bundled",
+  none: "models.source.none",
+};
+
+function modelMeta(
+  entry: ModelEntry,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
+): string[] {
+  const parts: string[] = [];
+  const summary = modelSummary(entry);
+  if (summary.context) {
+    parts.push(t("models.context", { tokens: formatTokenCount(summary.context) }));
+  }
+  if (summary.output) {
+    parts.push(t("models.maxOutput", { tokens: formatTokenCount(summary.output) }));
+  }
+  if (summary.vision) {
+    parts.push(t("models.vision"));
+  }
+  if (summary.tools) {
+    parts.push(t("models.tools"));
+  }
+  if (summary.reasoning) {
+    parts.push(t("models.reasoning"));
+  }
+  return parts;
+}
 
 export interface ModelsDialogProps {
   open: boolean;
@@ -15,7 +47,7 @@ export interface ModelsDialogProps {
 }
 
 export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [config, setConfig] = useState<ModelsConfig | null>(null);
@@ -80,6 +112,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
   }, [entries, query]);
 
   const catalogueIds = useMemo(() => new Set(entries.map((entry) => entry.id)), [entries]);
+  const sourceLabel = catalogue ? t(SOURCE_KEYS[catalogue.source] ?? "models.source.none") : "";
   const staleIds = useMemo(
     () => [...selected].filter((id) => !catalogueIds.has(id)),
     [selected, catalogueIds],
@@ -162,6 +195,14 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
           <div>
             <h2 id={titleId}>{t("models.title")}</h2>
             <p className="dialog-note">{t("models.subtitle")}</p>
+            {catalogue ? (
+              <p className="section-note models-source">
+                {t("models.catalogue", {
+                  source: sourceLabel,
+                  time: formatBeijingShort(Math.floor(catalogue.fetchedAt / 1000), lang),
+                })}
+              </p>
+            ) : null}
           </div>
           <Button size="sm" variant="secondary" disabled={saving} onClick={close}>
             {t("common.close")}
@@ -236,6 +277,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                       ? true
                       : entry.credits !== undefined;
                   const rate = entry.credits ?? null;
+                  const meta = modelMeta(entry, t);
                   return (
                     <label key={entry.id} className={`model-row${checked ? " is-selected" : ""}`}>
                       <input
@@ -254,6 +296,11 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                             <span className="model-id mono">{entry.id}</span>
                           ) : null}
                         </span>
+                        {meta.length > 0 ? (
+                          <span className="model-meta" title={meta.join(" · ")}>
+                            {meta.join(" · ")}
+                          </span>
+                        ) : null}
                         {entry.description ? (
                           <span className="model-desc">{entry.description}</span>
                         ) : null}

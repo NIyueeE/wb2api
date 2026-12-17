@@ -65,14 +65,14 @@ export function taskViewStatus(entry: TaskRecord, nowSecs: number): TaskViewStat
   if (entry.locked) {
     return "locked";
   }
+  if (entry.status === "completed" || entry.progress >= entry.target) {
+    return "ready";
+  }
   if (entry.disposition === "manual") {
     return "manual";
   }
   if (entry.disposition === "unknown") {
     return "unknown";
-  }
-  if (entry.status === "completed" || entry.progress >= entry.target) {
-    return "ready";
   }
   if (entry.disposition === "desktop") {
     return "desktop";
@@ -115,6 +115,54 @@ export function taskCounts(entries: readonly TaskRecord[], nowSecs: number): Tas
     }
   }
   return counts;
+}
+
+export interface TaskHistoryCounts {
+  claimed: number;
+  expired: number;
+  retired: number;
+}
+
+/** Counts for the collapsed history group. */
+export function taskHistoryCounts(
+  entries: readonly TaskRecord[],
+  nowSecs: number,
+): TaskHistoryCounts {
+  const counts: TaskHistoryCounts = { claimed: 0, expired: 0, retired: 0 };
+  for (const entry of entries) {
+    const status = taskViewStatus(entry, nowSecs);
+    if (status === "claimed") {
+      counts.claimed += 1;
+    } else if (status === "expired") {
+      counts.expired += 1;
+    } else if (status === "retired") {
+      counts.retired += 1;
+    }
+  }
+  return counts;
+}
+
+export interface TaskEntrySections {
+  active: TaskRecord[];
+  history: TaskRecord[];
+}
+
+/** Splits sorted tasks into the active list and the collapsed history. */
+export function splitTaskEntries(
+  entries: readonly TaskRecord[],
+  nowSecs: number,
+): TaskEntrySections {
+  const active: TaskRecord[] = [];
+  const history: TaskRecord[] = [];
+  for (const entry of sortTaskEntries(entries, nowSecs)) {
+    const status = taskViewStatus(entry, nowSecs);
+    if (status === "claimed" || status === "expired" || status === "retired") {
+      history.push(entry);
+    } else {
+      active.push(entry);
+    }
+  }
+  return { active, history };
 }
 
 /** Active work first, then the soonest deadline, then history. */

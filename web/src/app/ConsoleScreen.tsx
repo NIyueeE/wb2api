@@ -233,7 +233,6 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
       return;
     }
     setAccountPending(account.uid, true);
-    setTaskChecking(account.uid, true);
     try {
       await api.patchAccount(account.uid, { enabled });
       refreshAccounts();
@@ -265,7 +264,15 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     }
     setAccountPending(account.uid, true);
     try {
-      await api.refreshAccount(account.uid);
+      const result = await api.refreshAccount(account.uid);
+      if (!result.ok) {
+        toast.push(
+          "error",
+          t("accounts.refreshFailed", {
+            error: result.error ?? t("errors.requestFailed"),
+          }),
+        );
+      }
       refreshAccounts();
     } catch (error) {
       actionError(error);
@@ -279,6 +286,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
       return;
     }
     setAccountPending(account.uid, true);
+    setTaskChecking(account.uid, true);
     try {
       const response = await api.welfare({
         uid: account.uid,
@@ -340,7 +348,10 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     }
     setCreditsRefreshing(true);
     try {
-      await api.refreshCredits();
+      const result = await api.refreshCredits();
+      if (result.busy) {
+        toast.push("info", t("accounts.creditsBusy"));
+      }
       refreshCredits();
       refreshAccounts();
     } catch (error) {
@@ -356,7 +367,17 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     }
     setTokensRefreshing(true);
     try {
-      await api.refreshAccounts();
+      const result = await api.refreshAccounts();
+      const failed = result.data.filter((entry) => !entry.ok).length;
+      if (failed > 0) {
+        toast.push(
+          "error",
+          t("accounts.refreshSomeFailed", {
+            failed,
+            total: result.data.length,
+          }),
+        );
+      }
       refreshAccounts();
       refreshCredits();
     } catch (error) {
@@ -501,6 +522,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
             setDeleteTarget(account);
           },
           pendingUids,
+          checkingUids: taskCheckingUids,
+          onCheckTasks: (account) => void handleCheckTasks(account),
           pendingLogins,
           onResumePendingLogin: (state) => {
             setAddTab("device");
@@ -508,12 +531,6 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
             setAddOpen(true);
           },
           onCancelPendingLogin: (state) => void cancelPendingLogin(state),
-        }}
-        taskCenter={{
-          accounts,
-          pendingUids,
-          checkingUids: taskCheckingUids,
-          onCheckTasks: (account) => void handleCheckTasks(account),
         }}
         keys={{
           keys: keys ?? null,
@@ -527,6 +544,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           onSaveModels: handleSaveModels,
         }}
         stats={stats}
+        statsError={statsRes.error}
         throttleCount={throttles?.count ?? 0}
         latestLog={latestLog}
         onChangePassword={() => setPasswordOpen(true)}

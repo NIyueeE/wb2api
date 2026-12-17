@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
 import type { TaskRecord } from "../api/types";
-import { sortTaskEntries, taskCounts, taskViewStatus } from "./tasks";
+import {
+  sortTaskEntries,
+  splitTaskEntries,
+  taskCounts,
+  taskHistoryCounts,
+  taskViewStatus,
+} from "./tasks";
 
 const NOW = 1_800_000_000;
 
@@ -79,5 +85,29 @@ describe("activity task helpers", () => {
       "old",
     ]);
     expect(taskCounts(entries, NOW)).toEqual({ active: 2, manual: 0, claimed: 1 });
+  });
+
+  test("a completed manual task becomes claimable", () => {
+    expect(
+      taskViewStatus(
+        task({ disposition: "manual", status: "completed", progress: 1, target: 1 }),
+        NOW,
+      ),
+    ).toBe("ready");
+    expect(taskViewStatus(task({ disposition: "manual", status: "completed" }), NOW)).toBe("ready");
+  });
+
+  test("split keeps active tasks separate from collapsed history", () => {
+    const entries = [
+      task({ code: "active" }),
+      task({ code: "ready", status: "completed", progress: 1 }),
+      task({ code: "claimed", status: "claimed", claimedAt: NOW - 5 }),
+      task({ code: "expired", validEnd: NOW - 1 }),
+      task({ code: "retired", present: false }),
+    ];
+    const sections = splitTaskEntries(entries, NOW);
+    expect(sections.active.map((entry) => entry.code)).toEqual(["ready", "active"]);
+    expect(sections.history.map((entry) => entry.code)).toEqual(["expired", "retired", "claimed"]);
+    expect(taskHistoryCounts(entries, NOW)).toEqual({ claimed: 1, expired: 1, retired: 1 });
   });
 });

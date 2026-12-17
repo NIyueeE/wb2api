@@ -1,4 +1,3 @@
-import { SlidersHorizontal } from "lucide-react";
 import { useId, useState } from "react";
 
 import type { ModelsConfig, ModelsResponse, PoolMode, Settings } from "../api/types";
@@ -63,7 +62,6 @@ export function SettingsCard({
         <div className="title-line">
           <h2 id={titleId}>{t("settings.title")}</h2>
         </div>
-        <SlidersHorizontal size={15} className="head-icon" aria-hidden="true" />
       </header>
 
       {settings === null ? (

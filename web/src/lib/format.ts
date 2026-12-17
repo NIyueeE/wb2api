@@ -19,6 +19,28 @@ export function formatNumber(value: number, lang: Lang, digits = 2): string {
   }).format(value);
 }
 
+/** Formats a token limit compactly, e.g. 1,000,000 as `1M` and 128,000 as `128K`. */
+export function formatTokenCount(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return "—";
+  }
+  if (value >= 1_000_000) {
+    return `${shortScale(value / 1_000_000)}M`;
+  }
+  if (value >= 1_000) {
+    return `${Math.round(value / 1_000)}K`;
+  }
+  return String(Math.round(value));
+}
+
+function shortScale(value: number): string {
+  if (value >= 100) {
+    return String(Math.round(value));
+  }
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
 export function formatBeijingShort(epochSecs: number | null | undefined, lang: Lang): string {
   const date = validEpoch(epochSecs);
   if (!date) {

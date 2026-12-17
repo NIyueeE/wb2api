@@ -129,6 +129,8 @@ export interface CreditsSummary {
   updatedAt: number | null;
   updatedIso: string | null;
   data: CreditRow[];
+  /** The POST sweep returns immediately when another refresh is already running. */
+  busy?: boolean;
 }
 
 export interface CreditsDetail {
@@ -281,6 +283,21 @@ export interface ModelEntry {
   isFree?: boolean;
   credits?: string;
   creditMultiplier?: number | null;
+  context_length?: number | null;
+  max_input_tokens?: number | null;
+  max_output_tokens?: number | null;
+  max_completion_tokens?: number | null;
+  vision?: boolean;
+  tool_calls?: boolean;
+  reasoning?: boolean;
+  supports_vision?: boolean;
+  supports_tool_calls?: boolean;
+  supports_reasoning?: boolean;
+  capabilities?: {
+    vision?: boolean;
+    tool_calls?: boolean;
+    reasoning?: boolean;
+  };
 }
 
 export interface ModelsResponse {
@@ -352,6 +369,15 @@ export interface CancelLoginResponse {
 
 export interface RefreshAccountsResponse {
   data: Array<{ uid: string; ok: boolean }>;
+}
+
+export interface RefreshAccountResponse {
+  ok: boolean;
+  uid: string;
+  expiresAt?: number;
+  ready?: boolean;
+  error?: string;
+  tokenExpired?: boolean;
 }
 
 export interface ClearThrottlesResponse {

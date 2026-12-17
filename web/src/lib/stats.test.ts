@@ -1,0 +1,54 @@
+import { describe, expect, test } from "bun:test";
+
+import type { Stats } from "../api/types";
+import { chatTotals, tokenTotals, topModels } from "./stats";
+
+function stats(overrides: Partial<Stats> = {}): Stats {
+  return {
+    uptimeSecs: 100,
+    requests: 20,
+    failures: 2,
+    inFlight: 1,
+    routes: {},
+    models: {},
+    accounts: {},
+    ...overrides,
+  };
+}
+
+describe("runtime overview helpers", () => {
+  test("chat totals cover the three chat families only", () => {
+    const value = stats({
+      routes: {
+        admin: { requests: 100, failures: 1, avgMs: 1 },
+        chat: { requests: 7, failures: 1, avgMs: 100 },
+        messages: { requests: 3, failures: 0, avgMs: 80 },
+        responses: { requests: 2, failures: 1, avgMs: 200 },
+      },
+    });
+    expect(chatTotals(value)).toEqual({ requests: 12, failures: 2 });
+  });
+
+  test("token totals combine prompt and completion counts", () => {
+    const value = stats({
+      models: {
+        one: { requests: 2, promptTokens: 30, completionTokens: 10 },
+        two: { requests: 1, promptTokens: 5, completionTokens: 7 },
+      },
+    });
+    expect(tokenTotals(value)).toEqual({ promptTokens: 35, completionTokens: 17 });
+  });
+
+  test("top models rank by tokens, then requests, then name", () => {
+    const value = stats({
+      models: {
+        beta: { requests: 2, promptTokens: 100, completionTokens: 20 },
+        alpha: { requests: 2, promptTokens: 100, completionTokens: 20 },
+        gamma: { requests: 5, promptTokens: 10, completionTokens: 5 },
+        delta: { requests: 1, promptTokens: 200, completionTokens: 0 },
+      },
+    });
+    expect(topModels(value, 3).map((row) => row.model)).toEqual(["delta", "alpha", "beta"]);
+    expect(topModels(value, 3).map((row) => row.totalTokens)).toEqual([200, 120, 120]);
+  });
+});

@@ -71,9 +71,9 @@ function AuthGate() {
     return () => setSessionExpiredHandler(null);
   }, [phase]);
 
-  const handleLogin = useCallback(async (password: string) => {
+  const handleLogin = useCallback(async (password: string, remember: boolean) => {
     const result = await api.startSession(password);
-    setSessionToken(result.token);
+    setSessionToken(result.token, remember);
     setNotice(null);
     setPhase(result.mustChange ? "mustChange" : "console");
   }, []);

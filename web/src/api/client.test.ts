@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import {
   ApiError,
@@ -10,6 +10,35 @@ import {
 } from "./client";
 
 const originalFetch = globalThis.fetch;
+const SESSION_STORAGE_KEY = "wb2api.session";
+
+function memoryStorage(): Storage {
+  const values = new Map<string, string>();
+  return {
+    get length() {
+      return values.size;
+    },
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    removeItem: (key) => values.delete(key),
+    setItem: (key, value) => values.set(key, value),
+  };
+}
+
+function installStorage(name: "localStorage" | "sessionStorage", value: Storage): void {
+  Object.defineProperty(globalThis, name, { value, configurable: true });
+}
+
+beforeEach(() => {
+  installStorage("sessionStorage", memoryStorage());
+  installStorage("localStorage", memoryStorage());
+});
+
+afterAll(() => {
+  Reflect.deleteProperty(globalThis, "sessionStorage");
+  Reflect.deleteProperty(globalThis, "localStorage");
+});
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -97,5 +126,33 @@ describe("admin API client", () => {
     mockFetch(() => new Response(null, { status: 204 }));
     const value = await api.deleteAccount("uid-1");
     expect(value).toBeUndefined();
+  });
+
+  test("a remembered session lives in localStorage and a tab session does not", () => {
+    setSessionToken("tab-token");
+    expect(sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe("tab-token");
+    expect(localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+
+    setSessionToken("remembered-token", true);
+    expect(localStorage.getItem(SESSION_STORAGE_KEY)).toBe("remembered-token");
+    expect(sessionStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+  });
+
+  test("clearing the session removes both stores", () => {
+    setSessionToken("remembered-token", true);
+    clearSessionToken();
+    expect(sessionStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+  });
+
+  test("the tab store wins and a remembered token can reload", () => {
+    clearSessionToken();
+    localStorage.setItem(SESSION_STORAGE_KEY, "from-local");
+    expect(sessionToken()).toBe("from-local");
+
+    clearSessionToken();
+    localStorage.setItem(SESSION_STORAGE_KEY, "remembered");
+    sessionStorage.setItem(SESSION_STORAGE_KEY, "for-this-tab");
+    expect(sessionToken()).toBe("for-this-tab");
   });
 });

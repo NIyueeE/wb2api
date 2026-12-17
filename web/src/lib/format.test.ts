@@ -5,6 +5,7 @@ import {
   formatBeijingShort,
   formatBeijingTime,
   formatNumber,
+  formatTokenCount,
   formatUptime,
   shortUid,
 } from "./format";
@@ -34,6 +35,16 @@ describe("number, uptime and identifier formatting", () => {
   test("credits keep two decimal places with locale grouping", () => {
     expect(formatNumber(1616.36, "en")).toBe("1,616.36");
     expect(formatNumber(0, "en")).toBe("0.00");
+  });
+
+  test("token limits use compact units", () => {
+    expect(formatTokenCount(1_000_000)).toBe("1M");
+    expect(formatTokenCount(1_500_000)).toBe("1.5M");
+    expect(formatTokenCount(960_000)).toBe("960K");
+    expect(formatTokenCount(131_072)).toBe("131K");
+    expect(formatTokenCount(4096)).toBe("4K");
+    expect(formatTokenCount(0)).toBe("—");
+    expect(formatTokenCount(null)).toBe("—");
   });
 
   test("uptime is broken into human units", () => {
