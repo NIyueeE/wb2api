@@ -71,9 +71,15 @@ the scope was later extended for the planned control panel:
   advertised-models dialog shows context/output limits and capabilities from the
   existing catalogue, and sign-in has an opt-in remember-this-browser option
   that mirrors the token into `localStorage` without changing the 12-hour
-  server session. Token-refresh failures and a busy credit sweep are surfaced in
-  the console. The backend audit fixed manual-task auto-claim, `claim:false`
-  across the welfare routines, stale credential/token writeback races,
+  server session. The runtime overview also ranks accounts by the
+  upstream-reported credits used; missing credit reports stay null rather than
+  being estimated.
+  Token-refresh failures and a busy credit sweep are surfaced in the console.
+  The v0.1.1 documentation pass re-read the current-state prose, examples,
+  version references, session-storage wording, task placement and stats/credit
+  fields across both languages. The backend audit fixed manual-task auto-claim,
+  `claim:false` across the welfare routines, stale credential/token writeback
+  races,
   reserved/unsafe account filenames, non-ASCII uid panics, password-change/login
   ordering, scheduler retry of dead credentials, quota registry sharing and
   streaming recording, expired throttle/quota eviction, `stream_options` usage
@@ -98,15 +104,16 @@ the scope was later extended for the planned control panel:
   campaigns but only live-returned tasks run; names/rewards/deep links for the
   four active tasks were refreshed. Usage has a new “Growth tasks: automated and
   manual” section with the live snapshot and the manual-only categories.
-- **Growth tasks now have a persistent ledger, a 15-minute scanner and a front-end
-  activity-task center (2026-12-17).** The daily scheduler keeps five daily
+- **Growth tasks now have a persistent ledger, a 15-minute scanner and a
+  per-account task section (2026-12-17).** The daily scheduler keeps five daily
   routines (check-in, activity, travel, box, butler); growth tasks are scanned
   independently at startup and every 15 minutes inside the attempt window, with
   its own scan state and backoff. `welfare.taskLedger` stores each account's
   task history across Beijing days (title, description, reward, progress,
   status, disposition, validity, presence, first/last seen, claimed time) and
   the scan state; claimed one-time tasks remain as history. `GET /admin/accounts`
-  exposes it as top-level `tasks`; the new Activity tasks card shows per-account
+  exposes it as top-level `tasks`; the account task section (originally the
+  0.1.0 Activity tasks card, now inside the account detail) shows per-account
   pending/manual/claimed/expired/retired tasks and has a Check tasks button
   (`POST /admin/welfare {"routine":"growth"}`). The daily welfare dialog and
   `今日福利 N/5` count now cover only the five daily routines; the API still
@@ -127,7 +134,7 @@ the scope was later extended for the planned control panel:
   `/admin/welfare` takes `RUN_LOCK` before reading targets and `run_account`
   only mirrors the task ledger when growth ran, preventing a queued run from
   overwriting a claim/scan; every-account runs filter `has_personal_welfare`.
-  `GET /admin/accounts` adds `personalWelfare`; the Activity tasks card shows
+  `GET /admin/accounts` adds `personalWelfare`; the account task section shows
   only personal, task-enabled accounts and has a separate check spinner.
   Docs examples now show daily attempts and the `tasks` block.
 - **v0.1.0 is the first public release (2026-12-17).** The release state is
@@ -201,10 +208,12 @@ the scope was later extended for the planned control panel:
   import, toggles, priority, token refresh, removal, credit packages, welfare
   progress and manual welfare); one-time-revealed API keys and revocation;
   pool/welfare/model settings; and a bottom **Activity & diagnostics** drawer
-  with a pauseable live log tail, stats, model cooldowns, quotas and read-only
-  deployment info. Theme/UI language are client-side (`localStorage`); the
-  session token is memory + `sessionStorage`. The cat mark is an original
-  yellow adaptation of the official cat silhouette; the favicon matches.
+  with a pauseable live log tail, route statistics, model cooldowns, quotas and
+  read-only deployment info, under the since-start runtime overview. Theme/UI
+  language are client-side (`localStorage`); the session token is memory +
+  `sessionStorage`, or memory + `localStorage` when the sign-in form's
+  remember-browser option is selected. The cat mark is an original yellow
+  adaptation of the official cat silhouette; the favicon matches.
   `GET /admin/accounts` rows now carry the read-only `welfare` summary. The
   build requires the pinned Bun and `web/node_modules` in `just setup`/CI; the
   runtime binary needs neither. See [docs/panel.md](docs/panel.md) for the full
@@ -774,8 +783,10 @@ Residual differences are listed under Open threads rather than hidden.
   it; a deterministic concurrent login/change test is still absent. Partial
   credit answers never replace a detailed snapshot, are retried sooner, and are
   still marked partial in the stored shape (the admin detail response does not
-  expose a separate partial flag). No blocking audit findings remain for
-  v0.1.1.
+  expose a separate partial flag). The runtime overview's credit use is
+  since-start and upstream-reported (`usage.credit`) only; a missing report
+  stays `null`, and it is not a persisted ledger or a token-times-multiplier
+  estimate. No blocking audit findings remain for v0.1.1.
 
 ## Verification commands
 
@@ -789,25 +800,34 @@ just deps           # machete + audit + deny
 just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 ```
 
+Verification records below are chronological snapshots of the tree at their
+date. Names and UI arrangements in older records describe the state then; the
+Current state section above is authoritative for the current tree.
+
 ## Verification record (2026-12-17 v0.1.1 preparation)
 
 - **Gates.** `just verify` and `just check` passed on the prepared tree:
-  **525 unit + 109 router + 5 CLI** Rust tests, **40 Bun** tests, strict clippy,
+  **531 unit + 111 router + 5 CLI** Rust tests, **41 Bun** tests, strict clippy,
   Biome/TypeScript, docs alignment, machete, cargo audit (only the allowed
   `chrono` unmaintained warning) and cargo deny. `just build-release` built the
   optimized release profile; `just image` built and smoke-tested the static
   musl scratch image as **`wb2api 0.1.1`**.
-- **Browser smoke.** A temporary local gateway on `127.0.0.1:18988` with one
-  seeded account and task ledger was driven through the console: the sign-in
-  form's remember-browser checkbox stored the token in `localStorage` when
-  checked and `sessionStorage` when not, and sign-out cleared both; the account
-  row showed `2 pending · 1 need attention` and the expanded detail showed the
-  active tasks plus collapsed claimed history; the advertised-models dialog
-  showed context/output limits, vision/tool-call/reasoning capability labels and
-  the catalogue source/fetch time; creating a key changed the top-bar chip to
-  `API protected`; diagnostics showed the route table with no duplicate stat
-  grid. The seed had a dummy token, so its expected credit-detail 401 and bundled
-  model catalogue were also visible; no live upstream data was used.
+- **Browser smoke.** A temporary local gateway on `127.0.0.1:18989` with two
+  seeded accounts and a stub upstream that reported `usage.credit` produced
+  `creditsUsed` on both model and account rows in `/admin/stats`; the runtime
+  overview showed `By model` and the new `By account` rows (Demo Main
+  `4 calls · 5.00 credits`, Demo Backup `4 calls · 4.00 credits`). The same
+  console was driven earlier for the remember-browser checkbox
+  (`localStorage` when checked, `sessionStorage` when not, both cleared on
+  sign-out), account task expansion, model limits/capabilities and catalogue
+  provenance, the `API protected` chip, and the diagnostics route table without
+  duplicate stat tiles. No live upstream account was used.
+- **Docs audit.** The bilingual docs, README pair, version examples and
+  current-state prose in this file were re-read for this release: stale
+  account-file naming, task-card placement, session-storage wording, claim
+  semantics, stats/credit fields, model metadata, release versions and the
+  historical/current distinction were corrected. The dated historical records
+  retain their original wording.
 - **Release state.** Version `0.1.1` is in `Cargo.toml`, `Cargo.lock` and
   `web/package.json`; `CHANGELOG.md` has the dated `0.1.1` section and an empty
   `[Unreleased]`; `/admin/config`/docs examples show `0.1.1`. No `v0.1.1` tag has

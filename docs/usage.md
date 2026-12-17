@@ -1291,10 +1291,10 @@ Three groups need manual work:
   fabricates progress. Complete the action in WorkBuddy/WeChat; once the
   upstream reports the task completed, a later growth run with claiming enabled
   claims it automatically.
-- **Unknown or retired codes**: unknown codes are logged and skipped; codes
-  absent from the live list are never run. A completed unknown code can still
-  have its reward claimed; non-completed unknown codes are left alone. Add
-  automation only after a campaign returns and its action is verified.
+- **Unknown or retired codes**: an unknown code is logged and left alone while
+  incomplete; a code absent from the live list is never run. Once the upstream
+  reports an unknown code completed, a later claiming run can claim its reward.
+  Add automation only after a campaign returns and its action is verified.
 
 A live read on 2026-12-17 returned four desktop tasks:
 `RichMeow_Chat` ("桌面端对话1次", 50 credits, valid until 23:59 Beijing that
