@@ -180,7 +180,11 @@ night-only task remains outside that window, the routine is reported as deferred
 and the account is due again at the next 23:00 opening. A growth routine that
 leaves tasks unclaimed or unfinished is reported as failed and retried like any
 other routine. Deferred work is not a failure: `/admin/welfare` reports
-`completed`, `deferred` and `failed` routine names separately.
+`completed`, `deferred` and `failed` routine names separately. Growth campaigns
+come from the live task list; a task that is locked or past its `valid_end` is
+skipped as done, while one before `valid_start` is retried, and unknown codes
+or manual-only actions are logged and skipped rather than guessed (see
+[Usage](usage.md#growth-tasks-automated-and-manual)).
 
 A token that enters its refresh margin is refreshed in the same due pass, with
 a 15-minute retry backoff after a failure, rather than at a fixed keepalive

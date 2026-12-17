@@ -5,7 +5,15 @@
 //! have reported, and the reward is claimed once the count is reached. The
 //! catalogue below is declarative: a new task is a row, and
 //! [`crate::welfare::events`] maps its kind onto the event payload.
+//!
+//! The live `GET /v2/activity/growth/tasks` answer is authoritative: it decides
+//! which campaigns are active for the account, and its title, reward, target,
+//! progress and validity window override the fallbacks here. The catalogue
+//! keeps the event-kind and manual-action knowledge for known codes (including
+//! older campaigns that are not currently returned); tasks that are absent are
+//! never run, and unknown new codes are logged and skipped until mapped.
 
+use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 
 use crate::account::{Account, HeaderPurpose};
@@ -163,7 +171,7 @@ pub const TASK_SPECS: &[TaskSpec] = &[
     },
     TaskSpec {
         code: "Buddy_APP_Click",
-        name: "体验「发现应用」",
+        name: "体验 WorkBuddy 「发现应用」",
         kind: TaskKind::BuddyApp,
         target: 1,
         reward: 50,
@@ -208,10 +216,10 @@ pub const TASK_SPECS: &[TaskSpec] = &[
     },
     TaskSpec {
         code: "RichMeow_Chat",
-        name: "桌面对话事件链",
+        name: "桌面端对话1次",
         kind: TaskKind::DesktopChat,
         target: 1,
-        reward: 100,
+        reward: 50,
         desktop_only: false,
         unforgeable_reason: "",
     },
@@ -312,7 +320,7 @@ pub const TASK_SPECS: &[TaskSpec] = &[
         target: 1,
         reward: 50,
         desktop_only: false,
-        unforgeable_reason: "需登录微信并关注「腾讯 WorkBuddy」公众号与视频号满 24 小时",
+        unforgeable_reason: "需登录 WorkBuddy 小程序并关注官方公众号与视频号满 24 小时",
     },
     TaskSpec {
         code: "Expert_Philanthropy",
@@ -375,7 +383,7 @@ pub const DESKTOP_ONLY_TASKS: &[(&str, &str)] = &[
     ("Buddy_App_QQ", "在桌面端「发现应用」进入「企鹅教师助手」"),
     (
         "Buddy_APP_Click",
-        "在桌面端点击「发现应用」进入任意一个 Buddy 应用",
+        "升级电脑端到 5.12.3 或以上，点击桌面端左上角「发现应用」进入任意一个 Buddy 应用",
     ),
 ];
 
@@ -424,6 +432,12 @@ pub struct GrowthTask {
     pub target: u32,
     /// The credit reward.
     pub reward_credit: u32,
+    /// When the campaign starts, when the upstream supplies a timestamp.
+    pub valid_start: Option<DateTime<FixedOffset>>,
+    /// When the campaign ends, when the upstream supplies a timestamp.
+    pub valid_end: Option<DateTime<FixedOffset>>,
+    /// Whether the upstream currently marks the task locked.
+    pub locked: bool,
 }
 
 impl GrowthTask {
@@ -431,6 +445,26 @@ impl GrowthTask {
     #[must_use]
     pub fn needs_progress(&self) -> bool {
         self.current < self.target && self.status != "claimed"
+    }
+
+    /// Whether the task is inside its campaign window and not locked.
+    #[must_use]
+    pub fn is_current(&self, now: DateTime<FixedOffset>) -> bool {
+        !self.locked
+            && self.valid_start.is_none_or(|start| now >= start)
+            && self.valid_end.is_none_or(|end| now <= end)
+    }
+
+    /// Whether the upstream supplied an end time that has already passed.
+    #[must_use]
+    pub fn expired(&self, now: DateTime<FixedOffset>) -> bool {
+        self.valid_end.is_some_and(|end| now > end)
+    }
+
+    /// Whether the upstream supplied a start time that has not arrived yet.
+    #[must_use]
+    pub fn not_started(&self, now: DateTime<FixedOffset>) -> bool {
+        self.valid_start.is_some_and(|start| now < start)
     }
 }
 
@@ -648,7 +682,21 @@ fn parse_task(value: &Value) -> GrowthTask {
             .and_then(|n| u32::try_from(n).ok())
             .or_else(|| spec.map(|spec| spec.reward))
             .unwrap_or(0),
+        valid_start: timestamp(value, "valid_start"),
+        valid_end: timestamp(value, "valid_end"),
+        locked: value
+            .get("locked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
+}
+
+/// Parses an RFC 3339 campaign timestamp; anything else reads as absent.
+fn timestamp(value: &Value, key: &str) -> Option<DateTime<FixedOffset>> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
 }
 
 /// Parses a claim answer.
@@ -737,6 +785,41 @@ mod tests {
                 .iter()
                 .any(|(code, _)| *code == spec.code)
         );
+    }
+
+    #[test]
+    fn live_task_metadata_and_validity_are_parsed() {
+        let task = parse_task(&serde_json::json!({
+            "task_code": "RichMeow_Chat",
+            "title": "桌面端对话1次",
+            "accept_status": "accepted",
+            "locked": false,
+            "reward_credit": 50,
+            "valid_start": null,
+            "valid_end": "2026-12-17T23:59:00+08:00",
+            "progress": {"current": 0, "target": 1},
+        }));
+        assert_eq!(task.name, "桌面端对话1次");
+        assert_eq!(task.reward_credit, 50);
+        let end = DateTime::parse_from_rfc3339("2026-12-17T23:59:00+08:00")
+            .unwrap_or_else(|err| panic!("timestamp: {err}"));
+        assert!(task.is_current(end));
+        assert!(!task.expired(end));
+        assert!(task.expired(end + chrono::Duration::seconds(1)));
+        assert!(!task.is_current(end + chrono::Duration::seconds(1)));
+    }
+
+    #[test]
+    fn missing_validity_and_lock_default_to_open() {
+        let task = parse_task(&serde_json::json!({"task_code": "future_task"}));
+        let now = DateTime::parse_from_rfc3339("2026-12-17T12:00:00+08:00")
+            .unwrap_or_else(|err| panic!("timestamp: {err}"));
+        assert!(task.is_current(now));
+        assert!(!task.locked);
+        assert!(task.valid_start.is_none());
+        assert!(task.valid_end.is_none());
+        let locked = parse_task(&serde_json::json!({"task_code": "future_task", "locked": true}));
+        assert!(!locked.is_current(now));
     }
 
     #[test]

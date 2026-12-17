@@ -149,7 +149,10 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 例程在白天照常处理普通任务；如果窗口关闭时只剩夜间任务，就报告为 deferred，并在
 下一个 23:00 窗口重新到期。成长例程如果有任务未领取或未完成，就报告为 failed，
 和其他例程一样按退避重试。deferred 不算失败：`/admin/welfare` 会分别返回
-`completed`、`deferred` 和 `failed` 例程名。
+`completed`、`deferred` 和 `failed` 例程名。成长活动以实时任务列表为准：
+锁定或已过 `valid_end` 的任务按已完成跳过，尚未到 `valid_start` 的任务重试，未知
+code 与必须人工完成的任务只记日志跳过，不去猜（见
+[使用](usage.zh.md#成长任务自动与手动)）。
 
 进入刷新余量的令牌在同一次到期扫描中刷新，失败后按 15 分钟重试，不再等固定的保活
 整点。扫描仍保留账号之间 2 秒错峰、上游调用之间 1 秒间隔。手动

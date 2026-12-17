@@ -16,6 +16,8 @@ pub use schedule::{WelfareAttempt, WelfareProgress};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use chrono::{DateTime, FixedOffset};
+
 use crate::account::Account;
 use crate::clock;
 use crate::error::Result;
@@ -532,10 +534,11 @@ impl WelfareRunner {
             state = state.max(task_state);
         }
 
-        // Accept everything that is still unaccepted.
+        // Accept everything that is still unaccepted and currently valid.
+        let now = clock::beijing_now();
         let needs_accept: Vec<String> = tasks
             .iter()
-            .filter(|task| task_needs_accept(task))
+            .filter(|task| task_needs_accept(task, now))
             .map(|task| task.code.clone())
             .collect();
         if !needs_accept.is_empty() {
@@ -548,9 +551,10 @@ impl WelfareRunner {
         // occasionally rejects a whole batch transiently, so retry the codes
         // that are still unaccepted once before giving up on them.
         let mut tasks = self.growth.tasks(account).await?;
+        let now = clock::beijing_now();
         let still: Vec<String> = tasks
             .iter()
-            .filter(|task| task_needs_accept(task))
+            .filter(|task| task_needs_accept(task, now))
             .map(|task| task.code.clone())
             .collect();
         if !still.is_empty() {
@@ -562,7 +566,11 @@ impl WelfareRunner {
             self.pause().await;
             tasks = self.growth.tasks(account).await?;
         }
-        let pending = tasks.iter().filter(|task| task_needs_accept(task)).count();
+        let now = clock::beijing_now();
+        let pending = tasks
+            .iter()
+            .filter(|task| task_needs_accept(task, now))
+            .count();
         if pending > 0 {
             report
                 .logs
@@ -586,19 +594,23 @@ impl WelfareRunner {
         report: &mut WelfareReport,
     ) -> (u32, TaskState) {
         let Some(spec) = crate::welfare::tasks::spec_for(&task.code) else {
-            report
-                .logs
-                .push(format!("⏭ 未识别的成长任务 [{}]，跳过", task.code));
+            report.logs.push(format!(
+                "⏭ 未识别的成长任务 [{}] ({})，跳过",
+                task.code, task.name
+            ));
             return (0, TaskState::Done);
         };
+        if task.status == "claimed" {
+            return (0, TaskState::Done);
+        }
+        if let Some(state) = unavailable_task_state(task, spec.name, report) {
+            return (0, state);
+        }
         if !spec.unforgeable_reason.is_empty() {
             report.logs.push(format!(
                 "⏭ 任务 [{}] 需真实操作完成: {}, 跳过",
                 spec.name, spec.unforgeable_reason
             ));
-            return (0, TaskState::Done);
-        }
-        if task.status == "claimed" {
             return (0, TaskState::Done);
         }
         if task.current >= task.target || task.status == "completed" {
@@ -611,7 +623,7 @@ impl WelfareRunner {
             return self.claim(account, task, report).await;
         }
         if spec.desktop_only {
-            let deep_link = DESKTOP_DEEP_LINKS
+            let deep_link = crate::welfare::tasks::DESKTOP_ONLY_TASKS
                 .iter()
                 .find(|(code, _)| *code == task.code)
                 .map_or("workbuddy://chat", |(_, hint)| hint);
@@ -750,10 +762,39 @@ impl WelfareRunner {
     }
 }
 
+/// Logs why a task cannot run now, or returns `None` when it is current.
+fn unavailable_task_state(
+    task: &GrowthTask,
+    name: &str,
+    report: &mut WelfareReport,
+) -> Option<TaskState> {
+    let now = clock::beijing_now();
+    if task.locked {
+        report
+            .logs
+            .push(format!("🔒 任务 [{name}] 已被上游锁定，跳过"));
+        return Some(TaskState::Done);
+    }
+    if task.expired(now) {
+        report
+            .logs
+            .push(format!("⌛ 任务 [{name}] 活动已过期，跳过"));
+        return Some(TaskState::Done);
+    }
+    if task.not_started(now) {
+        report
+            .logs
+            .push(format!("⏳ 任务 [{name}] 活动尚未开始，稍后重试"));
+        return Some(TaskState::Incomplete);
+    }
+    None
+}
+
 /// Whether a fetched task still needs to be accepted.
-fn task_needs_accept(task: &crate::welfare::tasks::GrowthTask) -> bool {
+fn task_needs_accept(task: &GrowthTask, now: DateTime<FixedOffset>) -> bool {
     task.status == "not_accepted"
         && task.task_type != "auto"
+        && task.is_current(now)
         && crate::welfare::tasks::spec_for(&task.code)
             .is_none_or(|spec| spec.unforgeable_reason.is_empty())
 }
@@ -779,19 +820,6 @@ fn log_accept(
         report.logs.push(format!("! 接取未成功 {failed} 个{why}"));
     }
 }
-
-/// The deep links the desktop client would open for a desktop-only task.
-const DESKTOP_DEEP_LINKS: &[(&str, &str)] = &[
-    (
-        "Buddy_App",
-        "在桌面端左上角「发现应用」进入任意一个 Buddy 应用",
-    ),
-    ("Buddy_App_QQ", "在桌面端「发现应用」进入「企鹅教师助手」"),
-    (
-        "Buddy_APP_Click",
-        "在桌面端点击「发现应用」进入任意一个 Buddy 应用",
-    ),
-];
 
 /// The task kind a code needs.
 fn kind_for(code: &str) -> TaskKind {
@@ -839,14 +867,62 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_only_code_has_a_deep_link() {
-        for (code, _) in DESKTOP_DEEP_LINKS {
-            assert!(
-                crate::welfare::tasks::DESKTOP_ONLY_TASKS
-                    .iter()
-                    .any(|(known, _)| known == code)
-            );
+    fn every_desktop_only_spec_has_a_deep_link() {
+        for spec in crate::welfare::tasks::TASK_SPECS {
+            if spec.desktop_only {
+                assert!(
+                    crate::welfare::tasks::DESKTOP_ONLY_TASKS
+                        .iter()
+                        .any(|(known, _)| *known == spec.code),
+                    "{} needs a desktop deep link",
+                    spec.code
+                );
+            }
         }
+    }
+
+    #[test]
+    fn task_acceptance_respects_validity_and_manual_actions() {
+        let now = DateTime::parse_from_rfc3339("2026-12-17T12:00:00+08:00")
+            .unwrap_or_else(|err| panic!("timestamp: {err}"));
+        let make = |code: &str, task_type: &str, valid_end, locked| GrowthTask {
+            code: code.to_owned(),
+            name: code.to_owned(),
+            jump_url: String::new(),
+            status: "not_accepted".to_owned(),
+            task_type: task_type.to_owned(),
+            current: 0,
+            target: 1,
+            reward_credit: 0,
+            valid_start: None,
+            valid_end,
+            locked,
+        };
+        assert!(task_needs_accept(
+            &make("chat_5", "single", None, false),
+            now
+        ));
+        assert!(!task_needs_accept(
+            &make(
+                "chat_5",
+                "single",
+                Some(now - chrono::Duration::seconds(1)),
+                false
+            ),
+            now
+        ));
+        assert!(!task_needs_accept(
+            &make("chat_5", "single", None, true),
+            now
+        ));
+        assert!(!task_needs_accept(
+            &make("wb_finder_follow", "single", None, false),
+            now
+        ));
+        assert!(!task_needs_accept(
+            &make("chat_5", "auto", None, false),
+            now
+        ));
     }
 
     #[test]

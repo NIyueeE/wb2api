@@ -1180,12 +1180,51 @@ personal welfare system and are skipped. The background loop and a manual
 `POST /admin/welfare` share one process-local run lock; manual runs also stagger
 their accounts.
 
-The growth catalogue covers the PC activity tasks the reference documents
-(`WorkBuddy_Valorant`, `workstation_expert`, the `expert_use_*` tasks and
-`Sequential_Tasks_7`) and sends the fixed expert id where the upstream accepts
-only that expert. The mini-program-only task set is not implemented, and an
-unknown task code that the live list returns is logged and skipped rather than
-guessed.
+The live `GET /v2/activity/growth/tasks` list is the authority on which
+campaigns run; `welfare::tasks` keeps the event-building and manual-action
+knowledge for known codes and uses its catalogue only as fallback for missing
+titles and rewards. Each task's upstream title, target, reward and progress are
+used, and campaign validity is enforced: tasks marked `locked`, past
+`valid_end`, or before `valid_start` are skipped (locked or expired as done,
+not-yet-started with a retry), with the reason in the log. An unknown code is
+logged with its title and skipped rather than guessed. Campaigns come and go,
+so a code absent from the live list is never run; the static catalogue retains
+older codes so a returning campaign keeps its event builder. The
+mini-program-only task set is not implemented.
+
+### Growth tasks: automated and manual
+
+The growth routine accepts, lights and claims everything the live list returns
+whose progress can be generated from desktop events (for example
+`RichMeow_Chat`, `first_buddy`, `chat_5`, expert/team/skill/canvas/template,
+library, theme, automation and playbook tasks, and the night-only `black_cat`
+inside 23:00–08:00 Beijing). `claim: false` stops before claiming; an already
+claimed task is left alone.
+
+Three groups need manual work:
+
+- **Desktop-client actions**: `Buddy_App`, `Buddy_App_QQ` and
+  `Buddy_APP_Click`. The gateway may accept them but never fabricates their
+  progress; the log names the desktop action and deep link. Do the action in
+  WorkBuddy desktop; if upstream then reports it completed, a later growth run
+  with claiming enabled can claim it, otherwise claim in WorkBuddy.
+- **Real-world actions**: `wb_wechat_oa_subscribe_task`, `wb_finder_follow` and
+  `Expert_Philanthropy` need an official-account/video-channel follow through
+  WeChat or the WorkBuddy mini-program for 24 hours, or a real donation.
+  Their `unforgeable_reason` is set, so the gateway skips accepting, progress
+  and claiming entirely; complete and claim them in WorkBuddy/WeChat.
+- **Unknown or retired codes**: unknown codes are logged and skipped; codes
+  absent from the live list are never run. Add automation only after a campaign
+  returns and its action is verified.
+
+A live read on 2026-12-17 returned four desktop tasks:
+`RichMeow_Chat` ("桌面端对话1次", 50 credits, valid until 23:59 Beijing that
+day), `first_buddy` ("领取一只 Buddy", 300), `Buddy_APP_Click` ("体验
+WorkBuddy「发现应用」", 50, desktop-only) and `wb_finder_follow` ("关注
+「腾讯 WorkBuddy」公众号与视频号", 50, manual WeChat action). The first two
+and `wb_finder_follow` were already claimed; `Buddy_APP_Click` was accepted but
+still needs the desktop action. No new task code appeared in that read; older
+catalogue rows absent from it are retired campaigns and are not run.
 
 To drive one cycle by hand — outside the daily schedule, or to check what an
 account would get:

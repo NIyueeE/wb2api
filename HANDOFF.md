@@ -61,6 +61,21 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **Growth tasks now track the live campaign list (2026-12-17).** A read-only
+  live probe of the single account's `/v2/activity/growth/tasks` returned four
+  desktop tasks and no new codes: `RichMeow_Chat` (“桌面端对话1次”, claimed,
+  50 credits, `valid_end` 2026-12-17T23:59+08:00), `wb_finder_follow`
+  (claimed, 50, WeChat WorkBuddy mini-program follow 24h), `Buddy_APP_Click`
+  (accepted 0/1, 50, desktop 5.12.3+ open 「发现应用」) and `first_buddy`
+  (claimed, 300). All are `task_type: single` in the live answer; the old
+  catalogue's other 24 tasks were not returned. `GrowthTask` now parses
+  `valid_start`, `valid_end` (`DateTime<FixedOffset>`) and `locked`; expired or
+  locked tasks are skipped as done, not-yet-started tasks retry, claimed tasks
+  short-circuit before manual-only logs, and unknown codes log their upstream
+  title. `TASK_SPECS` keeps the historical event/action knowledge for returning
+  campaigns but only live-returned tasks run; names/rewards/deep links for the
+  four active tasks were refreshed. Usage has a new “Growth tasks: automated and
+  manual” section with the live snapshot and the manual-only categories.
 - **Deployment is documented and packaged for three paths (2026-12-17).**
   `deploy/wb2api.container` is a system-level Podman Quadlet and
   `deploy/compose.yaml` a Compose service; both pull
@@ -1181,3 +1196,33 @@ upstream:
   passed: 477 unit + 108 router + 5 CLI and 24 frontend tests. The image could
   not be pulled from GHCR while no release tag exists; the manifests are ready
   for the first published release.
+
+## Verification record (2026-12-17 live growth task refresh)
+
+- **Read-only live probe of the stored account's task list.** A temporary
+  example called `GET /v2/activity/growth/tasks` with the account's normal chat
+  headers and printed only task metadata (no credentials). The live answer
+  contained four `task_type: single` tasks, all in the catalogue, and no new
+  codes:
+  - `RichMeow_Chat` — title “桌面端对话1次”, claimed, 1/1, 50 credits,
+    `valid_end` 2026-12-17T23:59:00+08:00, `is_new`, reward_buddy;
+  - `wb_finder_follow` — title “关注「腾讯 WorkBuddy」公众号与视频号”, claimed,
+    1/1, 50 credits, description requires WorkBuddy mini-program + follow for
+    24 hours;
+  - `Buddy_APP_Click` — title “体验 WorkBuddy 「发现应用」”, accepted, 0/1, 50
+    credits, description requires desktop 5.12.3+ and clicking 发现应用 in the
+    desktop client;
+  - `first_buddy` — title “领取一只 Buddy”, claimed, 1/1, 300 credits.
+  The other 24 catalogue rows were not returned; no welfare run/claim or other
+  mutation was sent. The temporary example was deleted and `examples/` removed.
+- **Code changes verified by tests.** `GrowthTask` now parses `valid_start`,
+  `valid_end` and `locked`; `is_current`/`expired`/`not_started` drive both
+  task acceptance and progress, and a claimed task short-circuits before manual
+  diagnostics. Unknown codes now log their title. The active names/rewards and
+  manual instructions were refreshed; `TASK_SPECS` deliberately keeps older
+  event/action mappings for campaigns that may return, but only tasks in the
+  live list can run. New tests cover live metadata/validity parsing, missing
+  defaults, locked tasks and acceptance filtering (`welfare::tasks` and
+  `welfare::tests`); the full suite is **480 unit + 108 router + 5 CLI** and
+  **24 frontend** tests. `just fmt` and `just verify` passed, and docs/usage
+  now carries the live snapshot plus the automated/manual split.

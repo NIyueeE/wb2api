@@ -46,6 +46,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Growth tasks now follow the live campaign list and its validity window.**
+  `GET /v2/activity/growth/tasks` is authoritative for which tasks exist;
+  upstream titles, targets and rewards override the static fallbacks, and
+  `valid_start`, `valid_end` and `locked` are parsed. Locked or expired tasks
+  are skipped as done, not-yet-started tasks retry, and unknown codes are
+  logged with their title and skipped. The catalogue is refreshed for the
+  current campaigns (`RichMeow_Chat` is now “桌面端对话1次” at 50 credits;
+  `Buddy_APP_Click` title/deep-link text and `wb_finder_follow`'s 24-hour
+  WeChat-mini-program requirement updated); older codes remain only as
+  compatibility event builders for campaigns that return. Usage now states the
+  current live task snapshot and the desktop-only, real-world-action and
+  unknown/retired categories that cannot be automated.
 - **Account priority is now a drag-and-drop block order in the control panel.**
   The per-account numeric priority input is gone. The accounts list is sorted
   highest-priority-first and every row has a drag handle; dropping a block above

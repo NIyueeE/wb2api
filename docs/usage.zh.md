@@ -1022,10 +1022,41 @@ deferred 不算失败。官方的
 系，会被跳过。后台循环和手动的 `POST /admin/welfare` 共用一把进程内运行锁；手动
 跑也会在账号之间错开。
 
-成长任务目录覆盖参考实现记录过的 PC 活动任务（`WorkBuddy_Valorant`、
-`workstation_expert`、`expert_use_*` 与 `Sequential_Tasks_7`）；上游只认某个专家
-的固定 id 时，就发那个 id。小程序专属任务集没有实现；实线上游列表返回了不认识的
-任务 code 时会记日志并跳过，不去猜。
+实时 `GET /v2/activity/growth/tasks` 列表才是当前活动是否运行的权威；`welfare::tasks`
+只保留已知 code 的事件构造与人工动作知识，目录里的名称和奖励只作为上游缺字段时的
+回退。每条任务采用上游的标题、目标、奖励和进度，并执行活动有效期：`locked`、已过
+`valid_end`、尚未到 `valid_start` 的任务会被跳过（锁定/过期按已完成跳过，未开始则
+重试），日志写明原因。不认识的 code 会带标题记日志并跳过，不猜测。活动会上下线，
+所以实时列表没返回的 code 永远不会运行；静态目录保留旧 code 是为了活动回归时仍能
+构造事件。小程序专属任务集没有实现。
+
+### 成长任务：自动与手动
+
+成长例程会接取、点亮并领取实时列表里所有能用桌面端事件构造进度的任务（例如
+`RichMeow_Chat`、`first_buddy`、`chat_5`、专家/团队/技能/画布/模板、资料库、主题、
+自动化、灵感案例，以及 23:00–08:00 北京时间窗口内的夜间任务 `black_cat`）。
+`claim: false` 只停在领取之前；已经 `claimed` 的任务不再动。
+
+三类工作需要手动处理：
+
+- **桌面端操作**：`Buddy_App`、`Buddy_App_QQ` 和 `Buddy_APP_Click`。网关可能已完成
+  接取，但永不伪造进度；日志会写出桌面端操作和深链。请在 WorkBuddy 桌面端完成操作；
+  上游随后报告完成时，下一次开启领取的成长任务运行可以代领，否则在 WorkBuddy 里
+  手动领取。
+- **站外真实操作**：`wb_wechat_oa_subscribe_task`、`wb_finder_follow` 和
+  `Expert_Philanthropy` 需要通过微信或 WorkBuddy 小程序关注官方公众号/视频号满
+  24 小时，或真实捐款。它们设置了
+  `unforgeable_reason`，网关连接取、进度和领取全部跳过；请在 WorkBuddy/微信里完成并
+  手动领取。
+- **未知或已下线的 code**：不认识的 code 会记日志并跳过；实时列表没返回的 code 永远
+  不会运行。只有等活动回归并核对动作后再加自动化。
+
+2026-12-17 的实时读取返回了四个桌面任务：`RichMeow_Chat`（“桌面端对话1次”，50 积分，
+有效期到当天北京时间 23:59）、`first_buddy`（“领取一只 Buddy”，300）、
+`Buddy_APP_Click`（“体验 WorkBuddy「发现应用」”，50，仅桌面端）和
+`wb_finder_follow`（“关注「腾讯 WorkBuddy」公众号与视频号”，50，需手动微信操作）。
+前两个和 `wb_finder_follow` 已经是 claimed；`Buddy_APP_Click` 已接取但仍需桌面端操作。
+这次读取没有新的任务 code；实时列表里没有的旧目录行属于已结束活动，不会运行。
 
 想手动跑一轮——在每日调度之外，或者看看某个账号会拿到什么：
 
