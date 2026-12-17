@@ -73,7 +73,7 @@
 | `.github/actions/rust-gates/action.yml` | 复合门禁：`just verify` / `build-release` / `deps` / `image` |
 | `.github/targets.json` | 发布与 test-build 目标矩阵：Linux x86_64/arm64、macOS arm64/x86_64、Windows x86_64 |
 | `.github/workflows/ci.yml` | CI：分类；diff 密钥扫描；共享 Rust 门禁；macOS/Windows 测试；actionlint/shellcheck/check-docs 自测；常驻的 `full check chain` 门 |
-| `.github/workflows/release.yml` | 推 tag（`v*`）→ 预检 → 草稿 release + 五个归档/校验和 + SBOM + 构建证明 + GHCR 镜像 → 受保护发布 |
+| `.github/workflows/release.yml` | 推 tag（`v*`）→ 预检 → 草稿 release + 五个归档/校验和 + SBOM + 受支持时构建证明 + GHCR 镜像 → 受保护发布 |
 | `.github/workflows/test-build.yml` | 从共享目标配置手动发起的逐提交测试构建 |
 | `.github/workflows/security.yml` | 每周/手动 `cargo audit` + `cargo deny`；建议性 `cargo outdated` |
 | `.github/dependabot.yml` | 每周分组的 actions + cargo 依赖更新 |

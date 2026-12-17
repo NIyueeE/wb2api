@@ -29,9 +29,9 @@ before the Rust target is compiled. `web/dist` is not committed; the release
 archives and the scratch GHCR image still contain one binary and need no Bun,
 Node or static directory at runtime. Bun is a build prerequisite only.
 
-This repository is private, so its GitHub Release, assets, checksums, SBOM and
-attestations are visible only to users with repository access. The GHCR image
-is public so container hosts can pull it without a GitHub login.
+This repository is private, so its GitHub Release, assets, checksums and SBOM
+are visible only to users with repository access. The GHCR image is public so
+container hosts can pull it without a GitHub login.
 
 ## Tag review
 
@@ -118,8 +118,10 @@ published as a Release. Releases stay tag-driven.
   needs `packages: write`; the preflight job only reads. The attestation job
   needs `id-token: write` and `attestations: write`.
 - The SBOM job generates `sbom.cdx.json` with CycloneDX and uploads it to the
-  draft. The attestation job downloads every release asset and creates GitHub
-  build provenance for the archives, checksums and SBOM.
+  draft. For public repositories, the attestation job downloads every release
+  asset and creates GitHub build provenance for the archives, checksums and
+  SBOM. GitHub does not offer artifact attestations for user-owned private
+  repositories, so that step is skipped there; the assets and SBOM still ship.
 - The `publish` job runs in the release environment, named `release`. That
   environment requires a reviewer before a public release; adjust the reviewer
   list in repository settings. The draft and all assets exist before the job

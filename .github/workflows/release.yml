@@ -5,7 +5,7 @@ name: Release
 # CHANGELOG section with prose, sit on main, and pass the deterministic gates
 # and dependency policy before anything is built. A draft release is created
 # first; the GitHub Release is published only after every binary, checksum,
-# SBOM, attestation and the GHCR image are ready. A failed platform or image
+# SBOM, attestation (where supported) and the GHCR image are ready. A failed platform or image
 # therefore leaves a draft, never a partial public release.
 
 on:
@@ -307,7 +307,11 @@ jobs:
           done
           test -f dist/sbom.cdx.json
 
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      # GitHub does not offer artifact attestations for user-owned private
+      # repositories. Skip only that step there so binaries, checksums and the
+      # SBOM still publish; public repositories attest every release asset.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
 

@@ -14,9 +14,9 @@
 两个容器部署文件都直接从 GitHub Container Registry 拉取已发布镜像
 （`ghcr.io/niyueee/wb2api`），不会在本地构建镜像。镜像与发布归档由 `v*` tag 生成
 （见[发布](release.zh.md)）；当前发布是 `v0.1.0`。仓库是私有的，所以 GitHub
-Release、下载链接、SBOM 与 attestation 只对拥有仓库访问权限的用户可见。GHCR
-镜像公开，容器主机无需登录 GitHub 即可拉取。`:latest` 跟随稳定版发布，预发布只
-发布自己的 `vX.Y.Z-rc.N` tag。生产环境请固定版本 tag。
+Release、下载链接与 SBOM 只对拥有仓库访问权限的用户可见。GHCR 镜像公开，容器主机
+无需登录 GitHub 即可拉取。`:latest` 跟随稳定版发布，预发布只发布自己的
+`vX.Y.Z-rc.N` tag。生产环境请固定版本 tag。
 
 ## 开始之前
 

@@ -28,8 +28,8 @@ macOS arm64 与 x86_64、Windows x86_64。二进制名来自 `Cargo.toml`;releas
 归档和 scratch GHCR 镜像仍只含一个二进制,运行时不依赖 Bun、Node 或静态目录。
 Bun 只是构建期前置条件。
 
-这个仓库是私有的，所以 GitHub Release、发布产物、校验和、SBOM 与 attestation
-只对拥有仓库访问权限的用户可见。GHCR 镜像公开，容器主机无需登录 GitHub 即可拉取。
+这个仓库是私有的，所以 GitHub Release、发布产物、校验和与 SBOM 只对拥有仓库访问
+权限的用户可见。GHCR 镜像公开，容器主机无需登录 GitHub 即可拉取。
 
 ## 标签审查
 
@@ -104,8 +104,10 @@ Release 会保持 draft。
 - 权限按 job 分配。发布 job 需要 `contents: write`;镜像 job 需要
   `packages: write`;preflight job 只读。attestation job 需要
   `id-token: write` 与 `attestations: write`。
-- SBOM job 用 CycloneDX 生成 `sbom.cdx.json`,并上传到 draft。attestation
-  job 下载全部发布产物,为归档、校验和与 SBOM 生成 GitHub build provenance。
+- SBOM job 用 CycloneDX 生成 `sbom.cdx.json`,并上传到 draft。公开仓库的
+  attestation job 会下载全部发布产物,为归档、校验和与 SBOM 生成 GitHub build
+  provenance。GitHub 不为用户拥有的私有仓库提供产物证明,因此这里会跳过该步;
+  发布产物与 SBOM 仍照常发布。
 - `publish` job 在 release environment(名为 `release`)中运行。该
   environment 要求人工批准后才能公开 release;在仓库设置里调整 reviewer
   列表。job 开始前,draft 与所有产物已经就绪。

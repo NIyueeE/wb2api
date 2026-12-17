@@ -112,7 +112,9 @@ the scope was later extended for the planned control panel:
 - **v0.1.0 is the first release (2026-12-17).** The release state is dated in
   `CHANGELOG.md`; the repository and GitHub Release assets remain private, while
   the GHCR image is public so container deployments can pull it without a
-  GitHub login.
+  GitHub login. GitHub does not offer artifact attestations for user-owned
+  private repositories, so the release workflow skips only that step and still
+  publishes the five archives, checksums, SBOM and GHCR image.
 - **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
   Generic growth chat/expert/automation/desktop-chain events now use an
   explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the

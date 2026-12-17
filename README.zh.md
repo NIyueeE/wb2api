@@ -78,7 +78,7 @@
   [Checks](docs/checks.zh.md)）。
 - 受审的、tag 驱动的发布：`just tag` 先跑本地发布评审；推送 `v*` tag 会
   发布草稿 release，附带五个归档（Linux x86_64/arm64、macOS arm64/x86_64、
-  Windows x86_64）、SHA-256 文件、CycloneDX SBOM、构建证明与 GHCR 镜像
+  Windows x86_64）、SHA-256 文件、CycloneDX SBOM、受支持时生成构建证明与 GHCR 镜像
   （见 [Release](docs/release.zh.md)）。
 - Rust 2024 edition。
 - 前端工具链：Bun 的版本固定在 `.bun-version`，由 `just setup` 安装；Vite 在

@@ -160,8 +160,9 @@ code-level.**
      section,
   3. builds the five target archives (Linux x86_64/arm64 static musl, macOS
      arm64/x86_64, Windows x86_64) with SHA-256 checksums, generates a
-     CycloneDX SBOM and build attestations, and builds/smoke-tests/pushes the
-     `ghcr.io` image,
+     CycloneDX SBOM, creates build attestations when the repository is public
+     (GitHub does not offer them for user-owned private repositories), and
+     builds/smoke-tests/pushes the `ghcr.io` image,
   4. publishes the draft only after every artifact is ready.
 - Release targets and the binary name are data, not workflow literals:
   `.github/targets.json` holds the target matrix, and the release/test-build

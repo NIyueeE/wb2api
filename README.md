@@ -103,7 +103,7 @@ What the crate does:
 - Reviewed, tag-driven releases: `just tag` runs a local release review.
   Pushing a `v*` tag publishes a draft release with five archives
   (Linux x86_64/arm64, macOS arm64/x86_64, Windows x86_64), SHA-256 files,
-  a CycloneDX SBOM, build attestations and a GHCR image
+  a CycloneDX SBOM, build attestations where supported and a GHCR image
   (see [Release](docs/release.md)).
 - Rust 2024 edition.
 - Frontend toolchain: Bun is pinned in `.bun-version` and installed by
