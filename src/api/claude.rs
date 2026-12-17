@@ -40,7 +40,7 @@ pub async fn messages(
         .get("stream")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let request = chat_request(&headers, &chat);
+    let request = chat_request(&headers, &payload, &chat);
     let started = std::time::Instant::now();
     let permit = match state.chat_permit() {
         Ok(permit) => permit,
@@ -57,7 +57,7 @@ pub async fn messages(
         target: "wb2api::chat",
         family = "messages",
         model = %model,
-        account = %&uid[..uid.len().min(8)],
+        account = %crate::account::short_uid(&uid),
         stream = want_stream,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "chat request accepted"
@@ -80,7 +80,7 @@ pub async fn messages(
             if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
                 state.stats.note_usage(&model, &uid, prompt, completion);
             }
-            super::stats::note_quota_value(&state.quotas, &uid, &folded);
+            super::stats::note_quota_value(&state.quotas, &uid, &model, &folded);
             let message = super::translate::chat_to_messages(&folded);
             Json(message).into_response()
         }
@@ -110,8 +110,16 @@ pub async fn count_tokens(
 }
 
 /// Builds the channel request, deriving a session key when the client sent none.
-fn chat_request(headers: &HeaderMap, chat: &serde_json::Value) -> ChatRequest {
-    let session_key = session::extract_session_key(headers, chat);
+///
+/// The session key is read from the original Anthropic payload before the
+/// translation drops fields that the Anthropic shape carries (`metadata`,
+/// `session_id`, ...). The translated messages are only the fallback source.
+fn chat_request(
+    headers: &HeaderMap,
+    original: &serde_json::Value,
+    chat: &serde_json::Value,
+) -> ChatRequest {
+    let session_key = session::extract_session_key(headers, original);
     let session_key = if session_key.is_empty() {
         session::derive_from_messages(
             chat.get("messages")
@@ -174,10 +182,10 @@ fn anthropic_frames(
             if chunk.finish_reason().is_some() {
                 saw_finish = true;
             }
+            super::stats::note_quota_value(&quotas, &uid, &model, &chunk.value);
             reasoning.normalize(&mut chunk);
             for frame in converter.feed(&chunk) {
                 super::stats::note_frame(&stats, &model, &uid, &frame.data);
-                super::stats::note_quota(&quotas, &uid, &frame.data);
                 if tx.send(Ok(sse_event(frame))).await.is_err() {
                     return;
                 }
@@ -192,7 +200,6 @@ fn anthropic_frames(
         };
         for frame in frames {
             super::stats::note_frame(&stats, &model, &uid, &frame.data);
-            super::stats::note_quota(&quotas, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }

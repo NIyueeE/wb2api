@@ -147,6 +147,25 @@ impl LogRing {
             .collect()
     }
 
+    /// A page of lines after `after`, together with the sequence to resume at.
+    ///
+    /// Both come from one lock acquisition: deriving the resume point with a
+    /// separate `latest()` call would skip lines pushed between the two reads,
+    /// and a truncated page would skip everything past `limit`.
+    #[must_use]
+    pub fn since_page(&self, after: u64, limit: usize) -> (Vec<LogLine>, u64) {
+        let inner = self.lock();
+        let lines: Vec<LogLine> = inner
+            .lines
+            .iter()
+            .filter(|line| line.seq > after)
+            .take(limit)
+            .cloned()
+            .collect();
+        let seq = lines.last().map_or(inner.seq, |line| line.seq);
+        (lines, seq)
+    }
+
     /// The newest sequence number, which is where a reader resumes from.
     #[must_use]
     pub fn latest(&self) -> u64 {
@@ -305,6 +324,24 @@ mod tests {
         let lines = ring.since(after, 10);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].message, "two");
+    }
+
+    #[test]
+    fn a_truncated_page_resumes_at_the_last_line_it_returned() {
+        let ring = ring();
+        for message in ["one", "two", "three"] {
+            ring.push("INFO".to_owned(), "test".to_owned(), message.to_owned());
+        }
+        let (first, seq) = ring.since_page(0, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(seq, 2);
+        let (second, seq) = ring.since_page(seq, 2);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].message, "three");
+        assert_eq!(seq, 3);
+        let (empty, seq) = ring.since_page(seq, 2);
+        assert!(empty.is_empty());
+        assert_eq!(seq, 3);
     }
 
     #[test]

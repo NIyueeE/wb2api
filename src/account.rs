@@ -1,9 +1,11 @@
 //! The credential model: one workbuddy account, its on-disk shape and the
 //! outbound header sets it produces.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, IdentityRequest, Product};
@@ -93,11 +95,17 @@ pub struct Account {
     /// Unix seconds until which this account is parked after failures.
     #[serde(default)]
     pub cooldown_until: f64,
+    /// Unix seconds when the current failure cooldown was installed.
+    #[serde(default)]
+    pub cooldown_set_at: f64,
     /// Unix seconds until which the upstream has restricted this account
     /// (`403 / 11140`). This is an upstream fact, persisted across restarts and
     /// refreshes; only a real success or expiry clears it.
     #[serde(default)]
     pub restricted_until: f64,
+    /// Unix seconds when the current restriction window was installed.
+    #[serde(default)]
+    pub restricted_set_at: f64,
     /// Whether the last refresh said the credential is dead.
     #[serde(default)]
     pub token_expired: bool,
@@ -140,7 +148,9 @@ impl Account {
             welfare: WelfareProgress::default(),
             last_error: String::new(),
             cooldown_until: 0.0,
+            cooldown_set_at: 0.0,
             restricted_until: 0.0,
+            restricted_set_at: 0.0,
             token_expired: false,
             credits: None,
             path: None,
@@ -422,16 +432,32 @@ impl Account {
 
     /// Marks a failure: records the reason and parks the account for `cooldown`.
     pub fn note_failure(&mut self, message: &str, cooldown: std::time::Duration) {
+        let now = now_secs();
         self.last_error = message.chars().take(200).collect();
-        self.cooldown_until = now_secs() + cooldown.as_secs_f64();
+        self.cooldown_until = now + cooldown.as_secs_f64();
+        self.cooldown_set_at = now;
     }
 
     /// Clears the failure state after a successful request.
-    pub fn note_success(&mut self) {
-        self.last_error.clear();
-        self.cooldown_until = 0.0;
-        self.restricted_until = 0.0;
-        self.token_expired = false;
+    ///
+    /// `started_at` is when the successful attempt began. A restriction or
+    /// cooldown installed after that instant belongs to another request and must
+    /// survive this delayed success.
+    pub fn note_success(&mut self, started_at: f64) {
+        let clears_cooldown = started_at >= self.cooldown_set_at;
+        let clears_restriction = started_at >= self.restricted_set_at;
+        if clears_cooldown {
+            self.cooldown_until = 0.0;
+            self.cooldown_set_at = 0.0;
+        }
+        if clears_restriction {
+            self.restricted_until = 0.0;
+            self.restricted_set_at = 0.0;
+        }
+        if clears_cooldown && clears_restriction {
+            self.last_error.clear();
+            self.token_expired = false;
+        }
     }
 
     /// Records an upstream account restriction (`403 / 11140`).
@@ -445,6 +471,7 @@ impl Account {
         "HTTP 403 (account restricted)".clone_into(&mut self.last_error);
         if self.restricted_until <= now {
             self.restricted_until = now + cooldown.as_secs_f64();
+            self.restricted_set_at = now;
         }
         let _ = detail;
     }
@@ -461,6 +488,7 @@ impl Account {
         self.expires_at = source.expires_at;
         self.token_expired = source.token_expired;
         self.cooldown_until = source.cooldown_until;
+        self.cooldown_set_at = source.cooldown_set_at;
         self.last_error.clone_from(&source.last_error);
     }
 
@@ -471,6 +499,7 @@ impl Account {
     pub fn note_refreshed(&mut self) {
         self.last_error.clear();
         self.cooldown_until = 0.0;
+        self.cooldown_set_at = 0.0;
         self.token_expired = false;
     }
 
@@ -609,10 +638,11 @@ pub fn save_to(account: &mut Account, dir: &Path) -> Result<PathBuf, std::io::Er
             && path
                 .symlink_metadata()
                 .is_ok_and(|metadata| metadata.file_type().is_file())
+            && !is_reserved_credential_file(path)
     });
     let path = reusable
         .cloned()
-        .unwrap_or_else(|| dir.join(format!("{}.json", safe_name(&account.uid))));
+        .unwrap_or_else(|| dir.join(credential_file_name(&account.uid)));
     let text = serde_json::to_string_pretty(&account.to_json()).unwrap_or_default();
     crate::storage::write_atomic(&path, text.as_bytes())?;
     account.path = Some(path.clone());
@@ -630,6 +660,52 @@ fn safe_name(uid: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Credential-file stems the rest of the state directory already owns.
+const RESERVED_CREDENTIAL_STEMS: [&str; 2] = ["auth", "config"];
+
+/// Whether a path is one of the state files an account must never overwrite.
+fn is_reserved_credential_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            RESERVED_CREDENTIAL_STEMS
+                .iter()
+                .any(|stem| name.eq_ignore_ascii_case(&format!("{stem}.json")))
+        })
+}
+
+/// The filename for a credential whose uid may not be filesystem-safe.
+///
+/// Ordinary ASCII uids keep the historical `<uid>.json` name. Reserved names
+/// (`auth`, `config`), names that would need sanitising, and names too long for
+/// a filesystem get a deterministic hash instead, so two accounts cannot share
+/// a file and an account can never overwrite the password or configuration.
+fn credential_file_name(uid: &str) -> String {
+    let safe = safe_name(uid);
+    let reserved = RESERVED_CREDENTIAL_STEMS
+        .iter()
+        .any(|stem| safe.eq_ignore_ascii_case(stem));
+    if safe == uid && !safe.is_empty() && !reserved && safe.len() <= 200 {
+        return format!("{safe}.json");
+    }
+    let digest = digest(&SHA256, uid.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.as_ref().iter().take(16) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("acct-{hex}.json")
+}
+
+/// The short prefix of an account id that log fields use.
+///
+/// Accounts are user-supplied data (JWT `sub` or an imported credential), so
+/// the prefix is taken by characters rather than by bytes; slicing a UTF-8
+/// string at byte 8 would panic on a non-ASCII uid.
+#[must_use]
+pub fn short_uid(uid: &str) -> String {
+    uid.chars().take(8).collect()
 }
 
 #[cfg(test)]
@@ -805,7 +881,7 @@ mod tests {
         parked.note_failure("429 rate limited", std::time::Duration::from_secs(60));
         assert!(!parked.is_ready());
         assert!(parked.unavailable_reason().contains("cooling down"));
-        parked.note_success();
+        parked.note_success(now_secs() + 1.0);
         assert!(parked.is_ready());
         assert_eq!(parked.last_error, "");
     }
@@ -860,6 +936,49 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_or_reserved_uids_get_distinct_hashed_files() {
+        assert_eq!(credential_file_name("abc-DEF_123"), "abc-DEF_123.json");
+        assert!(credential_file_name("auth").starts_with("acct-"));
+        assert!(credential_file_name("CONFIG").starts_with("acct-"));
+        assert_ne!(credential_file_name("a/b"), credential_file_name("a_b"));
+        assert!(credential_file_name("../etc/passwd").starts_with("acct-"));
+        assert!(credential_file_name("账号账号账号").starts_with("acct-"));
+        assert!(credential_file_name(&"x".repeat(201)).starts_with("acct-"));
+    }
+
+    #[test]
+    fn saving_a_reserved_uid_does_not_overwrite_the_password_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb2api-auth-file-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("auth.json"), "password digest").unwrap_or_else(|e| panic!("{e}"));
+        let mut stored = Account::from_json(&serde_json::json!({
+            "uid": "auth",
+            "accessToken": "tok",
+        }));
+        let path = save_to(&mut stored, &dir).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("auth.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("auth.json")).unwrap_or_default(),
+            "password digest"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_uid_never_splits_a_character() {
+        assert_eq!(short_uid("12345678"), "12345678");
+        assert_eq!(short_uid("账号账号账号"), "账号账号账号");
+        assert_eq!(short_uid("1234567中"), "1234567中");
+    }
+
+    #[test]
     fn an_account_round_trips_through_disk() {
         let dir = std::env::temp_dir().join(format!("wb2api-test-{}", std::process::id()));
         let mut stored = account();
@@ -884,7 +1003,19 @@ mod tests {
         assert!(!account.is_ready());
         assert!(account.restricted_until > 0.0);
         // A real success is proof the restriction was lifted.
-        account.note_success();
+        account.note_success(now_secs() + 1.0);
+        assert!(account.is_ready());
+    }
+
+    #[test]
+    fn an_older_success_does_not_clear_a_newer_restriction() {
+        let mut account = account();
+        account.note_restricted("code 11140", std::time::Duration::from_secs(7200));
+        let set_at = account.restricted_set_at;
+        account.note_success(set_at - 1.0);
+        assert!(!account.is_ready());
+        assert!(account.restricted_until > 0.0);
+        account.note_success(set_at + 1.0);
         assert!(account.is_ready());
     }
 

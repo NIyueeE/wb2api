@@ -352,17 +352,25 @@ impl AuthFlow {
         match self.refresh(&mut latest).await {
             Ok(()) => {
                 if let Err(err) = pool.update(uid, |stored| {
-                    stored.copy_refreshed_state(&latest);
+                    // A re-login/import may have rotated the credential while
+                    // this refresh was in flight. Only this caller's observed
+                    // token may be replaced; otherwise the old pair would
+                    // clobber the newer one and strand the account.
+                    if stored.access_token == observed_access_token {
+                        stored.copy_refreshed_state(&latest);
+                    }
                 }) {
                     tracing::warn!("cannot persist the refreshed token of {uid}: {err}");
                     return Err(err);
                 }
-                Ok(latest)
+                Ok(pool.store()?.get(uid).cloned().unwrap_or(latest))
             }
             Err(err) => {
                 if latest.token_expired
                     && let Err(update_err) = pool.update(uid, |stored| {
-                        stored.token_expired = true;
+                        if stored.access_token == observed_access_token {
+                            stored.token_expired = true;
+                        }
                     })
                 {
                     tracing::warn!("cannot persist the expired token state of {uid}: {update_err}");

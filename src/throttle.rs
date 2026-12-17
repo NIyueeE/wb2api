@@ -48,6 +48,13 @@ const MAX_WINDOW: Duration = Duration::from_hours(6);
 /// The shortest window that is worth recording at all.
 const MIN_WINDOW: Duration = Duration::from_secs(1);
 
+/// How many `(account, model)` rows one registry may hold.
+///
+/// Model names come from requests, so an unbounded map would be a client-driven
+/// memory leak. Expired rows are pruned first; a full table refuses new rows
+/// rather than evicting a still-useful limit.
+const MAX_ENTRIES: usize = 4_096;
+
 /// Reads the reset instant out of a rate-limit body, when it names one.
 ///
 /// The upstream answers `code 6004` in two phrasings — "your usage will reset at
@@ -170,13 +177,22 @@ impl Quotas {
         if uid.is_empty() || model.is_empty() || !percent.is_finite() {
             return;
         }
+        let now = now_secs();
+        if reset_at > 0 && reset_at <= now {
+            return;
+        }
+        let key = (uid.to_owned(), model.to_owned());
         let mut guard = self.lock();
+        guard.retain(|_, window| window.reset_at == 0 || window.reset_at > now);
+        if !guard.contains_key(&key) && guard.len() >= MAX_ENTRIES {
+            return;
+        }
         guard.insert(
-            (uid.to_owned(), model.to_owned()),
+            key,
             QuotaWindow {
                 percent: percent.clamp(0.0, 100.0),
                 reset_at,
-                seen_at: now_secs(),
+                seen_at: now,
             },
         );
     }
@@ -224,8 +240,10 @@ impl Quotas {
     /// Every window, for the operator route.
     #[must_use]
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
-        let mut rows: Vec<serde_json::Value> = self
-            .lock()
+        let now = now_secs();
+        let mut guard = self.lock();
+        guard.retain(|_, window| window.reset_at == 0 || window.reset_at > now);
+        let mut rows: Vec<serde_json::Value> = guard
             .iter()
             .map(|((uid, model), window)| {
                 serde_json::json!({
@@ -234,7 +252,7 @@ impl Quotas {
                     "percent": window.percent,
                     "resetAt": window.reset_at,
                     "resetIso": iso(window.reset_at),
-                    "secondsLeft": (window.reset_at - now_secs()).max(0),
+                    "secondsLeft": (window.reset_at - now).max(0),
                     "full": window.is_full(),
                     "seenAt": window.seen_at,
                 })
@@ -276,6 +294,17 @@ pub fn now_secs() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
+/// The current time in fractional Unix seconds.
+///
+/// Used to order concurrent request outcomes; second precision would let two
+/// races within the same second look simultaneous.
+#[must_use]
+pub fn now_secs_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |span| span.as_secs_f64())
+}
+
 /// An epoch as a Beijing wall-clock string.
 fn iso(secs: i64) -> String {
     crate::clock::stamp_from_epoch(secs).unwrap_or_else(|| secs.to_string())
@@ -296,14 +325,21 @@ impl Throttles {
     /// most recent thing the upstream said about this limit, and a stale longer
     /// window would keep a model parked after the upstream had already lifted
     /// it.
-    pub fn note(&self, uid: &str, model: &str, wait: Option<Duration>) {
+    pub fn note(&self, uid: &str, model: &str, wait: Option<Duration>) -> Duration {
         if uid.is_empty() || model.is_empty() {
-            return;
+            return wait.unwrap_or(DEFAULT_WINDOW).clamp(MIN_WINDOW, MAX_WINDOW);
         }
         let window = wait.unwrap_or(DEFAULT_WINDOW).clamp(MIN_WINDOW, MAX_WINDOW);
-        let until = Instant::now() + window;
+        let now = Instant::now();
+        let until = now + window;
+        let key = (uid.to_owned(), model.to_owned());
         let mut guard = self.lock();
-        guard.insert((uid.to_owned(), model.to_owned()), until);
+        guard.retain(|_, until| *until > now);
+        if !guard.contains_key(&key) && guard.len() >= MAX_ENTRIES {
+            return window;
+        }
+        guard.insert(key, until);
+        window
     }
 
     /// How much longer this account is refused for this model.
@@ -359,8 +395,9 @@ impl Throttles {
     #[must_use]
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let now = Instant::now();
-        let mut rows: Vec<serde_json::Value> = self
-            .lock()
+        let mut guard = self.lock();
+        guard.retain(|_, until| *until > now);
+        let mut rows: Vec<serde_json::Value> = guard
             .iter()
             .filter_map(|((uid, model), until)| {
                 let left = until.checked_duration_since(now)?;
@@ -671,5 +708,39 @@ mod tests {
         t.note("u2", "m", Some(Duration::from_secs(5)));
         t.clear_all();
         assert_eq!(t.snapshot().len(), 0);
+    }
+
+    #[test]
+    fn an_expired_quota_window_is_dropped_instead_of_kept_forever() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "model", 100.0, now_secs() - 1);
+        assert_eq!(quotas.snapshot().len(), 0);
+        assert_eq!(quotas.lock().len(), 0);
+    }
+
+    #[test]
+    fn an_expired_throttle_is_dropped_instead_of_kept_forever() {
+        let throttles = Throttles::default();
+        {
+            let mut guard = throttles
+                .until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(
+                ("u1".to_owned(), "model".to_owned()),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            );
+        }
+        assert_eq!(throttles.snapshot().len(), 0);
+        assert_eq!(
+            throttles
+                .until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            0
+        );
     }
 }

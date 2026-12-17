@@ -74,30 +74,32 @@ pub fn note_frame(stats: &Stats, model: &str, uid: &str, data: &str) {
     }
 }
 
-/// Records the quota window one frame carries, if it carries one.
+/// Records the quota window one answer or upstream chunk carries.
 ///
 /// The usage block reports `quota: {model, percent, reset_at}` on every answer —
 /// the share of the window's allowance already spent and the instant it comes
-/// back. It is the one rate-limit signal that costs nothing to have, and reading
-/// it here rather than at the call site keeps all three pumps to one line.
-pub fn note_quota(quotas: &crate::throttle::Quotas, uid: &str, data: &str) {
-    if !data.contains("quota") {
-        return;
-    }
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(data) else {
+/// back. The window is recorded under the client's requested model because that
+/// is what dispatch keys on, even when the upstream names a family in its own
+/// echo. Streaming pumps call this with the raw upstream chunk: the converted
+/// client frames no longer carry the upstream's quota block.
+pub fn note_quota_value(
+    quotas: &crate::throttle::Quotas,
+    uid: &str,
+    model: &str,
+    payload: &serde_json::Value,
+) {
+    let usage = payload.get("usage").or_else(|| {
+        payload
+            .get("response")
+            .and_then(|response| response.get("usage"))
+    });
+    let Some(usage) = usage.filter(|usage| usage.is_object()) else {
         return;
     };
-    note_quota_value(quotas, uid, &payload);
-}
-
-/// The same, for a caller that already holds the parsed answer.
-pub fn note_quota_value(quotas: &crate::throttle::Quotas, uid: &str, payload: &serde_json::Value) {
-    // A frame with no recognisable usage cannot carry a quota block either, and
-    // the check is what keeps this off the hot path for content deltas.
-    if crate::stats::usage_in(payload).is_none() {
+    if crate::stats::token_counts(usage).is_none() {
         return;
     }
-    let Some(quota) = payload.get("usage").and_then(|usage| usage.get("quota")) else {
+    let Some(quota) = usage.get("quota") else {
         return;
     };
     let percent = quota.get("percent").and_then(serde_json::Value::as_f64);
@@ -109,17 +111,8 @@ pub fn note_quota_value(quotas: &crate::throttle::Quotas, uid: &str, payload: &s
         // The upstream names the *family* the quota belongs to, which is not
         // always the model the client asked for; the window is recorded under
         // the model the request carried, because that is what dispatch keys on.
-        quotas.note(uid, &quota_model(payload), percent, reset_at);
+        quotas.note(uid, model, percent, reset_at);
     }
-}
-
-/// The model a usage answer describes.
-fn quota_model(payload: &serde_json::Value) -> String {
-    payload
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
 }
 
 #[cfg(test)]
@@ -183,5 +176,40 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot["accounts"]["demo-1"]["promptTokens"], 11);
         assert_eq!(snapshot["accounts"]["demo-1"]["completionTokens"], 5);
+    }
+
+    #[test]
+    fn a_quota_block_is_recorded_under_the_requested_model() {
+        let quotas = crate::throttle::Quotas::default();
+        let reset_at = crate::throttle::now_secs() + 60;
+        let payload = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "quota": {"model": "upstream-family", "percent": 100, "reset_at": reset_at.to_string()}
+            }
+        });
+        note_quota_value(&quotas, "u1", "requested-model", &payload);
+        let rows = quotas.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["model"], "requested-model");
+        assert_eq!(rows[0]["full"], true);
+    }
+
+    #[test]
+    fn a_nested_response_quota_block_is_recorded_too() {
+        let quotas = crate::throttle::Quotas::default();
+        let reset_at = crate::throttle::now_secs() + 60;
+        let payload = serde_json::json!({
+            "response": {
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "quota": {"percent": 100, "reset_at": reset_at.to_string()}
+                }
+            }
+        });
+        note_quota_value(&quotas, "u1", "requested-model", &payload);
+        assert_eq!(quotas.snapshot().len(), 1);
     }
 }

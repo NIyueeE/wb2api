@@ -23,6 +23,26 @@ const SESSION_HEADERS: [&str; 8] = [
     "conversation_id",
 ];
 
+/// The largest session key kept as plain text.
+///
+/// The key is held for the two-hour affinity window, and it can come from a
+/// header or payload field chosen by the client. A long value is replaced by a
+/// stable hash so a client cannot turn the binding table into a memory store.
+const MAX_SESSION_KEY_BYTES: usize = 256;
+
+/// Bounds a client-supplied session key.
+fn bounded_session_key(key: String) -> String {
+    if key.len() <= MAX_SESSION_KEY_BYTES {
+        return key;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("session-{hash:016x}")
+}
+
 /// Extracts the session key from the headers and the payload.
 ///
 /// The header wins when present; otherwise a well-known payload field is used;
@@ -33,7 +53,7 @@ pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                return bounded_session_key(trimmed.to_owned());
             }
         }
     }
@@ -48,7 +68,7 @@ pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
         if let Some(value) = payload.get(key).and_then(Value::as_str) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                return bounded_session_key(trimmed.to_owned());
             }
         }
     }
@@ -66,7 +86,7 @@ pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
         {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                return bounded_session_key(trimmed.to_owned());
             }
         }
     }
@@ -246,5 +266,16 @@ mod tests {
     #[test]
     fn an_empty_conversation_has_no_key() {
         assert_eq!(derive_from_messages(&[]), "");
+    }
+
+    #[test]
+    fn a_huge_client_session_key_is_bounded_and_stable() {
+        let huge = "x".repeat(10_000);
+        let headers = header_map(&[("x-session-id", &huge)]);
+        let key = extract_session_key(&headers, &serde_json::json!({}));
+        assert!(key.starts_with("session-"), "{key}");
+        assert!(key.len() <= MAX_SESSION_KEY_BYTES);
+        assert_eq!(key, extract_session_key(&headers, &serde_json::json!({})));
+        assert_ne!(key, bounded_session_key(format!("{huge}y")));
     }
 }

@@ -7,12 +7,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use regex::Regex;
 
-use crate::account::{Account, HeaderPurpose};
+use crate::account::HeaderPurpose;
 use crate::error::{Error, Result};
 use crate::identity::{self, IdentityRequest, Product};
 use crate::pool::{AccountLease, AccountPool};
 use crate::realm::Realm;
-use crate::throttle::DEFAULT_WINDOW_SECS;
 use crate::upstream::body::build_upstream_body;
 use crate::upstream::sse::{ChunkFolder, SseLineStream};
 
@@ -163,6 +162,22 @@ pub trait ChatChannel: Send + Sync + std::fmt::Debug {
     /// Returns an error when no account can serve the request, when the upstream
     /// refuses every candidate, or when the response cannot be read.
     fn chat<'a>(&'a self, request: &'a ChatRequest) -> ChannelFuture<'a>;
+}
+
+/// One non-success upstream answer, ready to be classified.
+struct UpstreamFailure<'a> {
+    /// The account that answered.
+    uid: &'a str,
+    /// The requested model.
+    model: &'a str,
+    /// The conversation binding to demote on an account-scoped refusal.
+    session_key: &'a str,
+    /// The upstream HTTP status.
+    status: u16,
+    /// The upstream body.
+    detail: &'a str,
+    /// The parsed `Retry-After`, if one came with the answer.
+    wait: Option<Duration>,
 }
 
 /// The `WorkBuddy` exit.
@@ -387,6 +402,7 @@ impl WorkBuddyChannel {
         // One turn's request id is minted outside the retry loop and reused by
         // every attempt, exactly as the official `CLI` reuses it across retries.
         let turn_request_id = identity::new_message_id();
+        let mut least_rate_wait: Option<u64> = None;
 
         for attempt in 1..=MAX_ATTEMPTS {
             // An account the upstream has already refused for this model is
@@ -405,13 +421,18 @@ impl WorkBuddyChannel {
                 // error that explains it is the one from the attempt that
                 // discovered the limit — the pool's complaint is about the
                 // consequence, not the cause.
-                Err(err) => return Err(last_error.unwrap_or(err)),
+                Err(err) => {
+                    return Err(shortest_rate_limit(
+                        last_error.unwrap_or(err),
+                        least_rate_wait,
+                    ));
+                }
             };
             let uid = lease.uid().to_owned();
             let Some(account) = self.pool.store()?.get(&uid).cloned() else {
                 continue;
             };
-
+            let attempt_started = crate::throttle::now_secs_f64();
             let mut response = match self
                 .attempt(&account, request, realm, &model, &turn_request_id)
                 .await
@@ -434,7 +455,6 @@ impl WorkBuddyChannel {
                 }
             };
             let mut status = response.status().as_u16();
-
             // A 401 is often an expired access token rather than a dead
             // credential: refresh once and retry the same account before
             // rotating away from it. The retry's own status goes through the
@@ -461,7 +481,7 @@ impl WorkBuddyChannel {
             }
 
             if (200..300).contains(&status) {
-                self.note_success(&uid);
+                self.note_success(&uid, attempt_started);
                 // A success is the upstream saying the limit is gone.
                 self.throttles.clear(&uid, &model);
                 return Ok(open_stream(response, lease, realm, &model));
@@ -470,52 +490,27 @@ impl WorkBuddyChannel {
             // moves the response.
             let wait = retry_after(response.headers());
             let detail = response.text().await.unwrap_or_default();
-            let err = Error::Upstream {
-                status,
-                detail: truncate(&detail),
-            };
             tracing::debug!("attempt {attempt}: upstream {status} from {uid}");
-            // A `403` with the upstream's account-restriction code is not a
-            // content rejection and not a bad request: the credential has been
-            // restricted, and rotating this same request through the pool is
-            // how one restriction turns into a wave. Park the account for the
-            // long window, pause the pool once more than one account has been
-            // hit, and hand the refusal to the client without another attempt.
-            if status == 403 && restriction_is_account_level(&detail) {
-                self.record_restriction(&uid, &request.session_key, &detail);
-                return Err(err);
-            }
-            if status == 429 {
-                last_error =
-                    Some(self.record_rate_limit(&uid, &model, &request.session_key, &detail, wait));
-                continue;
-            }
-            // HTTP 402 means this credential is out of redeemable credits. It is
-            // an account-scoped refusal rather than a bad request, so rotate to
-            // the next account (auto mode's ranking will prefer other balances)
-            // and refresh this account's snapshot in the background so its next
-            // ranking reflects the empty balance.
-            if status == 402 {
-                last_error =
-                    Some(self.record_insufficient_credit(&uid, &request.session_key, &detail));
-                continue;
-            }
-            // A malformed request, an unknown model, or an oversized body is
-            // the caller's problem. Rotating to another account would spend
-            // more requests to get the same refusal and would park healthy
-            // credentials for 60 seconds each.
-            if is_request_error(status) {
-                return Err(err);
-            }
-            let detail = err.to_string();
-            self.pool.demote_session(&request.session_key, Some(&uid));
-            self.note_failure(&uid, &detail);
-            last_error = Some(err);
+            self.classify_failure(
+                &UpstreamFailure {
+                    uid: &uid,
+                    model: &model,
+                    session_key: &request.session_key,
+                    status,
+                    detail: &detail,
+                    wait,
+                },
+                &mut last_error,
+                &mut least_rate_wait,
+            )?;
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            Error::NoAccount(format!("no {realm} account could serve the request"))
-        }))
+        Err(shortest_rate_limit(
+            last_error.unwrap_or_else(|| {
+                Error::NoAccount(format!("no {realm} account could serve the request"))
+            }),
+            least_rate_wait,
+        ))
     }
 
     /// Refreshes one account and retries the request against it.
@@ -578,19 +573,76 @@ impl WorkBuddyChannel {
         session_key: &str,
         detail: &str,
         wait: Option<Duration>,
+        least_rate_wait: &mut Option<u64>,
     ) -> Error {
         let until = crate::throttle::rate_limit_reset(detail)
             .map(|at| at - crate::throttle::now_secs())
             .filter(|left| *left > 0)
             .map(|left| Duration::from_secs(u64::try_from(left).unwrap_or(0)));
         let window = until.or(wait);
-        self.throttles.note(uid, model, window);
+        let clamped = self.throttles.note(uid, model, window);
         tracing::debug!("{uid} is cooling {model} for a rate limit (window {window:?})");
         self.pool.demote_session(session_key, Some(uid));
+        let wait = clamped.as_secs().max(1);
+        *least_rate_wait = Some(least_rate_wait.map_or(wait, |least| least.min(wait)));
         Error::RateLimited {
             message: truncate(detail),
-            wait: window.map_or(DEFAULT_WINDOW_SECS, |w| w.as_secs()).max(1),
+            wait,
         }
+    }
+
+    /// Records a non-success response; `Ok` means the turn should try another
+    /// account and `Err` is a refusal to hand back to the client.
+    ///
+    /// A `403` with the upstream's account-restriction code is not a content
+    /// rejection: the credential has been restricted, and rotating this same
+    /// request through the pool is how one restriction turns into a wave.
+    /// A malformed request, unknown model or oversized body is the caller's
+    /// problem; rotating would spend requests on the same refusal and park
+    /// healthy credentials. A `402` parks no account itself, but records the
+    /// exhausted credits and refreshes the snapshot while rotating.
+    fn classify_failure(
+        &self,
+        failure: &UpstreamFailure<'_>,
+        last_error: &mut Option<Error>,
+        least_rate_wait: &mut Option<u64>,
+    ) -> Result<()> {
+        let err = Error::Upstream {
+            status: failure.status,
+            detail: truncate(failure.detail),
+        };
+        if failure.status == 403 && restriction_is_account_level(failure.detail) {
+            self.record_restriction(failure.uid, failure.session_key, failure.detail);
+            return Err(err);
+        }
+        if failure.status == 429 {
+            *last_error = Some(self.record_rate_limit(
+                failure.uid,
+                failure.model,
+                failure.session_key,
+                failure.detail,
+                failure.wait,
+                least_rate_wait,
+            ));
+            return Ok(());
+        }
+        if failure.status == 402 {
+            *last_error = Some(self.record_insufficient_credit(
+                failure.uid,
+                failure.session_key,
+                failure.detail,
+            ));
+            return Ok(());
+        }
+        if is_request_error(failure.status) {
+            return Err(err);
+        }
+        let detail = err.to_string();
+        self.pool
+            .demote_session(failure.session_key, Some(failure.uid));
+        self.note_failure(failure.uid, &detail);
+        *last_error = Some(err);
+        Ok(())
     }
 
     /// Refreshes the credit snapshot after a `402` without delaying the turn.
@@ -614,8 +666,11 @@ impl WorkBuddyChannel {
     }
 
     /// Records a successful attempt without making the client pay for a disk error.
-    fn note_success(&self, uid: &str) {
-        if let Err(err) = self.pool.update(uid, Account::note_success) {
+    fn note_success(&self, uid: &str, started_at: f64) {
+        if let Err(err) = self
+            .pool
+            .update(uid, |stored| stored.note_success(started_at))
+        {
             tracing::warn!("cannot persist the success state of {uid}: {err}");
         }
     }
@@ -700,6 +755,17 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     let seconds: u64 = value.trim().parse().ok()?;
     Some(Duration::from_secs(seconds))
+}
+
+/// Reports the shortest rate-limit window observed during one turn.
+fn shortest_rate_limit(error: Error, least: Option<u64>) -> Error {
+    match error {
+        Error::RateLimited { message, wait } => Error::RateLimited {
+            message,
+            wait: least.unwrap_or(wait),
+        },
+        other => other,
+    }
 }
 
 /// Adjusts the body for the official CLI identity.///
@@ -827,5 +893,25 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("the failing channel must fail"));
         assert!(err.to_string().contains("no channel is configured"));
+    }
+
+    #[test]
+    fn a_rate_limit_reports_the_shortest_observed_window() {
+        let paced = shortest_rate_limit(
+            Error::RateLimited {
+                message: "last account".to_owned(),
+                wait: 90,
+            },
+            Some(30),
+        );
+        assert!(matches!(paced, Error::RateLimited { wait: 30, .. }));
+        let unchanged = shortest_rate_limit(
+            Error::Upstream {
+                status: 500,
+                detail: String::new(),
+            },
+            Some(30),
+        );
+        assert!(matches!(unchanged, Error::Upstream { .. }));
     }
 }

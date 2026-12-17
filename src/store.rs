@@ -162,10 +162,15 @@ impl AccountStore {
             stored.tasks_enabled = existing.tasks_enabled;
             stored.priority = existing.priority;
             stored.restricted_until = existing.restricted_until;
+            stored.restricted_set_at = existing.restricted_set_at;
             stored.added_at = existing.added_at;
             stored.last_checkin = existing.last_checkin;
             stored.last_activity_report = existing.last_activity_report;
             stored.welfare = existing.welfare;
+            // Keep the file the credential was loaded from; otherwise a
+            // re-login writes a second `<uid>.json` and the old file can win
+            // the readdir race on the next start.
+            stored.path = existing.path;
             if stored.credits.is_none() {
                 stored.credits = existing.credits;
             }
@@ -221,12 +226,14 @@ impl AccountStore {
             .iter()
             .position(|account| account.uid == uid)
             .ok_or_else(|| Error::Store(format!("no account with uid {uid}")))?;
-        let account = self.accounts.remove(position);
-        if let Some(path) = account.path
+        if let Some(path) = self.accounts[position].path.clone()
             && path.exists()
         {
+            // Delete before mutating memory: a failed unlink must not make the
+            // account disappear from dispatch while its file stays on disk.
             std::fs::remove_file(path)?;
         }
+        self.accounts.remove(position);
         Ok(())
     }
 
@@ -353,6 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_unlink_leaves_the_account_loaded() {
+        let dir = unique_dir("remove-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        store
+            .upsert(account("a1"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        store.accounts[0].path = Some(dir.clone());
+        assert!(store.remove("a1").is_err());
+        assert!(store.get("a1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_config_file_is_not_an_account() {
         let dir = unique_dir("config");
         let _ = std::fs::remove_dir_all(&dir);
@@ -474,6 +495,37 @@ mod tests {
         assert!(
             !dir.join("a1.json").exists(),
             "a second file for the same uid must not be created"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relogin_keeps_the_loaded_file_and_replaces_its_contents() {
+        let dir = unique_dir("seeded-upsert");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let seeded = dir.join("seeded.json");
+        std::fs::write(
+            &seeded,
+            serde_json::to_string(&account("a1").to_json()).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        let mut fresh = account("a1");
+        fresh.access_token = "new-token".to_owned();
+        store.upsert(fresh).unwrap_or_else(|e| panic!("{e}"));
+
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["seeded.json".to_owned()]);
+
+        let reopened = AccountStore::open(&dir).unwrap_or_else(|e| panic!("reopen: {e}"));
+        assert_eq!(
+            reopened.get("a1").map(|entry| entry.access_token.as_str()),
+            Some("new-token")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

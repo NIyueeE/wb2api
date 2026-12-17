@@ -303,9 +303,6 @@ pub async fn run_account(
                 if let Some(snapshot) = snapshot {
                     stored.credits = Some(snapshot);
                 }
-                if fetch_credits {
-                    stored.copy_refreshed_state(&account);
-                }
                 if plan.claim {
                     schedule::record_progress(
                         &mut stored.welfare,
@@ -470,7 +467,7 @@ impl WelfareRunner {
         for routine in &plan.routines {
             let log_start = report.logs.len();
             let status = match routine {
-                Routine::Checkin => self.checkin(account, &mut report).await,
+                Routine::Checkin => self.checkin(account, plan.claim, &mut report).await,
                 Routine::Activity => {
                     self.activity(account, free_model.as_ref(), &mut report)
                         .await
@@ -479,9 +476,9 @@ impl WelfareRunner {
                     self.growth(account, plan.claim, free_model.as_ref(), &mut report)
                         .await
                 }
-                Routine::Travel => self.travel(account, &mut report).await,
-                Routine::Box => self.buddy_box(account, &mut report).await,
-                Routine::Butler => self.butler(account, &mut report).await,
+                Routine::Travel => self.travel(account, plan.claim, &mut report).await,
+                Routine::Box => self.buddy_box(account, plan.claim, &mut report).await,
+                Routine::Butler => self.butler(account, plan.claim, &mut report).await,
             };
             if status == RoutineStatus::Failed {
                 let note = report.logs[log_start..]
@@ -507,9 +504,14 @@ impl WelfareRunner {
     }
 
     /// The daily check-in.
-    async fn checkin(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
+    async fn checkin(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         let checkin = Checkin::new(self.client.clone());
-        let status = match checkin.run(account).await {
+        let status = match checkin.run(account, claim).await {
             Ok(outcome) => {
                 report.logs.push(outcome.message);
                 RoutineStatus::from_ok(outcome.ok)
@@ -573,9 +575,14 @@ impl WelfareRunner {
     }
 
     /// The cat travel.
-    async fn travel(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
+    async fn travel(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         let travel = CatTravel::new(self.client.clone());
-        let status = match travel.run(account).await {
+        let status = match travel.run(account, claim).await {
             Ok(outcome) => {
                 report.logs.push(format!("猫猫日常: {}", outcome.message));
                 report.earned_credit += outcome.credit;
@@ -591,9 +598,14 @@ impl WelfareRunner {
     }
 
     /// The buddy blind boxes.
-    async fn buddy_box(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
+    async fn buddy_box(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         let box_routine = BuddyBox::new(self.client.clone());
-        let status = match box_routine.run(account).await {
+        let status = match box_routine.run(account, claim).await {
             Ok(outcome) => {
                 report.logs.push(format!("Buddy 盲盒: {}", outcome.message));
                 RoutineStatus::from_ok(outcome.ok)
@@ -608,9 +620,14 @@ impl WelfareRunner {
     }
 
     /// The streak butler.
-    async fn butler(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
+    async fn butler(
+        &self,
+        account: &mut Account,
+        claim: bool,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         let butler = StreakButler::new(self.client.clone());
-        match butler.run(account).await {
+        match butler.run(account, claim).await {
             Ok(outcome) => {
                 report.logs.push(format!("连登管家: {}", outcome.message));
                 RoutineStatus::from_ok(outcome.ok)
@@ -721,13 +738,6 @@ impl WelfareRunner {
         report: &mut WelfareReport,
     ) -> (u32, TaskState) {
         let spec = crate::welfare::tasks::spec_for(&task.code);
-        let Some(kind) = kind_for_task(task, spec) else {
-            report.logs.push(format!(
-                "⏭ 未识别的成长任务 [{}] ({})，跳过",
-                task.code, task.name
-            ));
-            return (0, TaskState::Done);
-        };
         let name = task_label(task, spec);
         if task.status == "claimed" {
             return (0, TaskState::Done);
@@ -735,12 +745,9 @@ impl WelfareRunner {
         if let Some(state) = unavailable_task_state(task, &name, report) {
             return (0, state);
         }
-        if let Some(spec) = spec
-            && !spec.unforgeable_reason.is_empty()
-        {
-            report.logs.push(unforgeable_message(task, spec, &name));
-            return (0, TaskState::Done);
-        }
+        // Claiming a completed task does not fabricate its progress. Check it
+        // before the per-kind skip so a desktop-only, real-world or unknown
+        // task the operator finished by hand is still claimed on the next scan.
         if task.current >= task.target || task.status == "completed" {
             if !claim {
                 report
@@ -749,6 +756,19 @@ impl WelfareRunner {
                 return (0, TaskState::Done);
             }
             return self.claim(account, task, report).await;
+        }
+        let Some(kind) = kind_for_task(task, spec) else {
+            report.logs.push(format!(
+                "⏭ 未识别的成长任务 [{}] ({})，跳过",
+                task.code, task.name
+            ));
+            return (0, TaskState::Done);
+        };
+        if let Some(spec) = spec
+            && !spec.unforgeable_reason.is_empty()
+        {
+            report.logs.push(unforgeable_message(task, spec, &name));
+            return (0, TaskState::Done);
         }
         if let Some(spec) = spec
             && spec.desktop_only
@@ -973,7 +993,7 @@ fn unforgeable_message(task: &GrowthTask, spec: &TaskSpec, name: &str) -> String
     } else {
         task.description.as_str()
     };
-    format!("⏭ 任务 [{name}] 需真实操作完成: {reason}, 跳过")
+    format!("⏭ 任务 [{name}] 需真实操作完成: {reason}（完成后下次检查会自动领取）")
 }
 
 /// The log line for a task that only the desktop client can advance.
@@ -988,7 +1008,7 @@ fn desktop_only_message(task: &GrowthTask, spec: &TaskSpec, name: &str) -> Strin
         task.description.as_str()
     };
     format!(
-        "⏭ 任务 [{name}] 需真实操作完成: {instruction} (深链 {})，跳过事件伪造",
+        "⏭ 任务 [{name}] 需真实操作完成: {instruction} (深链 {})，不伪造事件；完成后下次检查会自动领取",
         task.jump_url
     )
 }

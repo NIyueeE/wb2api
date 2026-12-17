@@ -219,6 +219,12 @@ pub struct Credits {
     /// Whether the numbers came from the enterprise endpoint.
     #[serde(default)]
     pub enterprise: bool,
+    /// Whether this snapshot was assembled from summary totals because a
+    /// package list was unavailable. Such rows carry no expiry information and
+    /// must not make auto mode treat the balance as permanent; it is retried and
+    /// never replaces a previously detailed snapshot.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl Credits {
@@ -285,21 +291,25 @@ impl Credits {
             updated_at,
             updated_iso: iso_stamp(updated_at),
             enterprise: false,
+            partial: false,
         }
     }
 }
 
 /// Whether one account's stored credit snapshot is due for a refresh.
 ///
-/// A missing snapshot, a zero timestamp (an imported/legacy empty object), or
-/// one older than `refresh_after` is due. The scheduler uses this to keep auto
-/// mode's ranking from running on stale data without refreshing accounts that
-/// were just updated.
+/// A missing snapshot, a zero timestamp (an imported/legacy empty object), a
+/// partial snapshot, or one older than `refresh_after` is due. The scheduler
+/// uses this to keep auto mode's ranking from running on stale data without
+/// refreshing accounts that were just updated.
 #[must_use]
 pub fn snapshot_due(account: &Account, now: i64, refresh_after: Duration) -> bool {
     let Some(credits) = account.credits.as_ref() else {
         return true;
     };
+    if credits.partial {
+        return true;
+    }
     if credits.updated_at <= 0 {
         return true;
     }
@@ -321,10 +331,10 @@ pub fn sweep_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// Refreshes and persists one account's credit snapshot.
 ///
-/// The account is re-read from the pool under the per-account refresh lock;
-/// only credential fields changed by a token refresh and the new snapshot are
-/// written back, preserving operator switches, welfare timestamps and a
-/// restriction window.
+/// The account is re-read from the pool; only the credit snapshot is written
+/// back here. A token rotation performed by the billing call is persisted by
+/// [`AuthFlow::refresh_for`] itself, so a concurrent chat/admin refresh can
+/// never be overwritten by this snapshot's pre-await copy.
 ///
 /// # Errors
 ///
@@ -358,22 +368,14 @@ pub async fn refresh_account_snapshot(
         )));
     }
     let fetched = fetch(&mut account, client, auth, pool).await;
-    let updated = account.clone();
     match fetched {
         Ok(snapshot) => {
             pool.update(uid, |stored| {
                 stored.credits = Some(snapshot.clone());
-                stored.copy_refreshed_state(&updated);
             })?;
             Ok(snapshot)
         }
-        Err(err) => {
-            if let Err(store_err) = pool.update(uid, |stored| stored.copy_refreshed_state(&updated))
-            {
-                tracing::warn!("cannot persist a rotated token for {uid}: {store_err}");
-            }
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
@@ -381,7 +383,9 @@ pub async fn refresh_account_snapshot(
 ///
 /// A `401` refreshes the token once and retries, because an expired access token
 /// is the common reason a billing call fails and it is not a reason to give up
-/// on the balance. Anything else is returned as-is.
+/// on the balance. A summary-only answer is returned as-is unless a detailed
+/// snapshot already exists; replacing that with a total lacking expiry data is
+/// refused so the existing snapshot stays in place.
 ///
 /// # Errors
 ///
@@ -392,7 +396,7 @@ pub async fn fetch(
     auth: &AuthFlow,
     pool: &AccountPool,
 ) -> Result<Credits> {
-    match fetch_once(account, client).await {
+    let fetched = match fetch_once(account, client).await {
         Err(err) if is_auth_failure(&err) => {
             let refreshed = auth
                 .refresh_for(pool, &account.uid, &account.access_token)
@@ -401,7 +405,20 @@ pub async fn fetch(
             fetch_once(account, client).await
         }
         other => other,
+    };
+    if keeps_detailed_snapshot(account.credits.as_ref(), fetched.as_ref().ok()) {
+        return Err(Error::Upstream {
+            status: 502,
+            detail: "credit package details were unavailable; kept the previous detailed snapshot"
+                .to_owned(),
+        });
     }
+    fetched
+}
+
+/// Whether a summary-only refresh would replace a previously detailed snapshot.
+fn keeps_detailed_snapshot(previous: Option<&Credits>, next: Option<&Credits>) -> bool {
+    next.is_some_and(|credits| credits.partial) && previous.is_some_and(|credits| !credits.partial)
 }
 
 /// One pass at the upstream, without the token retry.
@@ -439,15 +456,8 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
         .get("IsPaidUser")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let codes: Vec<String> = data
-        .get("Packages")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|list| {
-            list.iter()
-                .filter_map(|pkg| pkg.get("PackageCode").and_then(serde_json::Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        });
+    let summary_packages = credit_summary_packages(&data)?;
+    let codes = package_codes(summary_packages);
 
     let mut packages: Vec<CreditPackage> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -500,12 +510,9 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
 
     // A summary that carries totals but no package list still tells an operator
     // how much is left, so it is folded in rather than dropped.
+    let mut partial = false;
     if packages.is_empty() {
-        for entry in data
-            .get("Packages")
-            .and_then(serde_json::Value::as_array)
-            .map_or(&[][..], Vec::as_slice)
-        {
+        for entry in summary_packages {
             let size = number(entry.get("CycleTotalCapacity"));
             let remain = number(entry.get("CycleRemainCapacity"));
             let used = number(entry.get("CycleUsedCapacity"));
@@ -528,10 +535,36 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
                 ..CreditPackage::default()
             });
         }
+        partial = !summary_packages.is_empty();
     }
 
     sort_packages(&mut packages);
-    Ok(Credits::from_packages(packages, is_paid_user))
+    let mut credits = Credits::from_packages(packages, is_paid_user);
+    credits.partial = partial;
+    Ok(credits)
+}
+
+/// The package list a summary must carry.
+fn credit_summary_packages(data: &Value) -> Result<&[Value]> {
+    data.get("Packages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::Upstream {
+            status: 200,
+            detail: "credit summary had no Packages array".to_owned(),
+        })
+}
+
+/// The package codes named by a summary.
+fn package_codes(packages: &[Value]) -> Vec<String> {
+    packages
+        .iter()
+        .filter_map(|pkg| {
+            pkg.get("PackageCode")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// Reads and validates the credit summary's `data` object.
@@ -1301,6 +1334,28 @@ mod tests {
             credits.updated_at = 0;
         }
         assert!(snapshot_due(&account, now, Duration::from_hours(12)));
+    }
+
+    #[test]
+    fn a_partial_snapshot_is_always_due_for_a_better_read() {
+        let now = now_secs();
+        let mut account = Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "accessToken": "t",
+        }));
+        let mut credits = Credits::from_packages(Vec::new(), false);
+        credits.partial = true;
+        account.credits = Some(credits);
+        assert!(snapshot_due(&account, now, Duration::from_hours(12)));
+    }
+
+    #[test]
+    fn a_summary_only_snapshot_cannot_replace_a_detailed_one() {
+        let detailed = Credits::from_packages(Vec::new(), false);
+        let mut summary = Credits::from_packages(Vec::new(), false);
+        summary.partial = true;
+        assert!(keeps_detailed_snapshot(Some(&detailed), Some(&summary)));
+        assert!(!keeps_detailed_snapshot(None, Some(&summary)));
+        assert!(!keeps_detailed_snapshot(Some(&detailed), Some(&detailed)));
     }
 
     #[test]

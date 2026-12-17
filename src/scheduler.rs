@@ -189,7 +189,7 @@ impl Scheduler {
 
     /// Whether one account's token is near expiry and has no recent attempt.
     fn token_refresh_due(&self, account: &Account) -> bool {
-        if !account.needs_refresh() {
+        if account.token_expired || !account.needs_refresh() {
             return false;
         }
         self.last_token_refresh_attempts
@@ -280,9 +280,11 @@ impl Scheduler {
             )
             .await
             {
-                Ok(_) => {
+                Ok(snapshot) => {
                     refreshed += 1;
-                    if let Ok(mut attempts) = self.last_credit_attempts.lock() {
+                    if !snapshot.partial
+                        && let Ok(mut attempts) = self.last_credit_attempts.lock()
+                    {
                         attempts.remove(&account.uid);
                     }
                 }
@@ -444,6 +446,15 @@ mod tests {
         if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
             attempts.insert(account.uid.clone(), Instant::now());
         }
+        assert!(!scheduler.token_refresh_due(&account));
+    }
+
+    #[test]
+    fn a_dead_credential_is_not_refreshed_forever() {
+        let scheduler = test_scheduler();
+        let mut account = account();
+        account.expires_at = crate::throttle::now_secs() + 60;
+        account.token_expired = true;
         assert!(!scheduler.token_refresh_due(&account));
     }
 

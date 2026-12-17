@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::account::Account;
+use crate::account::{Account, short_uid};
 use crate::error::{Error, Result};
 use crate::realm::Realm;
 use crate::store::AccountStore;
@@ -104,6 +104,15 @@ pub fn funding_tier(account: &Account, now: i64) -> (FundingTier, Option<i64>) {
     let Some(credits) = account.credits.as_ref() else {
         return (FundingTier::Unknown, None);
     };
+    if credits.partial {
+        return if credits.has_spendable_at(now) {
+            (FundingTier::Unknown, None)
+        } else if credits.updated_at > 0 {
+            (FundingTier::Empty, None)
+        } else {
+            (FundingTier::Unknown, None)
+        };
+    }
     if credits.packages.is_empty() {
         if credits.remain > 0.0 {
             return (FundingTier::Permanent, None);
@@ -887,7 +896,7 @@ impl AccountPool {
             .map(|account| {
                 format!(
                     "{}: {}",
-                    &account.uid[..account.uid.len().min(8)],
+                    short_uid(&account.uid),
                     account.unavailable_reason()
                 )
             })
@@ -1118,6 +1127,16 @@ mod priority_tests {
 
     fn with_permanent_credits(uid: &str, priority: i32) -> Account {
         with_expiry(uid, priority, "", 10.0)
+    }
+
+    #[test]
+    fn a_partial_snapshot_is_not_treated_as_permanent() {
+        let mut account = with_permanent_credits("partial", 0);
+        if let Some(credits) = account.credits.as_mut() {
+            credits.partial = true;
+        }
+        let now = crate::throttle::now_secs();
+        assert_eq!(funding_tier(&account, now).0, FundingTier::Unknown);
     }
 
     /// A process-unique counter for test directories.

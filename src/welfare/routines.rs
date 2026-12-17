@@ -138,7 +138,7 @@ impl Checkin {
     ///
     /// Returns an error only when the request itself fails; a refusal is
     /// reported in the outcome.
-    pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
+    pub async fn run(&self, account: &mut Account, claim: bool) -> Result<RoutineOutcome> {
         let _guard = CHECKIN_LOCK.lock().await;
         if !account.can_checkin() {
             return Ok(RoutineOutcome {
@@ -160,7 +160,9 @@ impl Checkin {
         match checkin_activity(&status) {
             CheckinActivity::Ready => {}
             CheckinActivity::Already => {
-                account.last_checkin = clock::beijing_today();
+                if claim {
+                    account.last_checkin = clock::beijing_today();
+                }
                 return Ok(RoutineOutcome {
                     ok: true,
                     message: "签到: 今日已签到".to_owned(),
@@ -181,6 +183,13 @@ impl Checkin {
                     ..RoutineOutcome::default()
                 });
             }
+        }
+        if !claim {
+            return Ok(RoutineOutcome {
+                ok: true,
+                message: "签到: 今日可签到（claim=false，未执行）".to_owned(),
+                ..RoutineOutcome::default()
+            });
         }
         let url = format!("{}{CHECKIN_PATH}", realm.billing_upstream());
         let (code, message) = match self.client.post_json(&url, &headers, Some(b"{}")).await {
@@ -344,7 +353,7 @@ impl CatTravel {
     /// # Errors
     ///
     /// Returns an error only when the request itself fails.
-    pub async fn run(&self, account: &mut Account) -> Result<RoutineOutcome> {
+    pub async fn run(&self, account: &mut Account, claim: bool) -> Result<RoutineOutcome> {
         let base = account.chat_base_url();
         let headers = account.headers(HeaderPurpose::Chat);
         let status_url = format!("{base}/activity/growth/buddy/travel/status");
@@ -365,6 +374,14 @@ impl CatTravel {
             .to_owned();
 
         if state == "arrived" {
+            if !claim {
+                return Ok(RoutineOutcome {
+                    ok: true,
+                    action: "claim-skipped".to_owned(),
+                    message: "旅行归来，未领取奖励（claim=false）".to_owned(),
+                    ..RoutineOutcome::default()
+                });
+            }
             let claim_url = format!("{base}/activity/growth/buddy/travel/claim");
             let payload = self
                 .client
@@ -487,7 +504,7 @@ impl BuddyBox {
     /// # Errors
     ///
     /// Returns an error only when the request itself fails.
-    pub async fn run(&self, account: &Account) -> Result<RoutineOutcome> {
+    pub async fn run(&self, account: &Account, claim: bool) -> Result<RoutineOutcome> {
         let base = account.chat_base_url();
         let headers = account.headers(HeaderPurpose::Chat);
         let quota_url = format!("{base}/v2/activity/growth/buddy/quota");
@@ -507,6 +524,14 @@ impl BuddyBox {
                 ok: true,
                 action: "idle".to_owned(),
                 message: "成长能量不足以开启 Buddy 盲盒".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
+        if !claim {
+            return Ok(RoutineOutcome {
+                ok: true,
+                action: "claim-skipped".to_owned(),
+                message: "已跳过开启 Buddy 盲盒（claim=false）".to_owned(),
                 ..RoutineOutcome::default()
             });
         }
@@ -568,17 +593,21 @@ impl StreakButler {
     /// # Errors
     ///
     /// Returns an error only when a request fails in a way the caller must see.
-    pub async fn run(&self, account: &Account) -> Result<RoutineOutcome> {
+    pub async fn run(&self, account: &Account, claim: bool) -> Result<RoutineOutcome> {
         let base = account.chat_base_url();
         let headers = account.headers(HeaderPurpose::Chat);
         let mut log = Vec::new();
 
         self.makeup_yesterday(&base, &headers, &mut log).await;
-        self.claim_gifts(&base, account, &mut log).await;
-        self.redeem_tiers(&base, &headers, &mut log).await;
-        let drawn = self.draw_lottery(&base, &headers, &mut log).await;
-        if drawn > 0 {
-            log.push(format!("完成成长抽奖 {drawn} 次"));
+        if claim {
+            self.claim_gifts(&base, account, &mut log).await;
+            self.redeem_tiers(&base, &headers, &mut log).await;
+            let drawn = self.draw_lottery(&base, &headers, &mut log).await;
+            if drawn > 0 {
+                log.push(format!("完成成长抽奖 {drawn} 次"));
+            }
+        } else {
+            log.push("领取已关闭，跳过礼包、档位兑换和抽奖".to_owned());
         }
 
         Ok(RoutineOutcome {

@@ -949,15 +949,18 @@ impl ResponsesStreamConverter {
         }
         self.close_message(&mut frames);
 
+        let incomplete = reason == "length";
         let mut response = self.response("completed");
-        if reason == "length" {
+        if incomplete {
             response["status"] = Value::String("incomplete".to_owned());
             response["incomplete_details"] = serde_json::json!({"reason": "max_output_tokens"});
         }
-        frames.push(self.event(
-            "response.completed",
-            serde_json::json!({"response": response}),
-        ));
+        let event = if incomplete {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        frames.push(self.event(event, serde_json::json!({"response": response})));
         frames
     }
 
@@ -1525,7 +1528,7 @@ mod tests {
             .find(|frame| {
                 matches!(
                     frame.event.as_deref(),
-                    Some("response.completed" | "response.failed")
+                    Some("response.incomplete" | "response.failed")
                 )
             })
             .map_or(Value::Null, frame_json);
@@ -1535,6 +1538,31 @@ mod tests {
         assert!(
             output.iter().all(|item| item["type"] != "function_call"),
             "the truncated call must not survive: {completed}"
+        );
+        assert_eq!(completed["type"], "response.incomplete");
+        assert_eq!(completed["response"]["status"], "incomplete");
+    }
+
+    #[test]
+    fn a_length_stop_emits_response_incomplete() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.incomplete")),
+            "{frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.completed")),
+            "{frames:?}"
         );
     }
 

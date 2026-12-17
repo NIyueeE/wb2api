@@ -152,6 +152,9 @@ async fn serve(
     .with_logs(log_ring.clone())
     .with_stats(std::sync::Arc::new(wb2api::stats::Stats::new()))
     .with_throttles(std::sync::Arc::clone(&throttles))
+    // Stream pumps record quota windows through the API state; the dispatcher
+    // consults its own registry before leasing. Both must be the same one.
+    .with_quotas(std::sync::Arc::clone(&quotas))
     .with_model_list(settings.advertised_models.clone());
     let still_bootstrap = state
         .password

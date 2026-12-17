@@ -82,7 +82,7 @@ pub async fn chat_completions(
         target: "wb2api::chat",
         family = "chat",
         model = %model,
-        account = %&uid[..uid.len().min(8)],
+        account = %crate::account::short_uid(&uid),
         stream = want_stream,
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "chat request accepted"
@@ -105,7 +105,7 @@ pub async fn chat_completions(
             if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
                 state.stats.note_usage(&model, &uid, prompt, completion);
             }
-            super::stats::note_quota_value(&state.quotas, &uid, &folded);
+            super::stats::note_quota_value(&state.quotas, &uid, &model, &folded);
             Json(folded).into_response()
         }
         Err(err) => ApiError::openai(err).into_response(),
@@ -178,10 +178,10 @@ fn chat_frames(
             if chunk.finish_reason().is_some() {
                 saw_finish = true;
             }
+            super::stats::note_quota_value(&quotas, &uid, &model, &chunk.value);
             reasoning.normalize(&mut chunk);
             for frame in converter.feed(&chunk) {
                 super::stats::note_frame(&stats, &model, &uid, &frame.data);
-                super::stats::note_quota(&quotas, &uid, &frame.data);
                 if tx.send(Ok(sse_event(frame))).await.is_err() {
                     return;
                 }
@@ -197,7 +197,6 @@ fn chat_frames(
         };
         for frame in frames {
             super::stats::note_frame(&stats, &model, &uid, &frame.data);
-            super::stats::note_quota(&quotas, &uid, &frame.data);
             if tx.send(Ok(sse_event(frame))).await.is_err() {
                 return;
             }

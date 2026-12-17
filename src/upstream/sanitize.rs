@@ -184,7 +184,7 @@ pub(super) fn sanitize_text(text: &str, identity: bool) -> String {
     out = out.replace("To give feedback,", "To provide feedback,");
     out = out.replace("11128", "11-128");
     out = sanitize_headers(&out);
-    out.trim().to_owned()
+    if identity { out.trim().to_owned() } else { out }
 }
 
 /// Replaces every match of an optional pattern.
@@ -260,12 +260,13 @@ const BILLING_HEADER_KEYS: [&str; 2] = ["x-anthropic-billing-header", "x-anthrop
 /// Drops every line that is nothing but the header and its value.
 fn drop_header_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        if is_header_line(line) {
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        if is_header_line(content) {
             continue;
         }
         out.push_str(line);
-        out.push('\n');
     }
     out
 }
@@ -657,6 +658,12 @@ mod tests {
             "`anthropic-header`"
         );
         assert_eq!(sanitize_text("x-anthropic-billing-hdr: cch=1;", false), "");
+    }
+
+    #[test]
+    fn a_user_text_with_a_marker_keeps_its_whitespace() {
+        let text = "  indented\nvacc_cc_inate the docs\n  ";
+        assert_eq!(sanitize_text(text, false), text);
     }
 
     #[test]

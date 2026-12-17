@@ -221,12 +221,15 @@ pub fn build_upstream_body(payload: &Value) -> Value {
     strip_noise_fields(&mut body);
 
     body.insert("stream".to_owned(), Value::Bool(true));
-    body.entry("stream_options").or_insert_with(|| {
-        Value::Object(Map::from_iter([(
-            "include_usage".to_owned(),
-            Value::Bool(true),
-        )]))
-    });
+    let options = body
+        .entry("stream_options")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !options.is_object() {
+        *options = Value::Object(Map::new());
+    }
+    if let Some(options) = options.as_object_mut() {
+        options.insert("include_usage".to_owned(), Value::Bool(true));
+    }
     Value::Object(body)
 }
 
@@ -1686,6 +1689,15 @@ mod tests {
         let out =
             body(r#"{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}]}"#);
         assert_eq!(out["stream"], true);
+    }
+
+    #[test]
+    fn a_client_include_usage_choice_is_overridden() {
+        let out = body(
+            r#"{"model":"m","stream_options":{"include_usage":false,"other":1},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["stream_options"]["include_usage"], true);
+        assert_eq!(out["stream_options"]["other"], 1);
     }
 
     #[test]

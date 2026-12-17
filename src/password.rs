@@ -37,7 +37,7 @@ const SALT_LEN: usize = 16;
 pub const MIN_PASSWORD_LEN: usize = 12;
 
 /// The stored password record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasswordRecord {
     /// The hex-encoded derived key.

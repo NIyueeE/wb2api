@@ -26,7 +26,12 @@ use crate::pool::{AccountPool, PoolMode};
 use crate::realm::Realm;
 use crate::welfare::WelfareRunner;
 
-/// Serialises admin password changes across concurrent requests.
+/// Serialises admin password changes, and the final record check of a login.
+///
+/// Logins do their expensive verification outside this lock, then re-check the
+/// record and issue the session while holding it. A password change holds it
+/// while swapping the record and revoking sessions, so the two transitions
+/// cannot interleave.
 static PASSWORD_CHANGE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -905,8 +910,6 @@ pub async fn session_start(
     let Some(password) = body.password.filter(|value| !value.is_empty()) else {
         return deny();
     };
-    // Clone the record and drop the lock before the derivation, so a password
-    // change on another connection is never blocked behind 600,000 iterations.
     let record = match state.password.lock() {
         Ok(record) => record.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
@@ -923,6 +926,18 @@ pub async fn session_start(
     if !ok {
         return deny();
     }
+    // The password may have been replaced while PBKDF2 was running. Re-check
+    // under the change lock before issuing a session: a login verified against
+    // the old password must not mint a session after the change revoked every
+    // session. The check and issue stay under the same lock.
+    let _change_guard = PASSWORD_CHANGE_LOCK.lock().await;
+    let current = match state.password.lock() {
+        Ok(record) => record.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    if current != record {
+        return deny();
+    }
     state.login_limiter.clear();
     let token = state.sessions.issue();
     // A sign-in is the one event an operator wants in the record even when
@@ -931,7 +946,7 @@ pub async fn session_start(
     Json(serde_json::json!({
         "token": token,
         "expiresInSecs": state.settings.session_ttl.as_secs(),
-        "mustChange": record.is_bootstrap(),
+        "mustChange": current.is_bootstrap(),
     }))
     .into_response()
 }

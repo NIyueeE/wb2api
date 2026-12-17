@@ -68,9 +68,9 @@ pub async fn recent(
             "invalid log query: since and limit must be non-negative integers",
         );
     };
-    let lines = state.logs.since(query.after(), query.limit());
+    let (lines, seq) = state.logs.since_page(query.after(), query.limit());
     Json(serde_json::json!({
-        "seq": state.logs.latest(),
+        "seq": seq,
         "lines": lines.iter().map(LogLine::to_json).collect::<Vec<_>>(),
     }))
     .into_response()

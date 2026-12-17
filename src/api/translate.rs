@@ -795,9 +795,6 @@ pub fn estimate_input_tokens(chat: &Value) -> i64 {
     if let Some(messages) = chat.get("messages").and_then(Value::as_array) {
         for message in messages {
             total += estimate_text(&serde_json::to_string(message).unwrap_or_default());
-            if let Some(calls) = message.get("tool_calls") {
-                total += estimate_text(&serde_json::to_string(calls).unwrap_or_default());
-            }
         }
     }
     if let Some(tools) = chat.get("tools") {
@@ -1206,6 +1203,18 @@ mod tests {
             serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
         assert!(estimate_input_tokens(&chat) > 0);
         assert_eq!(estimate_input_tokens(&serde_json::json!({})), 0);
+    }
+
+    #[test]
+    fn tool_calls_are_not_counted_twice() {
+        let message = serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}}],
+        });
+        let expected = estimate_text(&serde_json::to_string(&message).unwrap_or_default());
+        let chat = serde_json::json!({"model": "m", "messages": [message]});
+        assert_eq!(estimate_input_tokens(&chat), expected);
     }
 }
 
