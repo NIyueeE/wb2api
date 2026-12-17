@@ -47,8 +47,9 @@ the scope was later extended for the planned control panel:
 - For API-only validation start with `WB_WELFARE_ENABLED=false` and, unless the
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
-- The license is MIT. A release exists only when a `v*` tag exists; the
-  manifest is `0.1.0` and no release tag has been published.
+- The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
+  `v0.1.0` (2026-12-17) is the first release. The repository, release assets
+  and the GHCR package are private.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
   database. One process owns an accounts directory.
@@ -108,6 +109,9 @@ the scope was later extended for the planned control panel:
   `GET /admin/accounts` adds `personalWelfare`; the Activity tasks card shows
   only personal, task-enabled accounts and has a separate check spinner.
   Docs examples now show daily attempts and the `tasks` block.
+- **v0.1.0 is the first release (2026-12-17).** The release state is dated in
+  `CHANGELOG.md`; the repository, GitHub Release assets and GHCR package remain
+  private.
 - **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
   Generic growth chat/expert/automation/desktop-chain events now use an
   explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the

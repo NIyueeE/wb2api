@@ -13,15 +13,16 @@
 
 两个容器部署文件都直接从 GitHub Container Registry 拉取已发布镜像
 （`ghcr.io/niyueee/wb2api`），不会在本地构建镜像。镜像与发布归档由 `v*` tag 生成
-（见[发布](release.zh.md)）；首个发布是 `v0.1.0`。在该 tag 发布之前不会产生
-任何产物：GHCR 包与下载链接都为空。`:latest` 跟随稳定版发布，预发布只发布自己的
-`vX.Y.Z-rc.N` tag。生产环境请固定版本 tag。
+（见[发布](release.zh.md)）；当前发布是 `v0.1.0`。仓库是私有的，所以 GitHub
+Release、下载链接、SBOM 与 attestation 只对拥有仓库访问权限的用户可见；GHCR 包
+也是私有。`:latest` 跟随稳定版发布，预发布只发布自己的 `vX.Y.Z-rc.N` tag。
+生产环境请固定版本 tag。
 
 ## 开始之前
 
-- **镜像仓库访问。** GHCR 包初始为私有。请在包设置里把 `wb2api` 包改为公开，
-  或者在拉取前让容器引擎登录：`podman login ghcr.io` /
-  `docker login ghcr.io`。
+- **镜像仓库访问。** GHCR 包与发布产物都是私有的。拉取前先让容器引擎登录
+  （`podman login ghcr.io` / `docker login ghcr.io`），下载发布产物前先登录
+  GitHub。请保持本仓库的包为私有。
 - **状态目录。** 需要跨重启保留的内容全部在 accounts 目录里：OAuth 凭证、
   管理口令摘要、面板设置、托管 API Key 和可选的 `config.json`。请把整个目录
   作为一个单位备份并保持权限 `0700`。全新的空目录会在首次启动时生成新的

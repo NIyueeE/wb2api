@@ -14,16 +14,18 @@ three supported deployment paths:
 Both container manifests pull the published image directly from GitHub
 Container Registry (`ghcr.io/niyueee/wb2api`); they never build a local image. Images and
 release archives are created by `v*` releases ([Release](release.md)); the
-first release is `v0.1.0`. Nothing is published before that tag exists: both
-the GHCR package and the download links are empty until a release is cut.
-`:latest` follows stable releases, while prereleases publish only their
-`vX.Y.Z-rc.N` tag. Pin a version tag for production.
+current release is `v0.1.0`. The repository is private, so its GitHub Release,
+download links, SBOM and attestations are visible only to users with repository
+access; the GHCR package is private too. `:latest` follows stable releases,
+while prereleases publish only their `vX.Y.Z-rc.N` tag. Pin a version tag for
+production.
 
 ## Before you start
 
-- **Registry access.** GHCR packages start private. Either make the `wb2api`
-  package public in its package settings, or authenticate the engine before
-  pulling: `podman login ghcr.io` / `docker login ghcr.io`.
+- **Registry access.** The GHCR package and release assets are private.
+  Authenticate the engine before pulling (`podman login ghcr.io` / `docker login
+  ghcr.io`) and sign in to GitHub to download release assets. Keep this
+  repository's package private.
 - **State directory.** Everything that must survive a restart lives in the
   accounts directory: OAuth credentials, the admin password digest, panel
   settings, managed API keys and optional `config.json`. Back it up as one

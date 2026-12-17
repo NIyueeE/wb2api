@@ -2,8 +2,8 @@
 
 > [English](release.md) | 简体中文
 
-发布由标签触发。这个仓库还没有发布标签；第一个标签只能是 `v0.1.0`，并与
-`Cargo.toml` 一致。发布一个版本 = 一次审查 + 一次标签推送:
+发布由标签触发。首个发布是 `v0.1.0`（2026-12-17），并与 `Cargo.toml` 一致。
+发布一个版本 = 一次审查 + 一次标签推送:
 
 ```bash
 just tag                 # 发布审查,然后创建本地 vX.Y.Z 标签
@@ -27,6 +27,9 @@ macOS arm64 与 x86_64、Windows x86_64。二进制名来自 `Cargo.toml`;releas
 `build.rs` 在编译 Rust 目标前运行 `bun run build`。`web/dist` 不提交;发布
 归档和 scratch GHCR 镜像仍只含一个二进制,运行时不依赖 Bun、Node 或静态目录。
 Bun 只是构建期前置条件。
+
+这个仓库是私有的，所以 GitHub Release、发布产物、校验和、SBOM 与 attestation
+只对拥有仓库访问权限的用户可见。GHCR 包也保持私有；本仓库不要把它改成公开。
 
 ## 标签审查
 
@@ -63,9 +66,9 @@ smoke test。[Containerfile](../Containerfile) 是镜像配方;构建上下文�
 [部署](deploy.zh.md)。OCI `org.opencontainers.image.source` label
 会把包链接到仓库。
 
-GHCR 包的可见性是仓库设置:首次推送会创建 private 包。如果模板要公开发布,
-在包设置里改成 public。要加 `linux/arm64`,把第二个 musl 二进制放进
-`bin/arm64`,并用 buildx 扩展 recipe。
+GHCR 包的可见性是仓库设置:首次推送会创建 private 包。本仓库保持该包为私有。
+派生模板如果需要公开镜像,可以在自己的包设置里修改可见性。要加 `linux/arm64`,
+把第二个 musl 二进制放进 `bin/arm64`,并用 buildx 扩展 recipe。
 
 镜像 job 在所有发布二进制之后、draft release 发布之前运行。它失败时,GitHub
 Release 会保持 draft。

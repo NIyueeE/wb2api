@@ -2,9 +2,8 @@
 
 > English | [简体中文](release.zh.md)
 
-Releases are tag-driven. This checkout has no release tag yet; the first tag
-can only be `v0.1.0`, matching `Cargo.toml`. Cutting a release is a review
-plus a tag push:
+Releases are tag-driven. The first release is `v0.1.0` (2026-12-17), matching
+`Cargo.toml`. Cutting a release is a review plus a tag push:
 
 ```bash
 just tag                 # release review, then create the local vX.Y.Z tag
@@ -29,6 +28,10 @@ runs `bun install --frozen-lockfile`, and lets `build.rs` run `bun run build`
 before the Rust target is compiled. `web/dist` is not committed; the release
 archives and the scratch GHCR image still contain one binary and need no Bun,
 Node or static directory at runtime. Bun is a build prerequisite only.
+
+This repository is private, so its GitHub Release, assets, checksums, SBOM and
+attestations are visible only to users with repository access. The GHCR package
+stays private too; keep its visibility private for this repository.
 
 ## Tag review
 
@@ -72,9 +75,10 @@ The OCI `org.opencontainers.image.source` label links the package to the
 repository.
 
 GHCR package visibility is a repository setting: the first push creates a
-private package. Make it public in the package settings if the template should
-publish publicly. To add `linux/arm64`, build a second musl binary into
-`bin/arm64` and extend the recipe with buildx.
+private package. This repository keeps that package private. A derived template
+that wants a public image can change the package visibility in its settings.
+To add `linux/arm64`, build a second musl binary into `bin/arm64` and extend the
+recipe with buildx.
 
 The image job runs after every release binary and before the draft release is
 published. If it fails, the GitHub Release stays a draft.
