@@ -58,6 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compatibility event builders for campaigns that return. Usage now states the
   current live task snapshot and the desktop-only, real-world-action and
   unknown/retired categories that cannot be automated.
+- **Growth task reports now use a free model and live resource metadata.**
+  Welfare still completes growth progress with event reports and never calls a
+  chat/model endpoint; canvas and expert reports keep `cost: 0`. Generic chat,
+  expert, automation and desktop-chain reports now name an explicitly free
+  model from the live catalogue resolved once per cycle (bundled free fallback)
+  instead of hard-coded `deepseek-v4-flash`/`fast-model` fields;
+  `Model_chat_GLM5.2` and `black_cat` still name their required model in the
+  event, but no model is invoked. Expert ids are read from the task's deep
+  link or description (`deeplink` supported) before the legacy fallback table,
+  so new `expert_use_*` tasks can run without a catalogue row; library,
+  playbook, skill, theme and template values likewise prefer live metadata
+  over the fallback constants. Usage and architecture document the rules, and
+  unit tests cover free-model selection, model propagation, dynamic expert
+  classification, metadata precedence and zero-cost reports.
 - **Account priority is now a drag-and-drop block order in the control panel.**
   The per-account numeric priority input is gone. The accounts list is sorted
   highest-priority-first and every row has a drag handle; dropping a block above

@@ -1201,6 +1201,27 @@ library, theme, automation and playbook tasks, and the night-only `black_cat`
 inside 23:00–08:00 Beijing). `claim: false` stops before claiming; an already
 claimed task is left alone.
 
+**No model calls, and no hard-coded paid models.** Welfare completes growth
+tasks by reporting desktop-shaped events to the growth report endpoint; it
+never calls a chat/model endpoint, so completing a task spends no credits.
+Canvas and expert reports carry `cost: 0`. Generic chat, expert, automation
+and desktop-chain events name a zero-credit model resolved from the live
+catalogue once per cycle (the bundled free model is the fallback), instead of
+fixed possibly billed ids such as `deepseek-v4-flash` or `fast-model`. The
+model-specific `Model_chat_GLM5.2` and night-only `black_cat` campaigns name
+the model they require, but still only in the report metadata — no model is
+invoked. The buddy-box routine spends growth energy, not credits.
+
+**Live metadata before constants.** The task title, instruction, target,
+reward, progress and validity window come from the live API and drive the logs.
+The expert id is read from the task's deep link (including a nested
+`deeplink`) or description before the fallback table, so a moved campaign or a
+new `expert_use_*` task can run without a catalogue row. Library, playbook,
+skill, theme and template resource values are likewise read from query
+parameters in the task link or instruction first, then fall back to the
+constants in `welfare::events`. Unknown non-expert codes are logged with their
+title and skipped rather than guessed.
+
 Three groups need manual work:
 
 - **Desktop-client actions**: `Buddy_App`, `Buddy_App_QQ` and

@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::account::{Account, HeaderPurpose};
+use crate::catalog::ModelChoice;
 use crate::clock;
 use crate::error::Result;
 use crate::http::HttpClient;
@@ -279,9 +280,16 @@ impl ActivityReport {
         &self,
         account: &mut Account,
         growth: &crate::welfare::tasks::GrowthClient,
+        model: Option<&ModelChoice>,
     ) -> Result<RoutineOutcome> {
-        let event =
-            crate::welfare::events::build_events(account, crate::welfare::tasks::TaskKind::Chat, 0);
+        let event = crate::welfare::events::build_events_with(
+            account,
+            crate::welfare::tasks::TaskKind::Chat,
+            0,
+            None,
+            model,
+            None,
+        );
         if !growth.report(account, &event).await? {
             return Ok(RoutineOutcome {
                 ok: false,

@@ -7,18 +7,33 @@
 use serde_json::{Map, Value};
 
 use crate::account::Account;
-use crate::welfare::tasks::TaskKind;
+use crate::catalog::ModelChoice;
+use crate::welfare::tasks::{TaskKind, metadata_value};
 
-/// The library document the `Library_read` task reports.
+/// The library document the `Library_read` task falls back to.
 const LIBRARY_DOC_URL: &str = "https://www.workbuddy.cn/space/d/o0KWYeynteVv06UnAZqIFm";
+
+/// The live task metadata an event builder may use.
+///
+/// Campaigns change resource ids far more often than they change the event
+/// schema, so ids are read from the task's deep link or instruction first and
+/// the constants below are only fallbacks.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskContext<'a> {
+    /// The task's live deep link.
+    pub jump_url: &'a str,
+    /// The task's live instruction text.
+    pub description: &'a str,
+}
 
 /// The events one task needs, in the order the desktop client would send them.
 ///
 /// `index` is the repetition number inside one task, and drives the rotating
-/// expert and team ids.
+/// expert and team ids. These convenience wrappers use the bundled free model;
+/// production callers pass the live free model with [`build_events_with`].
 #[must_use]
 pub fn build_events(account: &Account, kind: TaskKind, index: u32) -> Vec<Value> {
-    build_events_for(account, kind, index, None)
+    build_events_with(account, kind, index, None, None, None)
 }
 
 /// Builds the events with an optional fixed expert for an activity task.
@@ -30,35 +45,81 @@ pub fn build_events_for(
     account: &Account,
     kind: TaskKind,
     index: u32,
-    expert: Option<(&'static str, &'static str)>,
+    expert: Option<(&str, &str)>,
 ) -> Vec<Value> {
+    build_events_with(account, kind, index, expert, None, None)
+}
+
+/// Builds events with a live free model and optional task-supplied metadata.
+///
+/// `model` is the zero-credit model the event names for generic chat, expert,
+/// automation and desktop-chain events. Model-specific tasks (`ModelChat` and
+/// `NightChat`) keep the model their campaign requires. `source_url` is the
+/// live task's jump URL, used where an event names a document. No branch makes
+/// a model request: these are growth reports only, so no credit is spent.
+#[must_use]
+pub fn build_events_with(
+    account: &Account,
+    kind: TaskKind,
+    index: u32,
+    expert: Option<(&str, &str)>,
+    model: Option<&ModelChoice>,
+    context: Option<TaskContext<'_>>,
+) -> Vec<Value> {
+    let free = model
+        .cloned()
+        .unwrap_or_else(|| default_free_model(account));
+    let required = required_model();
     let expert = match kind {
         TaskKind::Lighthouse => expert.or(Some(("ex_2cvvUZQhDyeJ", "腾讯轻量云专家"))),
         _ => expert,
     };
     match kind {
         TaskKind::Canvas => vec![canvas_event(account)],
-        TaskKind::Template => vec![template_event(account, index)],
+        TaskKind::Template => vec![template_event(account, index, context)],
         TaskKind::Expert | TaskKind::Lighthouse => {
-            vec![expert_event(account, index, "agent", expert)]
+            vec![expert_event(account, index, "agent", expert, &free)]
         }
-        TaskKind::Team => vec![expert_event(account, index, "team", expert)],
-        TaskKind::Skill => vec![skill_event(account)],
-        TaskKind::Automation => vec![automation_event(account)],
-        TaskKind::Playbook => playbook_events(account),
-        TaskKind::Chat => vec![chat_event(
-            account,
-            "deepseek-v4-flash",
-            "DeepSeek V4 Flash",
-            "craft",
-        )],
-        TaskKind::ModelChat => vec![chat_event(account, "glm-5.2", "GLM-5.2", "craft")],
-        TaskKind::NightChat => vec![chat_event(account, "glm-5.2", "GLM-5.2", "night")],
-        TaskKind::DesktopChat => desktop_chat_events(account),
-        TaskKind::Library => vec![library_event(account)],
-        TaskKind::Skin => vec![skin_event(account)],
+        TaskKind::Team => vec![expert_event(account, index, "team", expert, &free)],
+        TaskKind::Skill => vec![skill_event(account, context)],
+        TaskKind::Automation => vec![automation_event(account, &free)],
+        TaskKind::Playbook => playbook_events(account, context),
+        TaskKind::Chat => vec![chat_event(account, &free, "craft")],
+        TaskKind::ModelChat => vec![chat_event(account, &required, "craft")],
+        TaskKind::NightChat => vec![chat_event(account, &required, "night")],
+        TaskKind::DesktopChat => desktop_chat_events(account, &free),
+        TaskKind::Library => vec![library_event(account, context)],
+        TaskKind::Skin => vec![skin_event(account, context)],
         TaskKind::BuddyApp => vec![buddy_app_event(account)],
     }
+}
+
+/// The model a task-specific campaign requires; these events still only
+/// report metadata and never call the model.
+fn required_model() -> ModelChoice {
+    ModelChoice {
+        id: "glm-5.2".to_owned(),
+        name: "GLM-5.2".to_owned(),
+    }
+}
+
+/// The bundled catalogue's free model, used when no live choice is supplied.
+fn default_free_model(account: &Account) -> ModelChoice {
+    let entries = crate::catalog::bundled(account.realm_enum());
+    crate::catalog::first_free(&entries).map_or_else(
+        || ModelChoice {
+            id: "hy4free".to_owned(),
+            name: "Hy4".to_owned(),
+        },
+        |entry| ModelChoice {
+            id: entry.id.clone(),
+            name: if entry.name.is_empty() {
+                entry.id.clone()
+            } else {
+                entry.name.clone()
+            },
+        },
+    )
 }
 
 /// Picks the expert id for one repetition.
@@ -93,14 +154,16 @@ fn canvas_event(account: &Account) -> Value {
 }
 
 /// A template was used.
-fn template_event(account: &Account, index: u32) -> Value {
+fn template_event(account: &Account, index: u32, context: Option<TaskContext<'_>>) -> Value {
     let (conversation, request) = ids();
+    let name = context_value(context, &["templateName", "template_name"])
+        .unwrap_or_else(|| "幻灯片".to_owned());
     event(
         "agent_task_created_with_template",
         &[
             ("isCustomModel", "true".to_owned()),
             ("id", index.to_string()),
-            ("name", "幻灯片".to_owned()),
+            ("name", name),
             ("requestId", request),
             ("conversationId", conversation),
             ("userId", account.uid.clone()),
@@ -113,7 +176,8 @@ fn expert_event(
     account: &Account,
     index: u32,
     expert_type: &str,
-    expert: Option<(&'static str, &'static str)>,
+    expert: Option<(&str, &str)>,
+    model: &ModelChoice,
 ) -> Value {
     let (conversation, request) = ids();
     let (id, name) = expert.unwrap_or_else(|| {
@@ -142,27 +206,31 @@ fn expert_event(
             ("conversationId", conversation),
             ("requestId", request.clone()),
             ("messageId", request),
-            ("requestModelId", "deepseek-v4-flash".to_owned()),
-            ("requestModelName", "DeepSeek V4 Flash".to_owned()),
+            ("requestModelId", model.id.clone()),
+            ("requestModelName", model.name.clone()),
             ("userId", account.uid.clone()),
         ],
     )
 }
 
 /// A skill was tried.
-fn skill_event(account: &Account) -> Value {
+fn skill_event(account: &Account, context: Option<TaskContext<'_>>) -> Value {
+    let skill_id = context_value(context, &["skillId", "skill_id"])
+        .unwrap_or_else(|| "skill_2096525080079265792".to_owned());
+    let name =
+        context_value(context, &["skillName", "skill_name"]).unwrap_or_else(|| "pptx".to_owned());
     event(
         "skill_info",
         &[
-            ("skillId", "skill_2096525080079265792".to_owned()),
-            ("name", "pptx".to_owned()),
+            ("skillId", skill_id),
+            ("name", name),
             ("userId", account.uid.clone()),
         ],
     )
 }
 
 /// An automation was created.
-fn automation_event(account: &Account) -> Value {
+fn automation_event(account: &Account, model: &ModelChoice) -> Value {
     let (conversation, request) = ids();
     event(
         "automated_task_create_suc",
@@ -170,7 +238,7 @@ fn automation_event(account: &Account) -> Value {
             ("name", "每周工作整理".to_owned()),
             ("type", "cron".to_owned()),
             ("source", "manually".to_owned()),
-            ("modelId", "deepseek-v4-flash".to_owned()),
+            ("modelId", model.id.clone()),
             ("modelIsThinking", "false".to_owned()),
             ("conversationId", conversation),
             ("requestId", request),
@@ -186,15 +254,22 @@ fn automation_event(account: &Account) -> Value {
 }
 
 /// An inspiration case was opened and its prompt sent.
-fn playbook_events(account: &Account) -> Vec<Value> {
+fn playbook_events(account: &Account, context: Option<TaskContext<'_>>) -> Vec<Value> {
     let (conversation, request) = ids();
     let now = now_millis();
+    let playbook_id = context_value(context, &["playbookId", "caseId", "playbook_id", "case_id"])
+        .unwrap_or_else(|| "worker-ledger-freedom-dashboard".to_owned());
+    let playbook_name = context_value(
+        context,
+        &["playbookName", "caseName", "playbook_name", "case_name"],
+    )
+    .unwrap_or_else(|| "打工人小账本".to_owned());
     vec![
         event(
             "playbook_cta_click",
             &[
-                ("id", "worker-ledger-freedom-dashboard".to_owned()),
-                ("name", "打工人小账本".to_owned()),
+                ("id", playbook_id.clone()),
+                ("name", playbook_name.clone()),
                 ("type", "document".to_owned()),
                 ("categoryId", String::new()),
                 ("categoryName", String::new()),
@@ -210,8 +285,8 @@ fn playbook_events(account: &Account) -> Vec<Value> {
             "playbook_prompt_send",
             now + 50,
             &[
-                ("id", "worker-ledger-freedom-dashboard".to_owned()),
-                ("name", "打工人小账本".to_owned()),
+                ("id", playbook_id),
+                ("name", playbook_name),
                 ("type", "document".to_owned()),
                 ("categoryId", String::new()),
                 ("categoryName", String::new()),
@@ -230,7 +305,7 @@ fn playbook_events(account: &Account) -> Vec<Value> {
 }
 
 /// A chat was started, optionally in night mode.
-fn chat_event(account: &Account, model_id: &str, model_name: &str, mode: &str) -> Value {
+fn chat_event(account: &Account, model: &ModelChoice, mode: &str) -> Value {
     let (conversation, request) = ids();
     event(
         "chat_request_send",
@@ -239,8 +314,8 @@ fn chat_event(account: &Account, model_id: &str, model_name: &str, mode: &str) -
             ("conversationId", conversation),
             ("requestId", request),
             ("inputLength", "12".to_owned()),
-            ("requestModelId", model_id.to_owned()),
-            ("requestModelName", model_name.to_owned()),
+            ("requestModelId", model.id.clone()),
+            ("requestModelName", model.name.clone()),
             ("isPlan", "false".to_owned()),
             ("agentName", "default".to_owned()),
             ("agentType", "conversation".to_owned()),
@@ -253,12 +328,12 @@ fn chat_event(account: &Account, model_id: &str, model_name: &str, mode: &str) -
 ///
 /// Split into three helpers so each step stays readable: the chain is long
 /// because the upstream reads every field, not because the logic is deep.
-fn desktop_chat_events(account: &Account) -> Vec<Value> {
+fn desktop_chat_events(account: &Account, model: &ModelChoice) -> Vec<Value> {
     let now = now_millis();
     let conversation = format!("wb-richmeow-{now}-{}", uuid::Uuid::new_v4().simple());
     let request = format!("{conversation}-req");
     let message = format!("msg-{now}-{}", uuid::Uuid::new_v4().simple());
-    let mut events = desktop_opening(account, &conversation, &request, &message, now);
+    let mut events = desktop_opening(account, &conversation, &request, &message, now, model);
     events.push(desktop_request(
         account,
         &conversation,
@@ -272,6 +347,7 @@ fn desktop_chat_events(account: &Account) -> Vec<Value> {
         &request,
         &message,
         now,
+        model,
     ));
     events
 }
@@ -284,6 +360,7 @@ fn desktop_opening(
     request: &str,
     message: &str,
     now: u64,
+    model: &ModelChoice,
 ) -> Vec<Value> {
     let nickname = account.nickname.clone();
     vec![
@@ -297,8 +374,8 @@ fn desktop_opening(
                 ("name", "working".to_owned()),
                 ("task_target", "local".to_owned()),
                 ("mode", "craft".to_owned()),
-                ("requestModelId", "fast-model".to_owned()),
-                ("requestModelName", "fast-model".to_owned()),
+                ("requestModelId", model.id.clone()),
+                ("requestModelName", model.name.clone()),
                 ("has_repo", "false".to_owned()),
                 ("repo_type", "none".to_owned()),
                 ("workspace_type", "empty".to_owned()),
@@ -392,6 +469,7 @@ fn desktop_closing(
     request: &str,
     message: &str,
     now: u64,
+    model: &ModelChoice,
 ) -> Vec<Value> {
     let nickname = account.nickname.clone();
     vec![
@@ -415,8 +493,8 @@ fn desktop_closing(
                 ("userNickname", nickname.clone()),
                 ("conversationId", conversation.to_owned()),
                 ("requestId", request.to_owned()),
-                ("requestModelId", "fast-model".to_owned()),
-                ("requestModelName", "fast-model".to_owned()),
+                ("requestModelId", model.id.clone()),
+                ("requestModelName", model.name.clone()),
                 ("toolCallCount", "0".to_owned()),
                 ("inputToken", "6".to_owned()),
                 ("outputToken", "12".to_owned()),
@@ -439,11 +517,15 @@ fn desktop_closing(
 }
 
 /// A library document was read.
-fn library_event(account: &Account) -> Value {
+fn library_event(account: &Account, context: Option<TaskContext<'_>>) -> Value {
+    let page_url = context
+        .map(|context| context.jump_url)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .unwrap_or(LIBRARY_DOC_URL);
     event(
         "web_element_click",
         &[
-            ("pageURL", LIBRARY_DOC_URL.to_owned()),
+            ("pageURL", page_url.to_owned()),
             ("elementId", "library_doc_intro_click".to_owned()),
             ("elementName", "WorkBuddy资料库介绍".to_owned()),
             ("os", "Win32".to_owned()),
@@ -456,17 +538,24 @@ fn library_event(account: &Account) -> Value {
 }
 
 /// A theme was applied.
-fn skin_event(account: &Account) -> Value {
+fn skin_event(account: &Account, context: Option<TaskContext<'_>>) -> Value {
+    let theme_id = context_value(context, &["themeId", "skinId", "theme_id", "skin_id"])
+        .unwrap_or_else(|| "theme-tkmw7j".to_owned());
+    let theme_name = context_value(
+        context,
+        &["themeName", "skinName", "theme_name", "skin_name"],
+    )
+    .unwrap_or_else(|| "和平精英激战金秋".to_owned());
     event(
         "appearance_skin_apply",
         &[
             ("action", "apply".to_owned()),
             ("source", "settings_close".to_owned()),
-            ("id", "theme-tkmw7j".to_owned()),
+            ("id", theme_id),
             ("vipLevel", "free".to_owned()),
             ("series", "craft".to_owned()),
             ("type", "unknown".to_owned()),
-            ("name", "和平精英激战金秋".to_owned()),
+            ("name", theme_name),
             ("userId", account.uid.clone()),
         ],
     )
@@ -484,6 +573,12 @@ fn buddy_app_event(account: &Account) -> Value {
             ("userId", account.uid.clone()),
         ],
     )
+}
+
+/// Reads a resource value from the live deep link, then the instruction.
+fn context_value(context: Option<TaskContext<'_>>, keys: &[&str]) -> Option<String> {
+    let context = context?;
+    metadata_value(context.jump_url, keys).or_else(|| metadata_value(context.description, keys))
 }
 
 /// Builds one event at the current time.
@@ -691,6 +786,94 @@ mod tests {
     fn the_night_chat_uses_the_night_mode() {
         let events = build_events(&account(), TaskKind::NightChat, 0);
         assert_eq!(events[0]["mode"], "night");
+    }
+
+    #[test]
+    fn generic_events_use_the_supplied_model() {
+        let model = ModelChoice {
+            id: "free-test".to_owned(),
+            name: "Free Test".to_owned(),
+        };
+        let chat = build_events_with(&account(), TaskKind::Chat, 0, None, Some(&model), None);
+        assert_eq!(chat[0]["requestModelId"], "free-test");
+        assert_eq!(chat[0]["requestModelName"], "Free Test");
+        let expert = build_events_with(&account(), TaskKind::Expert, 0, None, Some(&model), None);
+        assert_eq!(expert[0]["requestModelId"], "free-test");
+        let automation = build_events_with(
+            &account(),
+            TaskKind::Automation,
+            0,
+            None,
+            Some(&model),
+            None,
+        );
+        assert_eq!(automation[0]["modelId"], "free-test");
+        let desktop = build_events_with(
+            &account(),
+            TaskKind::DesktopChat,
+            0,
+            None,
+            Some(&model),
+            None,
+        );
+        assert_eq!(desktop[0]["requestModelId"], "free-test");
+        assert_eq!(desktop[4]["requestModelId"], "free-test");
+    }
+
+    #[test]
+    fn generic_events_default_to_a_free_bundled_model() {
+        let entries = crate::catalog::bundled(crate::realm::Realm::Cn);
+        let free = crate::catalog::first_free(&entries)
+            .map_or_else(|| panic!("bundled free model"), |entry| entry.id.clone());
+        let chat = build_events(&account(), TaskKind::Chat, 0);
+        assert_eq!(chat[0]["requestModelId"], free);
+        let desktop = build_events(&account(), TaskKind::DesktopChat, 0);
+        assert_eq!(desktop[0]["requestModelId"], free);
+        let model_chat = build_events(&account(), TaskKind::ModelChat, 0);
+        assert_eq!(model_chat[0]["requestModelId"], "glm-5.2");
+    }
+
+    #[test]
+    fn cost_fields_stay_zero() {
+        let canvas = build_events(&account(), TaskKind::Canvas, 0);
+        assert_eq!(canvas[0]["cost"], 0);
+        let expert = build_events(&account(), TaskKind::Expert, 0);
+        assert_eq!(expert[0]["cost"], 0);
+    }
+
+    #[test]
+    fn a_library_task_keeps_its_live_document_url() {
+        let source_url = "https://example.com/live-doc";
+        let events = build_events_with(
+            &account(),
+            TaskKind::Library,
+            0,
+            None,
+            None,
+            Some(TaskContext {
+                jump_url: source_url,
+                description: "",
+            }),
+        );
+        assert_eq!(events[0]["pageURL"], source_url);
+    }
+
+    #[test]
+    fn live_metadata_replaces_stale_resource_ids() {
+        let context = TaskContext {
+            jump_url: "https://www.workbuddy.cn/task?skillId=skill_live&skillName=live_skill&caseId=case_live&caseName=Live%20Case&themeId=theme_live&themeName=Live%20Theme",
+            description: "",
+        };
+        let skill = build_events_with(&account(), TaskKind::Skill, 0, None, None, Some(context));
+        assert_eq!(skill[0]["skillId"], "skill_live");
+        assert_eq!(skill[0]["name"], "live_skill");
+        let playbook =
+            build_events_with(&account(), TaskKind::Playbook, 0, None, None, Some(context));
+        assert_eq!(playbook[0]["id"], "case_live");
+        assert_eq!(playbook[0]["name"], "Live Case");
+        let skin = build_events_with(&account(), TaskKind::Skin, 0, None, None, Some(context));
+        assert_eq!(skin[0]["id"], "theme_live");
+        assert_eq!(skin[0]["name"], "Live Theme");
     }
 
     #[test]

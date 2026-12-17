@@ -8,10 +8,11 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+use crate::account::Account;
 use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::http::HttpClient;
@@ -97,6 +98,54 @@ fn parse_multiplier(raw: &str) -> Option<f64> {
         return None;
     }
     number.parse().ok()
+}
+
+/// A model id and display name chosen for a synthetic growth event.
+///
+/// Growth reports carry model metadata but never call a model endpoint, so the
+/// gateway can name a free model instead of a possibly billed one. The pair is
+/// kept together because the upstream reports both fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// The model id the event names.
+    pub id: String,
+    /// The display name the event names.
+    pub name: String,
+}
+
+/// The first catalogue entry the upstream explicitly prices at zero.
+///
+/// An absent or unreadable rate is not free, matching
+/// [`CreditRate::is_free`]; catalogue order is the upstream's preference order.
+#[must_use]
+pub fn first_free(entries: &[ModelEntry]) -> Option<&ModelEntry> {
+    entries
+        .iter()
+        .find(|entry| entry.credits.as_ref().is_some_and(CreditRate::is_free))
+}
+
+/// Fetches a free model for one account's welfare event reports.
+///
+/// Tries the live `/v3/config` first and falls back to the bundled snapshot
+/// (which itself carries a free entry). The lookup is best-effort and bounded:
+/// a failure or a slow config endpoint never blocks a welfare cycle, and the
+/// caller still gets a free fallback when one exists. It is a catalogue read,
+/// not a model call, so it consumes no credits.
+pub async fn free_model_for(account: &Account, client: &HttpClient) -> Option<ModelChoice> {
+    let live = fetch_for_account(account, client).await.unwrap_or_default();
+    let entries = if live.is_empty() {
+        bundled(account.realm_enum())
+    } else {
+        live
+    };
+    first_free(&entries).map(|entry| ModelChoice {
+        id: entry.id.clone(),
+        name: if entry.name.is_empty() {
+            entry.id.clone()
+        } else {
+            entry.name.clone()
+        },
+    })
 }
 
 impl ModelEntry {
@@ -409,6 +458,13 @@ async fn fetch_remote(settings: &Settings, realm: Realm) -> Option<Vec<ModelEntr
         tracing::debug!("catalogue: no usable {realm} account to ask with");
         return None;
     };
+    fetch_for_account(account, &client).await
+}
+
+/// Fetches one account's model catalogue, bounded so a welfare cycle cannot
+/// wait on a slow config endpoint.
+async fn fetch_for_account(account: &Account, client: &HttpClient) -> Option<Vec<ModelEntry>> {
+    let realm = account.realm_enum();
     let url = format!("{}{CONFIG_PATH}", account.chat_base_url());
     // The desktop user agent decides which catalogue comes back; an unknown one
     // is a hard 400, so the region's fixed desktop UA is used rather than the
@@ -428,13 +484,18 @@ async fn fetch_remote(settings: &Settings, realm: Realm) -> Option<Vec<ModelEntr
         ("X-User-Id".to_owned(), account.uid.clone()),
         ("X-Domain".to_owned(), account.domain.clone()),
     ];
-    let payload = match client.get_json(&url, &headers).await {
-        Ok(payload) => payload,
-        Err(err) => {
-            tracing::debug!("catalogue: {url} failed: {err}");
-            return None;
-        }
-    };
+    let payload =
+        match tokio::time::timeout(Duration::from_secs(5), client.get_json(&url, &headers)).await {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(err)) => {
+                tracing::debug!("catalogue: {url} failed: {err}");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!("catalogue: {url} timed out");
+                return None;
+            }
+        };
     let entries = parse_remote_catalog(&payload);
     if entries.is_empty() {
         tracing::debug!("catalogue: {url} answered with an empty list");
@@ -1252,6 +1313,35 @@ mod tests {
         assert!(free.is_free());
         let dear = CreditRate::parse("x0.01").unwrap_or_else(|| panic!("a rate"));
         assert!(!dear.is_free());
+    }
+
+    #[test]
+    fn the_first_explicitly_free_entry_wins() {
+        let mut paid = entry("paid");
+        paid.credits = CreditRate::parse("x0.11");
+        let mut free = entry("free");
+        free.credits = CreditRate::parse("x0.00");
+        let mut free2 = entry("free2");
+        free2.credits = CreditRate::parse("x0.00");
+        let entries = [paid, free, free2];
+        let chosen = first_free(&entries).map_or("", |entry| entry.id.as_str());
+        assert_eq!(chosen, "free");
+    }
+
+    #[test]
+    fn unknown_or_paid_rates_are_not_selected_as_free() {
+        let mut unknown = entry("unknown");
+        unknown.credits = None;
+        let mut unreadable = entry("unreadable");
+        unreadable.credits = CreditRate::parse("按量付费");
+        let mut paid = entry("paid");
+        paid.credits = CreditRate::parse("x0.01");
+        assert!(first_free(&[unknown, unreadable, paid]).is_none());
+    }
+
+    #[test]
+    fn the_bundled_snapshot_has_a_free_fallback() {
+        assert!(first_free(&bundled(Realm::Cn)).is_some());
     }
 
     #[test]

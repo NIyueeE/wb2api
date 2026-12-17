@@ -19,11 +19,12 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 
 use crate::account::Account;
+use crate::catalog::ModelChoice;
 use crate::clock;
 use crate::error::Result;
 use crate::http::HttpClient;
 use crate::welfare::routines::{ActivityReport, BuddyBox, CatTravel, Checkin, StreakButler};
-use crate::welfare::tasks::{GrowthClient, GrowthTask, TaskKind};
+use crate::welfare::tasks::{GrowthClient, GrowthTask, TaskKind, TaskSpec};
 
 /// The pause between two upstream calls.
 const DEFAULT_GAP: Duration = Duration::from_millis(1000);
@@ -376,12 +377,33 @@ impl WelfareRunner {
         report
             .logs
             .push(format!("开始为账号 {label} 运行福利自动化..."));
+        // A free model only matters to the two routines that report synthetic
+        // chat events. Resolving it once per cycle avoids both a paid model
+        // name and a per-task catalogue lookup; failure falls back to the
+        // bundled free entry, never to a model call.
+        let free_model = if plan
+            .routines
+            .iter()
+            .any(|routine| matches!(routine, Routine::Activity | Routine::Growth))
+        {
+            let model = crate::catalog::free_model_for(account, &self.client).await;
+            self.pause().await;
+            model
+        } else {
+            None
+        };
 
         for routine in &plan.routines {
             let status = match routine {
                 Routine::Checkin => self.checkin(account, &mut report).await,
-                Routine::Activity => self.activity(account, &mut report).await,
-                Routine::Growth => self.growth(account, plan.claim, &mut report).await,
+                Routine::Activity => {
+                    self.activity(account, free_model.as_ref(), &mut report)
+                        .await
+                }
+                Routine::Growth => {
+                    self.growth(account, plan.claim, free_model.as_ref(), &mut report)
+                        .await
+                }
                 Routine::Travel => self.travel(account, &mut report).await,
                 Routine::Box => self.buddy_box(account, &mut report).await,
                 Routine::Butler => self.butler(account, &mut report).await,
@@ -417,12 +439,17 @@ impl WelfareRunner {
     }
 
     /// The activity report, when the account is due for one.
-    async fn activity(&self, account: &mut Account, report: &mut WelfareReport) -> RoutineStatus {
+    async fn activity(
+        &self,
+        account: &mut Account,
+        model: Option<&ModelChoice>,
+        report: &mut WelfareReport,
+    ) -> RoutineStatus {
         if !account.can_report_activity() {
             return RoutineStatus::Completed;
         }
         let activity = ActivityReport::new(self.client.clone());
-        let status = match activity.run(account, &self.growth).await {
+        let status = match activity.run(account, &self.growth, model).await {
             Ok(outcome) => {
                 report.logs.push(outcome.message);
                 RoutineStatus::from_ok(outcome.ok)
@@ -441,9 +468,10 @@ impl WelfareRunner {
         &self,
         account: &mut Account,
         claim: bool,
+        model: Option<&ModelChoice>,
         report: &mut WelfareReport,
     ) -> RoutineStatus {
-        match self.growth_tasks(account, claim, report).await {
+        match self.growth_tasks(account, claim, model, report).await {
             Ok((earned, state)) => {
                 report.earned_credit += earned;
                 match state {
@@ -514,6 +542,7 @@ impl WelfareRunner {
         &self,
         account: &mut Account,
         claim: bool,
+        model: Option<&ModelChoice>,
         report: &mut WelfareReport,
     ) -> Result<(u32, TaskState)> {
         let tasks = self.growth.tasks(account).await?;
@@ -529,7 +558,7 @@ impl WelfareRunner {
         // The `auto` tasks need no acceptance and gate everything else, so they
         // go first.
         for task in tasks.iter().filter(|task| task.task_type == "auto") {
-            let (credit, task_state) = self.progress_one(account, task, claim, report).await;
+            let (credit, task_state) = self.progress_one(account, task, claim, model, report).await;
             earned += credit;
             state = state.max(task_state);
         }
@@ -578,7 +607,7 @@ impl WelfareRunner {
             state = state.max(TaskState::Incomplete);
         }
         for task in tasks.iter().filter(|task| task.task_type != "auto") {
-            let (credit, task_state) = self.progress_one(account, task, claim, report).await;
+            let (credit, task_state) = self.progress_one(account, task, claim, model, report).await;
             earned += credit;
             state = state.max(task_state);
         }
@@ -591,107 +620,131 @@ impl WelfareRunner {
         account: &mut Account,
         task: &GrowthTask,
         claim: bool,
+        model: Option<&ModelChoice>,
         report: &mut WelfareReport,
     ) -> (u32, TaskState) {
-        let Some(spec) = crate::welfare::tasks::spec_for(&task.code) else {
+        let spec = crate::welfare::tasks::spec_for(&task.code);
+        let Some(kind) = kind_for_task(task, spec) else {
             report.logs.push(format!(
                 "⏭ 未识别的成长任务 [{}] ({})，跳过",
                 task.code, task.name
             ));
             return (0, TaskState::Done);
         };
+        let name = task_label(task, spec);
         if task.status == "claimed" {
             return (0, TaskState::Done);
         }
-        if let Some(state) = unavailable_task_state(task, spec.name, report) {
+        if let Some(state) = unavailable_task_state(task, &name, report) {
             return (0, state);
         }
-        if !spec.unforgeable_reason.is_empty() {
-            report.logs.push(format!(
-                "⏭ 任务 [{}] 需真实操作完成: {}, 跳过",
-                spec.name, spec.unforgeable_reason
-            ));
+        if let Some(spec) = spec
+            && !spec.unforgeable_reason.is_empty()
+        {
+            report.logs.push(unforgeable_message(task, spec, &name));
             return (0, TaskState::Done);
         }
         if task.current >= task.target || task.status == "completed" {
             if !claim {
                 report
                     .logs
-                    .push(format!("⏸ 任务 [{}] 已达成，等待手动领取", spec.name));
+                    .push(format!("⏸ 任务 [{name}] 已达成，等待手动领取"));
                 return (0, TaskState::Done);
             }
             return self.claim(account, task, report).await;
         }
-        if spec.desktop_only {
-            let deep_link = crate::welfare::tasks::DESKTOP_ONLY_TASKS
-                .iter()
-                .find(|(code, _)| *code == task.code)
-                .map_or("workbuddy://chat", |(_, hint)| hint);
-            report.logs.push(format!(
-                "⏭ 任务 [{}] 需真实操作完成: {} (深链 {})，跳过事件伪造",
-                spec.name, deep_link, task.jump_url
-            ));
+        if let Some(spec) = spec
+            && spec.desktop_only
+        {
+            report.logs.push(desktop_only_message(task, spec, &name));
             return (0, TaskState::Done);
         }
         if crate::welfare::tasks::NIGHT_TASK_CODES.contains(&task.code.as_str())
             && !in_night_window()
         {
             report.logs.push(format!(
-                "🌙 任务 [{}] 仅 23:00-08:00 上报计数，当前不在窗口，跳过",
-                spec.name
+                "🌙 任务 [{name}] 仅 23:00-08:00 上报计数，当前不在窗口，跳过"
             ));
             return (0, TaskState::Deferred);
         }
         if task.status == "not_accepted" && task.task_type != "auto" {
-            report
-                .logs
-                .push(format!("⏭ 任务 [{}] 仍未接取，跳过", spec.name));
+            report.logs.push(format!("⏭ 任务 [{name}] 仍未接取，跳过"));
             return (0, TaskState::Incomplete);
         }
 
         let need = (task.target - task.current).max(1);
-        report.logs.push(format!(
-            "正在点亮任务 [{}] (需上报 {need} 次)...",
-            spec.name
-        ));
-        let kind = kind_for(&task.code);
-        for index in 0..need {
-            // Continue the event ids from the task's current progress; reusing
-            // an id the upstream has already counted never advances it.
-            let base = task.current.saturating_add(index);
-            let expert = crate::welfare::tasks::fixed_expert(&task.code);
-            let events = crate::welfare::events::build_events_for(account, kind, base, expert);
-            match self.growth.report(account, &events).await {
-                Ok(true) => {}
-                Ok(false) => report
-                    .logs
-                    .push(format!("! 任务 [{}] 事件被上游拒绝", spec.name)),
-                Err(err) => report
-                    .logs
-                    .push(format!("! 任务 [{}] 事件上报失败: {err}", spec.name)),
-            }
-            if index + 1 < need {
-                self.pause().await;
-            }
-        }
-        self.pause().await;
+        report
+            .logs
+            .push(format!("正在点亮任务 [{name}] (需上报 {need} 次)..."));
+        let expert = if matches!(
+            kind,
+            TaskKind::Expert | TaskKind::Team | TaskKind::Lighthouse
+        ) {
+            task.expert()
+        } else {
+            None
+        };
+        self.report_task_events(account, task, kind, expert.as_ref(), model, report)
+            .await;
 
         // Wait for the upstream to land the progress before claiming.
         let landed = self.wait_for_progress(account, task).await;
         if landed < task.target {
             report.logs.push(format!(
-                "? 任务 [{}] 已上报但进度 {landed}/{} 未达成，领奖顺延",
-                spec.name, task.target
+                "? 任务 [{name}] 已上报但进度 {landed}/{} 未达成，领奖顺延",
+                task.target
             ));
             return (0, TaskState::Incomplete);
         }
         if !claim {
             report
                 .logs
-                .push(format!("⏸ 任务 [{}] 已点亮，等待手动领取", spec.name));
+                .push(format!("⏸ 任务 [{name}] 已点亮，等待手动领取"));
             return (0, TaskState::Done);
         }
         self.claim(account, task, report).await
+    }
+
+    /// Reports the desktop-shaped events for one task.
+    async fn report_task_events(
+        &self,
+        account: &mut Account,
+        task: &GrowthTask,
+        kind: TaskKind,
+        expert: Option<&(String, String)>,
+        model: Option<&ModelChoice>,
+        report: &mut WelfareReport,
+    ) {
+        let need = (task.target - task.current).max(1);
+        let name = task_label(task, crate::welfare::tasks::spec_for(&task.code));
+        for index in 0..need {
+            // Continue the event ids from the task's current progress; reusing
+            // an id the upstream has already counted never advances it.
+            let base = task.current.saturating_add(index);
+            let expert = expert.map(|(id, expert_name)| (id.as_str(), expert_name.as_str()));
+            let events = crate::welfare::events::build_events_with(
+                account,
+                kind,
+                base,
+                expert,
+                model,
+                Some(crate::welfare::events::TaskContext {
+                    jump_url: task.jump_url.as_str(),
+                    description: task.description.as_str(),
+                }),
+            );
+            match self.growth.report(account, &events).await {
+                Ok(true) => {}
+                Ok(false) => report.logs.push(format!("! 任务 [{name}] 事件被上游拒绝")),
+                Err(err) => report
+                    .logs
+                    .push(format!("! 任务 [{name}] 事件上报失败: {err}")),
+            }
+            if index + 1 < need {
+                self.pause().await;
+            }
+        }
+        self.pause().await;
     }
 
     /// Claims one task's reward.
@@ -701,8 +754,12 @@ impl WelfareRunner {
         task: &GrowthTask,
         report: &mut WelfareReport,
     ) -> (u32, TaskState) {
-        let name = crate::welfare::tasks::spec_for(&task.code)
-            .map_or_else(|| task.code.clone(), |spec| spec.name.to_owned());
+        let name = if task.name.is_empty() {
+            crate::welfare::tasks::spec_for(&task.code)
+                .map_or_else(|| task.code.clone(), |spec| spec.name.to_owned())
+        } else {
+            task.name.clone()
+        };
         match self.growth.claim(account, &task.code).await {
             Ok(outcome) if outcome.ok => {
                 report.logs.push(format!(
@@ -790,6 +847,51 @@ fn unavailable_task_state(
     None
 }
 
+/// The display label for task logs: live title, then catalogue name, then code.
+fn task_label(task: &GrowthTask, spec: Option<&TaskSpec>) -> String {
+    if task.name.is_empty() {
+        spec.map_or_else(|| task.code.clone(), |spec| spec.name.to_owned())
+    } else {
+        task.name.clone()
+    }
+}
+
+/// The log line for a task that only a real-world action can complete.
+fn unforgeable_message(task: &GrowthTask, spec: &TaskSpec, name: &str) -> String {
+    let reason = if task.description.is_empty() {
+        spec.unforgeable_reason
+    } else {
+        task.description.as_str()
+    };
+    format!("⏭ 任务 [{name}] 需真实操作完成: {reason}, 跳过")
+}
+
+/// The log line for a task that only the desktop client can advance.
+fn desktop_only_message(task: &GrowthTask, spec: &TaskSpec, name: &str) -> String {
+    let fallback = crate::welfare::tasks::DESKTOP_ONLY_TASKS
+        .iter()
+        .find(|(code, _)| *code == spec.code)
+        .map_or("workbuddy://chat", |(_, hint)| hint);
+    let instruction = if task.description.is_empty() {
+        fallback
+    } else {
+        task.description.as_str()
+    };
+    format!(
+        "⏭ 任务 [{name}] 需真实操作完成: {instruction} (深链 {})，跳过事件伪造",
+        task.jump_url
+    )
+}
+
+/// The event kind for a fetched task.
+///
+/// Unknown tasks can still be expert tasks when the live metadata carries an
+/// expert id; everything else unknown is skipped rather than guessed.
+fn kind_for_task(task: &GrowthTask, spec: Option<&TaskSpec>) -> Option<TaskKind> {
+    spec.map(|spec| spec.kind)
+        .or_else(|| task.expert().map(|_| TaskKind::Expert))
+}
+
 /// Whether a fetched task still needs to be accepted.
 fn task_needs_accept(task: &GrowthTask, now: DateTime<FixedOffset>) -> bool {
     task.status == "not_accepted"
@@ -821,11 +923,6 @@ fn log_accept(
     }
 }
 
-/// The task kind a code needs.
-fn kind_for(code: &str) -> TaskKind {
-    crate::welfare::tasks::spec_for(code).map_or(TaskKind::Chat, |spec| spec.kind)
-}
-
 /// Whether the current Beijing hour is inside the 23:00–08:00 window.
 #[must_use]
 pub fn in_night_window() -> bool {
@@ -854,16 +951,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_code_maps_to_a_kind() {
-        for spec in crate::welfare::tasks::TASK_SPECS {
-            let _ = kind_for(spec.code);
+    /// A minimal fetched task for pure classification tests.
+    fn growth_task(code: &str, jump_url: &str) -> GrowthTask {
+        GrowthTask {
+            code: code.to_owned(),
+            name: code.to_owned(),
+            jump_url: jump_url.to_owned(),
+            description: String::new(),
+            status: "accepted".to_owned(),
+            task_type: "single".to_owned(),
+            current: 0,
+            target: 1,
+            reward_credit: 0,
+            valid_start: None,
+            valid_end: None,
+            locked: false,
         }
     }
 
     #[test]
-    fn an_unknown_code_falls_back_to_chat() {
-        assert_eq!(kind_for("future_task"), TaskKind::Chat);
+    fn every_code_maps_to_its_catalogue_kind() {
+        for spec in crate::welfare::tasks::TASK_SPECS {
+            let task = growth_task(spec.code, "");
+            assert_eq!(kind_for_task(&task, Some(spec)), Some(spec.kind));
+        }
+    }
+
+    #[test]
+    fn an_unknown_code_without_an_expert_is_skipped() {
+        let task = growth_task("future_task", "");
+        assert!(kind_for_task(&task, None).is_none());
     }
 
     #[test]
@@ -889,6 +1006,7 @@ mod tests {
             code: code.to_owned(),
             name: code.to_owned(),
             jump_url: String::new(),
+            description: String::new(),
             status: "not_accepted".to_owned(),
             task_type: task_type.to_owned(),
             current: 0,
@@ -923,6 +1041,26 @@ mod tests {
             &make("chat_5", "auto", None, false),
             now
         ));
+    }
+
+    #[test]
+    fn an_unknown_task_with_an_expert_id_is_an_expert_task() {
+        let task = GrowthTask {
+            code: "expert_use_custom".to_owned(),
+            name: "自定义专家".to_owned(),
+            jump_url: "https://www.workbuddy.cn/chat?deeplink=workbuddy%3A%2F%2Fexperts%3FexpertId%3Dex_custom999".to_owned(),
+            description: String::new(),
+            status: "accepted".to_owned(),
+            task_type: "single".to_owned(),
+            current: 0,
+            target: 1,
+            reward_credit: 100,
+            valid_start: None,
+            valid_end: None,
+            locked: false,
+        };
+        assert_eq!(kind_for_task(&task, None), Some(TaskKind::Expert));
+        assert!(task.expert().is_some_and(|(id, _)| id == "ex_custom999"));
     }
 
     #[test]

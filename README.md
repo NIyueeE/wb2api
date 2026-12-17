@@ -31,8 +31,10 @@ What the crate does:
 - **Automated welfare**: daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a Beijing-time due
   scheduler with persisted per-account progress, backoff retries and an
-  explicit night-window rule instead of fixed hour slots; plus a one-shot
-  `POST /admin/welfare` for running a cycle by hand.
+  explicit night-window rule instead of fixed hour slots. Growth tasks use
+  zero-credit event reports, live task metadata and a live free model rather
+  than possibly billed fixed ids; plus a one-shot `POST /admin/welfare` for
+  running a cycle by hand.
 - **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
   and non-streaming, backed by an account pool with failover, priority and

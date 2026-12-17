@@ -383,9 +383,13 @@ Four seams carry most future work:
    backed by the endpoint, UA and version tables. Another official WorkBuddy
    client is one table row plus one match arm. The region stays China.
 
-3. **A new growth task.** Add a row to [`welfare::tasks::TASK_SPECS`] and, if it
-   needs a new event shape, one arm in [`welfare::events::build_events`]. The
-   runner picks the rest up on its next cycle.
+3. **A new growth task.** An `expert_use_*` task whose live deep link or
+   instruction carries an `expertId` needs no catalogue row: the runner derives
+   an expert event from that metadata. For other shapes add a row to
+   [`welfare::tasks::TASK_SPECS`] and, if needed, one arm in
+   [`welfare::events::build_events_with`]. Prefer a resource id from the task
+   metadata over a constant, and name a zero-credit model — the runner resolves
+   a live free model, and no welfare branch calls a model endpoint.
 
 4. **A new operator action.** [`api::admin`] is a plain router module: add a
    route, take the admin key, and mutate the pool. There is no command layer to

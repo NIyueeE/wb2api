@@ -393,12 +393,14 @@ pub fn spec_for(code: &str) -> Option<&'static TaskSpec> {
     TASK_SPECS.iter().find(|spec| spec.code == code)
 }
 
-/// The fixed expert an activity task requires, when the upstream only accepts
-/// one real expert id for it.
+/// The fixed expert fallback for an activity task when its live metadata does
+/// not expose an expert id.
 ///
-/// The generic expert pool is right for `expert_5`; activity tasks such as
-/// `WorkBuddy_Valorant` only advance when the event names the expert's real id
-/// and title, so they carry their own pair here.
+/// The live `jump_url` (including its nested `deeplink`) and task description
+/// are checked first by [`GrowthTask::expert`], so a campaign that moves to a
+/// new expert does not need a code change. This table remains for older
+/// campaigns whose metadata carries no id; the generic expert pool still
+/// serves `expert_5`.
 #[must_use]
 pub fn fixed_expert(code: &str) -> Option<(&'static str, &'static str)> {
     match code {
@@ -422,6 +424,8 @@ pub struct GrowthTask {
     pub name: String,
     /// The deep link the desktop client would open.
     pub jump_url: String,
+    /// The upstream's task instruction, when it supplies one.
+    pub description: String,
     /// `not_accepted`, `accepted`, `completed` or `claimed`.
     pub status: String,
     /// `single`, `auto` or `""`.
@@ -466,6 +470,111 @@ impl GrowthTask {
     pub fn not_started(&self, now: DateTime<FixedOffset>) -> bool {
         self.valid_start.is_some_and(|start| now < start)
     }
+
+    /// The live expert id and name this task names, when it exposes one.
+    ///
+    /// Campaigns increasingly carry the real expert id in their deep link
+    /// (`deeplink=workbuddy://experts?expertId=...`) or instruction text. That
+    /// metadata wins over the fallback table; the code slug is the last resort
+    /// for a new `expert_use_*` task whose metadata carries no id.
+    #[must_use]
+    pub fn expert(&self) -> Option<(String, String)> {
+        let name = if self.name.is_empty() {
+            "专家".to_owned()
+        } else {
+            self.name.clone()
+        };
+        if let Some(id) = expert_id_from_metadata(&self.jump_url)
+            .or_else(|| expert_id_from_metadata(&self.description))
+        {
+            return Some((id, name));
+        }
+        if let Some((id, fixed_name)) = fixed_expert(&self.code) {
+            return Some((id.to_owned(), fixed_name.to_owned()));
+        }
+        let slug: String = self
+            .code
+            .strip_prefix("expert_use_")?
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        if slug.is_empty() {
+            None
+        } else {
+            Some((format!("ex_{slug}"), name))
+        }
+    }
+}
+
+/// Reads an `expertId` value from a URL or instruction, including a nested
+/// percent-encoded `deeplink`.
+fn expert_id_from_metadata(text: &str) -> Option<String> {
+    metadata_value(text, &["expertId"]).filter(|id| is_expert_id(id))
+}
+
+/// Reads a named value from a URL or instruction.
+///
+/// Task metadata is the least fragile source for content and expert ids: the
+/// campaign can move to a new resource without a gateway release. Both the
+/// raw text and its percent-decoded form are searched because a nested
+/// `deeplink` encodes `?` and `=`; the first non-empty value wins.
+pub(crate) fn metadata_value(text: &str, keys: &[&str]) -> Option<String> {
+    let decoded = percent_decode(text);
+    for haystack in [text, decoded.as_str()] {
+        for key in keys {
+            let needle = format!("{key}=");
+            let mut rest = haystack;
+            while let Some((_, after)) = rest.split_once(&needle) {
+                let end = after
+                    .find(['&', '#', '"', '\'', ' ', '\n', '\r'])
+                    .unwrap_or(after.len());
+                let value = percent_decode(&after[..end]);
+                if !value.is_empty() {
+                    return Some(value);
+                }
+                rest = &after[end..];
+            }
+        }
+    }
+    None
+}
+
+/// Percent-decodes the small subset URL metadata uses.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One hex digit's value.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether a metadata value looks like an expert id.
+fn is_expert_id(value: &str) -> bool {
+    value.strip_prefix("ex_").is_some_and(|rest| {
+        (6..=64).contains(&rest.len()) && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 /// Reads the growth endpoints of one account.
@@ -656,6 +765,14 @@ fn parse_task(value: &Value) -> GrowthTask {
         },
         code,
         jump_url: text(value, "jump_url"),
+        description: {
+            let description = text(value, "task_desc");
+            if description.is_empty() {
+                text(value, "description")
+            } else {
+                description
+            }
+        },
         status: {
             let status = text(value, "accept_status");
             if status.is_empty() {
@@ -820,6 +937,48 @@ mod tests {
         assert!(task.valid_end.is_none());
         let locked = parse_task(&serde_json::json!({"task_code": "future_task", "locked": true}));
         assert!(!locked.is_current(now));
+    }
+
+    #[test]
+    fn a_live_expert_id_is_read_from_the_deeplink() {
+        let task = parse_task(&serde_json::json!({
+            "task_code": "expert_use_custom",
+            "title": "自定义电商专家",
+            "task_desc": "去对话里试试这个专家",
+            "jump_url": "https://www.workbuddy.cn/chat?deeplink=workbuddy%3A%2F%2Fexperts%3FexpertId%3Dex_custom999",
+            "accept_status": "accepted",
+            "progress": {"current": 0, "target": 1},
+        }));
+        assert_eq!(task.description, "去对话里试试这个专家");
+        assert_eq!(
+            task.expert(),
+            Some(("ex_custom999".to_owned(), "自定义电商专家".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_fixed_expert_remains_the_fallback_without_metadata() {
+        let task = parse_task(&serde_json::json!({
+            "task_code": "WorkBuddy_Valorant",
+            "title": "体验「无畏契约拼豆专家」",
+            "accept_status": "accepted",
+        }));
+        assert_eq!(
+            task.expert(),
+            Some(("ex_xQHHD1u5Jkua".to_owned(), "无畏契约拼豆专家".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_new_expert_task_falls_back_to_its_code_slug() {
+        let task = parse_task(&serde_json::json!({
+            "task_code": "expert_use_fresh",
+            "title": "新专家",
+        }));
+        assert_eq!(
+            task.expert(),
+            Some(("ex_fresh".to_owned(), "新专家".to_owned()))
+        );
     }
 
     #[test]

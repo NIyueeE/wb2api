@@ -76,6 +76,20 @@ the scope was later extended for the planned control panel:
   campaigns but only live-returned tasks run; names/rewards/deep links for the
   four active tasks were refreshed. Usage has a new “Growth tasks: automated and
   manual” section with the live snapshot and the manual-only categories.
+- **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
+  Generic growth chat/expert/automation/desktop-chain events now use an
+  explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the
+  live `/v3/config`) resolved once per welfare cycle with a bundled free
+  fallback, rather than hard-coded `deepseek-v4-flash` or `fast-model`; the
+  explicit-model campaigns (`Model_chat_GLM5.2`, `black_cat`) still only name
+  their required model in report metadata. No welfare branch calls a model
+  endpoint; canvas/expert reports keep `cost: 0`. `GrowthTask` now carries the
+  live instruction, and expert ids are extracted from `jump_url` (including
+  nested percent-encoded `deeplink`) or description before the fallback table;
+  unknown `expert_use_*` tasks run as expert events without a catalogue row.
+  Library, playbook, skill, theme and template values prefer task metadata
+  over the legacy constants. The fallback catalogue and event-list table stay
+  last-resort compatibility only.
 - **Deployment is documented and packaged for three paths (2026-12-17).**
   `deploy/wb2api.container` is a system-level Podman Quadlet and
   `deploy/compose.yaml` a Compose service; both pull
@@ -1226,3 +1240,35 @@ upstream:
   `welfare::tests`); the full suite is **480 unit + 108 router + 5 CLI** and
   **24 frontend** tests. `just fmt` and `just verify` passed, and docs/usage
   now carries the live snapshot plus the automated/manual split.
+
+## Verification record (2026-12-17 zero-credit growth reports and metadata hardening)
+
+- **The free-model resolver was checked against the live catalogue.** A temporary
+  example called `catalog::free_model_for` with the stored account and the
+  normal read-only `/v3/config` request; it returned
+  `ModelChoice { id: "hy4flash-free", name: "Hy4 flash" }` from 24 live models
+  (the free `x0.00` entry). No model call, welfare run, claim or other mutation
+  was sent; the example was deleted. The bundled snapshot's free entry remains
+  the offline fallback.
+- **Cost path.** Welfare completes growth tasks only through the growth report
+  endpoint; nothing in the welfare module calls a chat/model endpoint. Generic
+  chat, expert, automation and desktop-chain events now take the resolved free
+  model (no fixed `deepseek-v4-flash`/`fast-model`); `Model_chat_GLM5.2` and
+  `black_cat` still name their required model in event metadata only. Canvas
+  and expert payloads retain `cost: 0`; unit tests assert the zero cost and
+  model propagation. The model lookup is bounded at five seconds and adds no
+  credit-consuming request; the runner spaces it by one gap from the first
+  routine.
+- **Fragile-field handling.** `GrowthTask` parses the live `task_desc`
+  instruction, `valid_start`/`valid_end`/`locked`, and expert ids from
+  `jump_url` (nested percent-encoded `deeplink`) or description before the
+  fallback table; a new `expert_use_*` task is classified as an Expert event
+  without a catalogue row. Generic events use live task titles/descriptions
+  for logs and manual instructions; library, playbook, skill, theme and
+  template values prefer live query metadata over constants. Unknown
+  non-expert codes are logged and skipped.
+- **Gates.** `just fmt`, `just verify` and `githooks/check-docs` passed:
+  **492 unit + 108 router + 5 CLI** and **24 frontend** tests, strict clippy,
+  docs alignment and docs self-test. New tests cover free-model selection and
+  fallback, model propagation into each event family, zero-cost fields,
+  metadata precedence, dynamic expert classification and slug/fixed fallbacks.
