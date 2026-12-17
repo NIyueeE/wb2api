@@ -812,12 +812,79 @@ pre,
   margin-left: 3px;
 }
 
+.priority-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.priority-hint svg {
+  flex: none;
+  margin-top: 2px;
+}
+
 .account-list {
   border-top: 1px solid var(--border-subtle);
 }
 
+.priority-hint + .account-list {
+  border-top: 0;
+}
+
 .account-row + .account-row {
   border-top: 1px solid var(--border-subtle);
+}
+
+.account-row.is-dragging {
+  opacity: 0.5;
+}
+
+.account-row.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.account-row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: grab;
+}
+
+.drag-handle:hover {
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+.drag-handle[aria-disabled="true"] {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.drag-handle[aria-disabled="true"]:hover {
+  background: transparent;
+  color: var(--text-muted);
 }
 
 .account-line {
@@ -1047,14 +1114,6 @@ pre,
 
 .uid-full {
   font-size: 12px;
-}
-
-.priority-input {
-  width: 64px;
-  height: 26px;
-  padding: 0 6px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 .detail-error {
@@ -2217,6 +2276,10 @@ pre,
 
   .account-main {
     flex-basis: 100%;
+  }
+
+  .account-line:has(.drag-handle) .account-main {
+    flex-basis: calc(100% - 30px);
   }
 
   .account-credit {

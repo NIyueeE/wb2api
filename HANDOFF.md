@@ -61,6 +61,20 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **Account priority is now a draggable block order (2026-12-17).** The
+  numeric per-account priority editor is gone. Accounts are sorted by priority
+  (highest first, ties stable) and each row has a drag handle; dropping a row
+  above/below another (or focusing the handle and pressing ↑/↓) moves the block
+  and rewrites descending integer priorities via `prioritiesForOrder` (top
+  +100, bottom −100, distinct for up to 201 accounts; a single account stays
+  neutral). `ConsoleScreen` applies optimistic priority overrides and PATCHes
+  only changed accounts sequentially, then refreshes accounts and unlocks when
+  the fresh payload arrives; failures roll back to server state and toast.
+  Drag/drop listeners are native on the account list (outside JSX static
+  elements), a live region announces the moved position, and handles expose
+  `aria-label`/`aria-describedby`/`aria-disabled`. Backend priority semantics
+  and API shape are unchanged. The empty/one-account state has no handle; the
+  helper lives in `web/src/lib/priority.ts` with unit tests.
 - **Frontend lint and formatting now mirror the backend strictness
   (2026-12-17).** `web/biome.json` configures Biome 2.6 (`@biomejs/biome` dev
   dependency) for the console: `recommended` plus explicit strict rules, React
@@ -241,6 +255,15 @@ the scope was later extended for the planned control panel:
 
 ## Decisions worth knowing
 
+- **The priority UI is order-based; integer priorities are derived, not typed.**
+  Dragging a block above/below another (or ↑/↓ on the focused handle) computes
+  the new top-to-bottom list and maps it to descending integers across the full
+  backend range (+100 to −100, distinct up to 201 accounts) instead of exposing
+  a numeric field. This keeps every manual-mode band strict, uses the existing
+  per-account `PATCH /admin/accounts/{uid} {priority}` contract and preserves
+  auto-mode tie-break meaning within an expiry band. Reordering is optimistic
+  with a fresh-read barrier rather than fire-and-forget; the old numeric input
+  cannot come back without revisiting this decision and the helper tests.
 - **Frontend lint is Biome, not `typescript-eslint`.** TypeScript 7 is the
   native compiler and no longer exposes the JavaScript compiler API that
   `typescript-eslint` needs, so Biome 2.6 parses TypeScript itself and also
@@ -1082,3 +1105,39 @@ upstream:
   in `cargo audit` (standalone `cargo audit` passed, including the allowed
   unmaintained-`chrono` advisory), so CI is the authoritative full chain for
   this commit.
+
+## Verification record (2026-12-17 draggable account priority)
+
+- **The numeric priority input was replaced by draggable account blocks.** The
+  account list is sorted highest priority first (ties stable) and each row has a
+  drag handle when there are at least two accounts. Dropping above/below a row
+  or pressing ↑/↓ on a focused handle computes the new order through
+  `moveAccountByUid` / `moveAccountBySteps` and maps it with
+  `prioritiesForOrder` (top +100, bottom −100; 201 distinct values verified by
+  unit test). The helper tests in `web/src/lib/priority.test.ts` pass; the full
+  frontend suite is now **24 tests** (all passing) alongside `tsc --noEmit` and
+  `biome ci --error-on-warnings .` (46 files, zero diagnostics).
+- **Browser verification of drag and keyboard reorder.** Against a temporary
+  debug gateway with two synthetic imported accounts (`Alpha` then `Beta`,
+  both priority 0) and the embedded console:
+  - dispatching the real `dragstart` → `dragover` → `drop` → `dragend` DOM
+    events from Beta's handle onto Alpha's upper half showed `is-dragging` on
+    Beta and `drop-before` on Alpha, reordered the DOM to `[Beta, Alpha]`,
+    persisted server priorities `{Beta: 100, Alpha: -100}`, re-enabled both
+    handles after the fresh accounts read, and announced `Beta moved to
+    position 1 of 2.`;
+  - focusing Beta's handle and pressing `ArrowDown` moved it back below Alpha,
+    persisted `{Alpha: 100, Beta: -100}`, kept focus on the moved handle and
+    announced `Beta moved to position 2 of 2.`.
+  The temporary accounts directory, gateway process and log were removed; no
+  real account or upstream call was used. The browser harness has no native
+  drag helper, so the drag sequence was dispatched as DOM events; the
+  handlers, native list listeners and PATCH/refresh path are the real ones.
+- **Gates and embedded build after the change.** `just fmt` (Rust + Biome),
+  `just verify` passed: 477 unit + 108 router + 5 CLI, `just web-check`
+  (typecheck + Biome + 24 Bun tests). `just build-release` passed;
+  the self-contained release binary served `/assets/index-DC_G6z0L.js` and
+  `/assets/index-eoPMXHCT.css` with 200/immutable headers and `/admin/accounts`
+  401 under `env -i` with no Bun; `just image` built and smoke-tested
+  `wb2api:dev` as `wb2api 0.1.0`. `githooks/check-docs`, its self-test,
+  `actionlint` and `shellcheck` passed. No backend API contract changed.

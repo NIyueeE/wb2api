@@ -107,9 +107,9 @@ the browser language) and has system/light/dark themes (system by default).
   password change, after which the UI returns to sign-in with the new password.
 - The Accounts card adds accounts by device-code login or credential import,
   shows pending logins after a reload, and exposes enabled/tasks switches,
-  priority, token refresh, removal, credit packages, welfare progress and a
-  manual welfare run (selected routines, claim on/off, per account or all
-  eligible accounts).
+  drag-to-order priority, token refresh, removal, credit packages, welfare
+  progress and a manual welfare run (selected routines, claim on/off, per
+  account or all eligible accounts).
 - The API keys card creates one-time-revealed keys, warns while the API is open
   and handles the last-managed-key rule. Service settings change pool mode,
   welfare automation and the advertised-model list.
@@ -878,7 +878,12 @@ escape hatch for the 30-minute wave hold; it does not clear the per-account
 and survives a restart; `WB_POOL_MODE` (`manual` or `auto`, default `auto`) and
 `pool_mode` in `config.json` only seed a deployment before the panel saves one.
 
-A manual priority is set per account:
+In the control panel, priority is an account-block order: drag a row by its
+handle (or focus the handle and press ↑/↓), with the top row highest. Each drop
+rewrites the integer priorities descending from +100 at the top to −100 at the
+bottom (distinct for up to 201 accounts); the order is saved optimistically and
+rolled back if a write fails. Automation can still set one account's value over
+HTTP:
 
 ```bash
 curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \

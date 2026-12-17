@@ -258,10 +258,17 @@ focus); the diagnostics view is a bottom sheet.
 - **Accounts**: empty state with device-login/import actions; pending logins
   shown as a strip (continue/cancel) recovered from `GET /admin/login`; rows with
   state, welfare summary, credits, enabled/tasks switches, refresh and overflow
-  menu. Expanding a row shows UID (copy), realm/client/source, token expiry, last
-  check-in/activity, priority editor, last error, the six-routine welfare
-  breakdown and credit packages (loaded on demand; per-account packages support
-  an explicit refresh). Removing an account asks for confirmation.
+  menu. The rows are ordered by priority (highest first) and each row carries a
+  drag handle: dragging a block above or below another (or focusing a handle
+  and pressing ↑/↓) moves it and saves descending integer priorities (+100 at
+  the top to −100 at the bottom, distinct for up to 201 accounts) through
+  per-account `PATCH`es. The displayed order updates optimistically, is locked
+  until the writes and a fresh accounts read complete, rolls back on failure and
+  announces the new position to assistive technology. Expanding a row shows
+  UID (copy), realm/client/source, token expiry, last check-in/activity, last
+  error, the six-routine welfare breakdown and credit packages (loaded on
+  demand; per-account packages support an explicit refresh). Removing an
+  account asks for confirmation.
 - **Add account**: one dialog with device-code and import panes. Device login
   starts explicitly, shows the authorization URL with open/copy controls, polls
   every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts

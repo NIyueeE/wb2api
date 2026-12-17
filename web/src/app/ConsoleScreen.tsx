@@ -1,5 +1,5 @@
 import { AlertCircle, X } from "lucide-react";
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { api } from "../api/client";
 import type { AccountSummary, CreditsDetail, PasswordChangeResponse } from "../api/types";
@@ -15,6 +15,7 @@ import { useLogTail } from "../hooks/useLogTail";
 import { useI18n } from "../i18n";
 import { accountDisplayName } from "../lib/accounts";
 import { errorMessage } from "../lib/errors";
+import { prioritiesForOrder } from "../lib/priority";
 import { Console } from "./Console";
 import { TopBar } from "./TopBar";
 
@@ -60,6 +61,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [welfareTarget, setWelfareTarget] = useState<WelfareTarget | null>(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
+  const [priorityOverrides, setPriorityOverrides] = useState<Record<string, number>>({});
+  const [prioritySaving, setPrioritySaving] = useState(false);
 
   const refreshAccounts = accountsRes.refresh;
   const refreshCredits = creditsRes.refresh;
@@ -109,7 +112,34 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     refreshThrottles();
   };
 
-  const accounts = accountsRes.data?.data ?? [];
+  const accountsDataRef = useRef<AccountSummary[] | undefined>(undefined);
+  const priorityRefreshSnapshotRef = useRef<AccountSummary[] | null>(null);
+  const rawAccounts = accountsRes.data?.data;
+  accountsDataRef.current = rawAccounts;
+  const accounts = useMemo(() => {
+    const list = rawAccounts ?? [];
+    if (Object.keys(priorityOverrides).length === 0) {
+      return list;
+    }
+    return list.map((account) => {
+      const priority = priorityOverrides[account.uid];
+      return priority === undefined || priority === account.priority
+        ? account
+        : { ...account, priority };
+    });
+  }, [rawAccounts, priorityOverrides]);
+
+  useEffect(() => {
+    if (!prioritySaving || priorityRefreshSnapshotRef.current === null) {
+      return;
+    }
+    if (rawAccounts !== priorityRefreshSnapshotRef.current) {
+      priorityRefreshSnapshotRef.current = null;
+      setPriorityOverrides({});
+      setPrioritySaving(false);
+    }
+  }, [rawAccounts, prioritySaving]);
+
   const accountNames = useMemo(() => {
     const map: Record<string, string> = {};
     for (const account of accounts) {
@@ -230,18 +260,37 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     }
   };
 
-  const handleSavePriority = async (account: AccountSummary, priority: number) => {
-    if (pendingUids.has(account.uid)) {
+  const handleReorderPriorities = async (ordered: AccountSummary[]) => {
+    if (prioritySaving || ordered.length < 2) {
       return;
     }
-    setAccountPending(account.uid, true);
+    const targets = prioritiesForOrder(ordered.length);
+    const changes: Array<{ uid: string; priority: number }> = [];
+    const overrides: Record<string, number> = {};
+    ordered.forEach((account, index) => {
+      const priority = targets[index] ?? 0;
+      if (account.priority !== priority) {
+        changes.push({ uid: account.uid, priority });
+        overrides[account.uid] = priority;
+      }
+    });
+    if (changes.length === 0) {
+      return;
+    }
+    setPrioritySaving(true);
+    setPriorityOverrides(overrides);
     try {
-      await api.patchAccount(account.uid, { priority });
+      for (const change of changes) {
+        await api.patchAccount(change.uid, { priority: change.priority });
+      }
+      priorityRefreshSnapshotRef.current = accountsDataRef.current ?? [];
       refreshAccounts();
     } catch (error) {
+      priorityRefreshSnapshotRef.current = null;
+      setPriorityOverrides({});
+      setPrioritySaving(false);
       actionError(error);
-    } finally {
-      setAccountPending(account.uid, false);
+      refreshAccounts();
     }
   };
 
@@ -403,7 +452,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           onToggleEnabled: (account, enabled) => void handleToggleEnabled(account, enabled),
           onToggleTasks: (account, tasksEnabled) => void handleToggleTasks(account, tasksEnabled),
           onRefreshToken: (account) => void handleRefreshToken(account),
-          onSavePriority: (account, priority) => void handleSavePriority(account, priority),
+          onReorderPriorities: (ordered) => void handleReorderPriorities(ordered),
+          priorityBusy: prioritySaving,
           onRunWelfare: openWelfareForAccount,
           onRunWelfareAll: openWelfareForAll,
           onDelete: (account) => {

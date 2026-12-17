@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  GripVertical,
   Play,
   Plus,
   RefreshCw,
@@ -12,7 +13,14 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import {
+  type DragEvent as ReactDragEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import type {
   AccountSummary,
@@ -40,6 +48,7 @@ import {
   formatNumber,
   shortUid,
 } from "../lib/format";
+import { moveAccountBySteps, moveAccountByUid, sortAccountsByPriority } from "../lib/priority";
 import { nextWelfareRetry, ROUTINE_KEYS, routineStatuses, welfareDoneCount } from "../lib/welfare";
 
 const CREDIT_STATE_KEYS: Record<string, TranslationKey> = {
@@ -79,7 +88,8 @@ export interface AccountsCardProps {
   onToggleEnabled: (account: AccountSummary, enabled: boolean) => void;
   onToggleTasks: (account: AccountSummary, tasksEnabled: boolean) => void;
   onRefreshToken: (account: AccountSummary) => void;
-  onSavePriority: (account: AccountSummary, priority: number) => void;
+  onReorderPriorities: (ordered: AccountSummary[]) => void;
+  priorityBusy?: boolean;
   onRunWelfare: (account: AccountSummary) => void;
   onRunWelfareAll: () => void;
   onDelete: (account: AccountSummary) => void;
@@ -92,14 +102,146 @@ export interface AccountsCardProps {
 export function AccountsCard(props: AccountsCardProps) {
   const { t, lang } = useI18n();
   const accountsTitleId = useId();
+  const priorityHintId = useId();
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [dragUid, setDragUid] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ uid: string; after: boolean } | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const listRef = useRef<HTMLDivElement>(null);
+  const dragUidRef = useRef<string | null>(null);
   const nowSecs = Math.floor(Date.now() / 1000);
   const today = beijingDayString();
   const accounts = props.accounts;
+  const orderedAccounts = useMemo(() => sortAccountsByPriority(accounts), [accounts]);
+  const orderedRef = useRef(orderedAccounts);
+  orderedRef.current = orderedAccounts;
+  const priorityDisabled = Boolean(props.priorityBusy);
+  const priorityDisabledRef = useRef(priorityDisabled);
+  priorityDisabledRef.current = priorityDisabled;
+  const onReorderRef = useRef(props.onReorderPriorities);
+  onReorderRef.current = props.onReorderPriorities;
+  const hasAccounts = accounts.length > 0;
   const creditsByUid = new Map((props.credits?.data ?? []).map((row) => [row.uid, row] as const));
   const total = props.credits?.balance ?? null;
   const updatedAt = props.credits?.updatedAt ?? null;
   const pending = props.pendingUids ?? new Set<string>();
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || !hasAccounts) {
+      return;
+    }
+    const rowFromTarget = (target: EventTarget | null): HTMLElement | null => {
+      if (!(target instanceof Element)) {
+        return null;
+      }
+      const row = target.closest<HTMLElement>(".account-row");
+      return row && list.contains(row) ? row : null;
+    };
+    const isAfterMidpoint = (row: HTMLElement, clientY: number): boolean => {
+      const line = row.querySelector<HTMLElement>(".account-line") ?? row;
+      const rect = line.getBoundingClientRect();
+      return clientY > rect.top + rect.height / 2;
+    };
+    const onDragOver = (event: DragEvent) => {
+      const draggedUid = dragUidRef.current;
+      if (!draggedUid || priorityDisabledRef.current) {
+        return;
+      }
+      const row = rowFromTarget(event.target);
+      const uid = row?.dataset.uid;
+      if (!row || !uid || uid === draggedUid) {
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const after = isAfterMidpoint(row, event.clientY);
+      setDropTarget((current) =>
+        current?.uid === uid && current.after === after ? current : { uid, after },
+      );
+    };
+    const onDrop = (event: DragEvent) => {
+      const draggedUid = dragUidRef.current;
+      if (!draggedUid || priorityDisabledRef.current) {
+        return;
+      }
+      const row = rowFromTarget(event.target);
+      const uid = row?.dataset.uid;
+      if (!row || !uid || uid === draggedUid) {
+        return;
+      }
+      event.preventDefault();
+      const current = orderedRef.current;
+      const next = moveAccountByUid(current, draggedUid, uid, isAfterMidpoint(row, event.clientY));
+      dragUidRef.current = null;
+      setDragUid(null);
+      setDropTarget(null);
+      if (!next || next.every((account, index) => account.uid === current[index]?.uid)) {
+        return;
+      }
+      const moved = next.find((account) => account.uid === draggedUid);
+      if (moved) {
+        setAnnouncement(
+          t("accounts.priorityMoved", {
+            name: accountDisplayName(moved),
+            position: next.indexOf(moved) + 1,
+            count: next.length,
+          }),
+        );
+      }
+      onReorderRef.current(next);
+    };
+    list.addEventListener("dragover", onDragOver);
+    list.addEventListener("drop", onDrop);
+    return () => {
+      list.removeEventListener("dragover", onDragOver);
+      list.removeEventListener("drop", onDrop);
+    };
+  }, [hasAccounts, t]);
+
+  const clearDrag = () => {
+    dragUidRef.current = null;
+    setDragUid(null);
+    setDropTarget(null);
+  };
+
+  const beginDrag = (account: AccountSummary, event: ReactDragEvent<HTMLButtonElement>) => {
+    if (priorityDisabled) {
+      event.preventDefault();
+      return;
+    }
+    dragUidRef.current = account.uid;
+    setDragUid(account.uid);
+    setDropTarget(null);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", account.uid);
+    const row = event.currentTarget.closest<HTMLElement>(".account-row");
+    const image = row?.querySelector<HTMLElement>(".account-line") ?? row;
+    if (image) {
+      event.dataTransfer.setDragImage(image, 18, 18);
+    }
+  };
+
+  const moveBySteps = (account: AccountSummary, name: string, delta: number) => {
+    if (priorityDisabled) {
+      return;
+    }
+    const current = orderedAccounts;
+    const next = moveAccountBySteps(current, account.uid, delta);
+    if (!next || next.every((item, index) => item.uid === current[index]?.uid)) {
+      return;
+    }
+    setAnnouncement(
+      t("accounts.priorityMoved", {
+        name,
+        position: next.findIndex((item) => item.uid === account.uid) + 1,
+        count: next.length,
+      }),
+    );
+    props.onReorderPriorities(next);
+  };
 
   const toggleExpanded = (uid: string) => {
     const next = expanded === uid ? null : uid;
@@ -200,6 +342,16 @@ export function AccountsCard(props: AccountsCardProps) {
         </div>
       ) : null}
 
+      {orderedAccounts.length > 1 ? (
+        <p className="priority-hint" id={priorityHintId}>
+          <GripVertical size={12} aria-hidden="true" />
+          <span>{t("accounts.priorityHint")}</span>
+        </p>
+      ) : null}
+      <span className="visually-hidden" role="status">
+        {announcement}
+      </span>
+
       {accounts.length === 0 ? (
         <div className="empty-state accounts-empty">
           <p className="empty-title">{t("accounts.emptyTitle")}</p>
@@ -216,12 +368,17 @@ export function AccountsCard(props: AccountsCardProps) {
           </div>
         </div>
       ) : (
-        <div className="account-list">
-          {accounts.map((account) => {
+        <div className="account-list" ref={listRef}>
+          {orderedAccounts.map((account) => {
             const name = accountDisplayName(account);
             const kind = classifyAccountState(account);
             const isExpanded = expanded === account.uid;
             const isPending = pending.has(account.uid);
+            const handleDisabled = isPending || priorityDisabled;
+            const isDragging = dragUid === account.uid;
+            const isDropBefore =
+              dropTarget?.uid === account.uid && !dropTarget.after && !isDragging;
+            const isDropAfter = dropTarget?.uid === account.uid && dropTarget.after && !isDragging;
             const creditRow = creditsByUid.get(account.uid);
             const hasBalance = creditRow !== undefined && Number.isFinite(creditRow.remain);
             const progress = account.welfare;
@@ -229,8 +386,43 @@ export function AccountsCard(props: AccountsCardProps) {
             const done = welfareDoneCount(progress, today);
             const retry = nextWelfareRetry(progress, today);
             return (
-              <div key={account.uid} className={cx("account-row", isExpanded && "is-expanded")}>
+              <div
+                key={account.uid}
+                data-uid={account.uid}
+                className={cx(
+                  "account-row",
+                  isExpanded && "is-expanded",
+                  isDragging && "is-dragging",
+                  isDropBefore && "drop-before",
+                  isDropAfter && "drop-after",
+                )}
+              >
                 <div className="account-line">
+                  {orderedAccounts.length > 1 ? (
+                    <button
+                      type="button"
+                      className="drag-handle"
+                      draggable={!handleDisabled}
+                      aria-label={t("accounts.priorityMove", { name })}
+                      aria-describedby={priorityHintId}
+                      aria-disabled={handleDisabled || undefined}
+                      title={t("accounts.priorityHint")}
+                      onDragStart={(event) => beginDrag(account, event)}
+                      onDragEnd={clearDrag}
+                      onKeyDown={(event) => {
+                        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
+                          return;
+                        }
+                        event.preventDefault();
+                        if (handleDisabled) {
+                          return;
+                        }
+                        moveBySteps(account, name, event.key === "ArrowUp" ? -1 : 1);
+                      }}
+                    >
+                      <GripVertical size={15} aria-hidden="true" />
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="account-main"
@@ -406,18 +598,6 @@ export function AccountsCard(props: AccountsCardProps) {
                         <span className="fact-label">{t("accounts.lastActivity")}</span>
                         <span className="fact-value">{account.lastActivityReport || "—"}</span>
                       </div>
-                      <div className="fact">
-                        <span className="fact-label">{t("accounts.priority")}</span>
-                        <span className="fact-value fact-inline">
-                          <PriorityEditor
-                            value={account.priority}
-                            disabled={isPending}
-                            label={t("accounts.priority")}
-                            hint={`${t("accounts.priorityHint")}`}
-                            onSave={(priority) => props.onSavePriority(account, priority)}
-                          />
-                        </span>
-                      </div>
                     </div>
 
                     {account.lastError ? (
@@ -509,63 +689,6 @@ export function AccountsCard(props: AccountsCardProps) {
         </div>
       )}
     </section>
-  );
-}
-
-function PriorityEditor({
-  value,
-  disabled,
-  label,
-  hint,
-  onSave,
-}: {
-  value: number;
-  disabled: boolean;
-  label: string;
-  hint: string;
-  onSave: (priority: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-
-  useEffect(() => {
-    setDraft(String(value));
-  }, [value]);
-
-  const commit = () => {
-    const parsed = Number.parseInt(draft, 10);
-    if (!Number.isFinite(parsed)) {
-      setDraft(String(value));
-      return;
-    }
-    const clamped = Math.max(-100, Math.min(100, parsed));
-    setDraft(String(clamped));
-    if (clamped !== value) {
-      onSave(clamped);
-    }
-  };
-
-  return (
-    <input
-      type="number"
-      className="input priority-input"
-      aria-label={label}
-      title={hint}
-      min={-100}
-      max={100}
-      step={1}
-      value={draft}
-      disabled={disabled}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") {
-          event.currentTarget.blur();
-        } else if (event.key === "Escape") {
-          setDraft(String(value));
-          event.currentTarget.blur();
-        }
-      }}
-    />
   );
 }
 

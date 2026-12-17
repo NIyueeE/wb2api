@@ -36,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Account priority is now a drag-and-drop block order in the control panel.**
+  The per-account numeric priority input is gone. The accounts list is sorted
+  highest-priority-first and every row has a drag handle; dropping a block above
+  or below another (or focusing the handle and pressing ↑/↓) rewrites descending
+  integer priorities (+100 at the top to −100 at the bottom, distinct for up to
+  201 accounts) through the existing per-account `PATCH`. Reordering is
+  optimistic, locked until the writes and the fresh accounts read finish, rolls
+  back on failure, and announces the moved position through a live region. The
+  backend priority contract is unchanged.
 - **Frontend lint and formatting now match the backend's strictness.** Biome
   2.6 is the console's linter and formatter (`web/biome.json`, dev dependency):
   `recommended` plus React, test and type-aware domains, strict
