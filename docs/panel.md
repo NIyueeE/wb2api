@@ -266,19 +266,27 @@ focus); the diagnostics view is a bottom sheet.
   until the writes and a fresh accounts read complete, rolls back on failure and
   announces the new position to assistive technology. Expanding a row shows
   UID (copy), realm/client/source, token expiry, last check-in/activity, last
-  error, the six-routine welfare breakdown and credit packages (loaded on
-  demand; per-account packages support an explicit refresh). Removing an
+  error, the five daily-routine welfare breakdown and credit packages (loaded
+  on demand; per-account packages support an explicit refresh). Removing an
   account asks for confirmation.
 - **Add account**: one dialog with device-code and import panes. Device login
   starts explicitly, shows the authorization URL with open/copy controls, polls
   every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts
   pasted JSON or a `.json` file; the credential is sent only to the gateway and
   cleared from the form.
-- **Manual welfare**: a dialog selects any subset of the six routines and whether
-  to claim rewards; it can target one account or every enabled, task-enabled
-  China account. Results list completed/deferred/failed routines, earned credit
-  and errors per account; a restriction hold (429) is explained. The request
-  locks while running so it cannot be submitted twice.
+- **Activity tasks**: a card under the accounts list shows each task-enabled
+  China account's persistent growth-task ledger. It lists active, manual,
+  claimed, expired and retired tasks with reward, progress, deadline, live
+  instruction and the automatic/manual/desktop disposition; each account has a
+  Check tasks button and a last/next scan summary. The scanner runs every 15
+  minutes independently of the daily routines; claimed one-time tasks stay as
+  history and are never repeated.
+- **Manual welfare**: a dialog selects any subset of the five daily routines and
+  whether to claim rewards; it can target one account or every enabled,
+  task-enabled China account. Results list completed/deferred/failed routines,
+  earned credit and errors per account; a restriction hold (429) is explained.
+  Activity tasks are checked separately from the Activity tasks card. The
+  request locks while running so it cannot be submitted twice.
 - **API keys**: create with an optional label; the complete key is revealed once
   with copy, Base URL and a curl example, and the dialog cannot be dismissed by
   Esc/backdrop. An open API shows a warning; static keys are stated as count-only.

@@ -7,10 +7,12 @@
 //! nothing.
 
 pub mod events;
+pub mod ledger;
 pub mod routines;
 pub mod schedule;
 pub mod tasks;
 
+pub use ledger::{TaskDisposition, TaskLedger, TaskRecord, TaskScanState};
 pub use schedule::{WelfareAttempt, WelfareProgress};
 
 use std::sync::LazyLock;
@@ -88,6 +90,18 @@ impl Routine {
         Routine::Checkin,
         Routine::Activity,
         Routine::Growth,
+        Routine::Travel,
+        Routine::Box,
+        Routine::Butler,
+    ];
+
+    /// The daily routines, excluding growth tasks.
+    ///
+    /// Growth tasks are account-lifetime campaigns scanned independently; the
+    /// panel and scheduler treat only these five as "today's welfare".
+    pub const DAILY: &'static [Routine] = &[
+        Routine::Checkin,
+        Routine::Activity,
         Routine::Travel,
         Routine::Box,
         Routine::Butler,
@@ -177,6 +191,47 @@ pub struct WelfareOutcome {
     pub error: Option<String>,
 }
 
+/// Records the task-scanner schedule after a growth run.
+///
+/// The scan is independent of the daily routine `done` list: a successful scan
+/// schedules the next periodic check, a deferred scan waits for the night
+/// window, and a failed scan backs off like any other routine. This state is
+/// persisted with the ledger even when `claim` is false.
+fn record_task_scan(account: &mut Account, plan: &WelfarePlan, report: &WelfareReport) {
+    if !plan.routines.contains(&Routine::Growth) {
+        return;
+    }
+    let now = clock::beijing_now();
+    let scan = &mut account.welfare.task_ledger.scan;
+    scan.last_at = now.timestamp();
+    if report.failed.contains(&Routine::Growth) {
+        scan.failures = scan.failures.saturating_add(1);
+        scan.last_ok = false;
+        scan.next_at = now
+            .timestamp()
+            .saturating_add(schedule::backoff_secs(scan.failures));
+        scan.last_error = report
+            .logs
+            .iter()
+            .rev()
+            .find(|line| line.starts_with('!'))
+            .cloned()
+            .unwrap_or_default();
+    } else if report.deferred.contains(&Routine::Growth) {
+        scan.failures = 0;
+        scan.last_ok = true;
+        scan.next_at = schedule::next_night_opening_epoch(&now);
+        scan.last_error.clear();
+    } else {
+        scan.failures = 0;
+        scan.last_ok = true;
+        scan.next_at = now
+            .timestamp()
+            .saturating_add(schedule::TASK_SCAN_INTERVAL_SECS);
+        scan.last_error.clear();
+    }
+}
+
 /// Runs one account's cycle and persists what it learned.
 ///
 /// Both the background scheduler and `POST /admin/welfare` go through here, so
@@ -227,6 +282,7 @@ pub async fn run_account(
             } else {
                 None
             };
+            record_task_scan(&mut account, plan, &report);
             if let Err(err) = pool.update(&uid, |stored| {
                 stored.last_checkin.clone_from(&account.last_checkin);
                 stored
@@ -248,6 +304,10 @@ pub async fn run_account(
                         &report.failed,
                     );
                 }
+                stored
+                    .welfare
+                    .task_ledger
+                    .clone_from(&account.welfare.task_ledger);
             }) {
                 tracing::warn!("cannot persist the welfare state of {uid}: {err}");
             }
@@ -552,6 +612,10 @@ impl WelfareRunner {
                 .push("未能获取到任务清单，请检查网络或账号状态".to_owned());
             return Ok((0, TaskState::Incomplete));
         }
+        account
+            .welfare
+            .task_ledger
+            .observe(&tasks, clock::beijing_now());
         let mut earned = 0;
         let mut state = TaskState::Done;
 
@@ -580,6 +644,10 @@ impl WelfareRunner {
         // occasionally rejects a whole batch transiently, so retry the codes
         // that are still unaccepted once before giving up on them.
         let mut tasks = self.growth.tasks(account).await?;
+        account
+            .welfare
+            .task_ledger
+            .observe(&tasks, clock::beijing_now());
         let now = clock::beijing_now();
         let still: Vec<String> = tasks
             .iter()
@@ -594,6 +662,10 @@ impl WelfareRunner {
             log_accept(report, &outcome, "重新接取");
             self.pause().await;
             tasks = self.growth.tasks(account).await?;
+            account
+                .welfare
+                .task_ledger
+                .observe(&tasks, clock::beijing_now());
         }
         let now = clock::beijing_now();
         let pending = tasks
@@ -689,6 +761,15 @@ impl WelfareRunner {
 
         // Wait for the upstream to land the progress before claiming.
         let landed = self.wait_for_progress(account, task).await;
+        account.welfare.task_ledger.mark_progress(
+            &task.code,
+            landed,
+            if landed >= task.target {
+                "completed"
+            } else {
+                "accepted"
+            },
+        );
         if landed < task.target {
             report.logs.push(format!(
                 "? 任务 [{name}] 已上报但进度 {landed}/{} 未达成，领奖顺延",
@@ -762,6 +843,10 @@ impl WelfareRunner {
         };
         match self.growth.claim(account, &task.code).await {
             Ok(outcome) if outcome.ok => {
+                account
+                    .welfare
+                    .task_ledger
+                    .mark_claimed(&task.code, clock::beijing_now());
                 report.logs.push(format!(
                     "✓ 任务 [{name}] 领奖成功: +{} 积分",
                     outcome.credit
@@ -1041,6 +1126,43 @@ mod tests {
             &make("chat_5", "auto", None, false),
             now
         ));
+    }
+
+    #[test]
+    fn a_task_scan_schedules_the_next_check_and_backoff() {
+        let mut account = Account::from_json(&serde_json::json!({
+            "uid": "scan-1", "realm": "cn", "product": "workbuddy",
+            "accessToken": "tok", "refreshToken": "ref", "expiresAt": 4_102_444_800_i64,
+        }));
+        let plan = WelfarePlan::subset(true, vec![Routine::Growth]);
+        let mut report = WelfareReport {
+            completed: vec![Routine::Growth],
+            ..WelfareReport::default()
+        };
+        record_task_scan(&mut account, &plan, &report);
+        let scan = &account.welfare.task_ledger.scan;
+        assert!(scan.last_ok);
+        assert_eq!(scan.failures, 0);
+        assert!(scan.last_at > 0);
+        assert!(scan.next_at > scan.last_at);
+
+        report.completed.clear();
+        report.failed.push(Routine::Growth);
+        report.logs.push("! 成长任务失败: test".to_owned());
+        record_task_scan(&mut account, &plan, &report);
+        let scan = &account.welfare.task_ledger.scan;
+        assert!(!scan.last_ok);
+        assert_eq!(scan.failures, 1);
+        assert!(scan.next_at > scan.last_at);
+        assert!(scan.last_error.contains("成长任务"));
+
+        report.failed.clear();
+        report.deferred.push(Routine::Growth);
+        record_task_scan(&mut account, &plan, &report);
+        let scan = &account.welfare.task_ledger.scan;
+        assert!(scan.last_ok);
+        assert_eq!(scan.failures, 0);
+        assert!(scan.next_at > scan.last_at);
     }
 
     #[test]

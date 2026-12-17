@@ -17,6 +17,41 @@ export interface WelfareProgress {
   attempts: Record<string, WelfareAttempt>;
 }
 
+export type TaskDisposition = "auto" | "desktop" | "manual" | "unknown";
+
+export interface TaskRecord {
+  code: string;
+  title: string;
+  description: string;
+  reward: number;
+  target: number;
+  progress: number;
+  status: string;
+  taskType: string;
+  disposition: TaskDisposition;
+  jumpUrl: string;
+  validStart: number | null;
+  validEnd: number | null;
+  locked: boolean;
+  present: boolean;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  claimedAt: number | null;
+}
+
+export interface TaskScanState {
+  lastAt: number;
+  lastOk: boolean;
+  nextAt: number;
+  failures: number;
+  lastError: string;
+}
+
+export interface TaskLedger {
+  entries: TaskRecord[];
+  scan: TaskScanState;
+}
+
 export interface AccountSummary {
   uid: string;
   nickname: string;
@@ -33,6 +68,7 @@ export interface AccountSummary {
   lastError: string;
   source: string;
   welfare: WelfareProgress;
+  tasks: TaskLedger;
 }
 
 export interface EarliestExpiring {

@@ -3054,7 +3054,13 @@ async fn accounts_expose_read_only_welfare_progress() {
         r#"{"uid":"welfare-1","nickname":"welfare","realm":"cn","product":"workbuddy",
             "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800,
             "welfare":{"day":"2026-12-17","done":["checkin","activity"],
-            "attempts":{"growth":{"lastAt":1766000000,"failures":2,"nextAt":1766001000}}}}"#,
+            "attempts":{"growth":{"lastAt":1766000000,"failures":2,"nextAt":1766001000}},
+            "taskLedger":{"entries":[{"code":"first_buddy","title":"领取一只 Buddy",
+                "reward":300,"target":1,"progress":1,"status":"claimed","disposition":"auto",
+                "present":true,"firstSeenAt":1766000000,"lastSeenAt":1766000100,
+                "claimedAt":1766000100}],
+                "scan":{"lastAt":1766000000,"lastOk":true,"nextAt":1766000900,
+                "failures":0}}}}"#,
     )
     .unwrap_or_else(|e| panic!("write: {e}"));
     let app = router(AppState::new(
@@ -3080,6 +3086,9 @@ async fn accounts_expose_read_only_welfare_progress() {
         row["welfare"]["attempts"]["growth"]["nextAt"],
         1_766_001_000i64
     );
+    assert_eq!(row["tasks"]["entries"][0]["code"], "first_buddy");
+    assert_eq!(row["tasks"]["entries"][0]["claimedAt"], 1_766_000_100i64);
+    assert_eq!(row["tasks"]["scan"]["nextAt"], 1_766_000_900i64);
     assert!(!body.contains("accessToken"), "{body}");
     assert!(!body.contains("refreshToken"), "{body}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -3099,4 +3108,5 @@ async fn accounts_without_progress_still_carry_an_empty_welfare_block() {
     assert_eq!(row["welfare"]["day"], "");
     assert_eq!(row["welfare"]["done"], serde_json::json!([]));
     assert_eq!(row["welfare"]["attempts"], serde_json::json!({}));
+    assert_eq!(row["tasks"]["entries"], serde_json::json!([]));
 }

@@ -72,6 +72,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over the fallback constants. Usage and architecture document the rules, and
   unit tests cover free-model selection, model propagation, dynamic expert
   classification, metadata precedence and zero-cost reports.
+- **Growth tasks now have a persistent activity-task ledger and a 15-minute
+  scanner.** The five daily routines keep their Beijing-day `done` state, but
+  growth tasks are no longer gated by it: a separate scanner runs at startup and
+  every 15 minutes inside 00:05–23:30, backs off on failure, waits for the night
+  window when needed, and keeps one-time campaigns discoverable. Each account's
+  internal `welfare.taskLedger` records every task seen (title, instruction,
+  reward, progress, status, disposition, deep link, validity, presence, first/last
+  seen, claimed time) plus the scan state; claimed one-time tasks stay as history
+  and are never reset by a new Beijing day. `GET /admin/accounts` exposes the
+  ledger as top-level `tasks`; the panel gains an Activity tasks card with
+  pending/manual/claimed/expired/retired states and a Check tasks button (which
+  sends `routine=growth`), while the daily welfare dialog and count use only the
+  five daily routines. The manual API still accepts all six routine names.
 - **Account priority is now a drag-and-drop block order in the control panel.**
   The per-account numeric priority input is gone. The accounts list is sorted
   highest-priority-first and every row has a drag handle; dropping a block above

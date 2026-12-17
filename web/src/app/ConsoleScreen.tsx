@@ -260,6 +260,31 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     }
   };
 
+  const handleCheckTasks = async (account: AccountSummary) => {
+    if (pendingUids.has(account.uid)) {
+      return;
+    }
+    setAccountPending(account.uid, true);
+    try {
+      const response = await api.welfare({
+        uid: account.uid,
+        routine: "growth",
+        claim: true,
+      });
+      const outcome = response.data[0];
+      if (outcome?.ok) {
+        toast.push("success", t("tasks.checked", { amount: outcome.earnedCredit ?? 0 }));
+      } else {
+        toast.push("error", t("tasks.checkFailed"));
+      }
+      refreshAccounts();
+    } catch (error) {
+      actionError(error);
+    } finally {
+      setAccountPending(account.uid, false);
+    }
+  };
+
   const handleReorderPriorities = async (ordered: AccountSummary[]) => {
     if (prioritySaving || ordered.length < 2) {
       return;
@@ -468,6 +493,11 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
             setAddOpen(true);
           },
           onCancelPendingLogin: (state) => void cancelPendingLogin(state),
+        }}
+        taskCenter={{
+          accounts,
+          pendingUids,
+          onCheckTasks: (account) => void handleCheckTasks(account),
         }}
         keys={{
           keys: keys ?? null,

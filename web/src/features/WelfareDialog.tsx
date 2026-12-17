@@ -85,9 +85,10 @@ export function WelfareDialog({
       if (target.uid !== null) {
         body.uid = target.uid;
       }
-      if (routines.length < ROUTINES.length) {
-        body.routine = routines.join(",");
-      }
+      // The dialog only runs the five daily routines. Sending the explicit
+      // list keeps the API's full-cycle default (which also includes growth)
+      // out of this path; activity tasks have their own check button.
+      body.routine = routines.join(",");
       const result = await api.welfare(body);
       setResponse(result);
       onFinished();

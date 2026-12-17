@@ -1138,6 +1138,16 @@ Daily scheduling works like this:
 - Attempts are allowed from 00:05 to 23:30 Beijing time. The 00:05 guard avoids
   racing the upstream's 00:00 reset; the 23:30 cutoff leaves a margin before the
   next reset.
+- The daily routine set is check-in, activity report, cat travel, buddy boxes
+  and streak butler. Growth tasks are not a daily routine: they are one-time or
+  limited campaigns, so a separate scanner checks them at startup and every 15
+  minutes while the attempt window is open (see below).
+- The task scanner's state lives with the per-account ledger, not in the daily
+  `done` list. A successful scan schedules the next check 15 minutes later; a
+  failed scan backs off 5 minutes, 15 minutes, 30 minutes, one hour, then two
+  hours; a scan whose only remaining work is the night task waits for the next
+  23:00 opening. A scan runs even when all five daily routines are already
+  done, and a new Beijing day does not reset the ledger.
 - A routine is due when its Beijing day has not recorded it as done and its
   retry time has passed. At startup, or on any tick, a late process catches up
   immediately instead of waiting for another slot.
@@ -1247,6 +1257,29 @@ and `wb_finder_follow` were already claimed; `Buddy_APP_Click` was accepted but
 still needs the desktop action. No new task code appeared in that read; older
 catalogue rows absent from it are retired campaigns and are not run.
 
+### Activity task ledger and scanner
+
+`GET /admin/accounts` now includes a top-level `tasks` block for each account:
+`entries` and `scan`. `entries` is the persistent account-level ledger: code,
+title, instruction, reward, target and progress, upstream status, disposition
+(`auto`, `desktop`, `manual` or `unknown`), jump URL, validity window, lock,
+presence in the latest scan, first and last seen time, and claimed time.
+Claimed records stay as history even after the campaign disappears from the live
+list; one-time tasks are never claimed twice, and deleting local state cannot
+make the upstream grant them again. `scan` records the last check, next check,
+failure count and last error. The ledger lives inside the account's internal
+`welfare` block and survives the Beijing-day reset.
+
+The scanner runs at startup and every 15 minutes between 00:05 and 23:30
+Beijing time, independently of the five daily routines. `POST /admin/welfare`
+with `routine=growth` (the Activity tasks card's Check tasks button) triggers
+the same scan immediately; the default no-routine request still runs all six
+routines for API compatibility, while the panel's daily dialog sends only the
+five daily routines. The panel's Activity tasks card shows each account's
+pending, manual, claimed, expired and retired tasks with reward, deadline and
+the live instruction; `GET /admin/accounts` carries the same data. Tasks absent
+from the latest scan are marked retired but remain visible as history.
+
 To drive one cycle by hand — outside the daily schedule, or to check what an
 account would get:
 
@@ -1270,6 +1303,11 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"routine":"checkin"}' \
   http://127.0.0.1:8788/admin/welfare
+
+# the Activity tasks card's immediate growth scan
+curl -s -X POST -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' -d '{"routine":"growth"}' \
+  http://127.0.0.1:8788/admin/welfare
 ```
 
 ```json
@@ -1284,15 +1322,18 @@ A manual claim run writes the same progress, so the scheduler does not repeat
 it later that day; `claim: false` is a report and leaves daily progress
 untouched. A manual run still respects the night window for `black_cat`.
 
-The cycle is a fixed sequence — check-in, activity report, growth tasks, cat
-travel, buddy boxes, streak butler — and `routine` names the parts to run, as a
-comma-separated list (`box,butler`). It exists for the case where one routine
-failed and the rest already ran: re-running the whole cycle would re-spend the
-gap between every call for work that is done. The names are `checkin`,
-`activity`, `growth`, `travel`, `box` and `butler`; an unknown one is refused
-with that list rather than falling back to the whole cycle, because a caller
-that typed `chekin` wants the check-in and silently running all six would spend
-its welfare on the wrong thing.
+The manual API still accepts the six-routine sequence — check-in, activity
+report, growth tasks, cat travel, buddy boxes, streak butler — and `routine`
+names the parts to run, as a comma-separated list (`box,butler`). It exists for
+the case where one routine failed and the rest already ran: re-running the whole
+cycle would re-spend the gap between every call for work that is done. The names
+are `checkin`, `activity`, `growth`, `travel`, `box` and `butler`; an unknown one
+is refused with that list rather than falling back to the whole cycle, because a
+caller that typed `chekin` wants the check-in and silently running all six would
+spend its welfare on the wrong thing. The panel's daily dialog sends only the
+five daily routines; the Activity tasks card sends `routine=growth`, and the
+daily scheduler uses the ledger's scan schedule for growth rather than the daily
+`done` list.
 
 One claiming cycle reports the streak, lights and claims the growth tasks, walks
 the cat travel, opens the buddy boxes and asks the streak butler, then writes

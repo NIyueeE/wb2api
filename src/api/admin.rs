@@ -1103,5 +1103,9 @@ fn summary(account: &Account) -> serde_json::Value {
             "done": &account.welfare.done,
             "attempts": &account.welfare.attempts,
         },
+        "tasks": {
+            "entries": &account.welfare.task_ledger.entries,
+            "scan": &account.welfare.task_ledger.scan,
+        },
     })
 }

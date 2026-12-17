@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Routine;
 use crate::clock;
+use crate::welfare::ledger::TaskLedger;
 
 /// The first minute after midnight at which daily routines may start.
 ///
@@ -44,6 +45,14 @@ const NIGHT_END_HOUR: u32 = 8;
 /// Retry delays after consecutive failures: 5m, 15m, 30m, 1h, then 2h.
 const BACKOFF_SECS: [i64; 5] = [5 * 60, 15 * 60, 30 * 60, 60 * 60, 120 * 60];
 
+/// How often the growth-task scanner checks the live task list.
+///
+/// Growth tasks are mostly one-time or limited campaigns, so they must not be
+/// tied to the once-per-day routine schedule. Fifteen minutes keeps a newly
+/// published task discoverable well inside its validity window while leaving
+/// the upstream's anti-bot pacing untouched.
+pub(crate) const TASK_SCAN_INTERVAL_SECS: i64 = 15 * 60;
+
 /// One routine's retry state for the current Beijing day.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -66,22 +75,39 @@ pub struct WelfareProgress {
     pub done: Vec<String>,
     /// Retry state for routines that have not completed yet.
     pub attempts: HashMap<String, WelfareAttempt>,
+    /// Persistent growth-task ledger and scanner state. It survives the
+    /// Beijing-day reset: one-time tasks cannot be claimed again, so their
+    /// history must outlive the daily progress block.
+    #[serde(default, skip_serializing_if = "TaskLedger::is_empty")]
+    pub task_ledger: TaskLedger,
 }
 
 impl WelfareProgress {
     /// Whether the whole block is empty, so account files stay clean.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.day.is_empty() && self.done.is_empty() && self.attempts.is_empty()
+        self.day.is_empty()
+            && self.done.is_empty()
+            && self.attempts.is_empty()
+            && self.task_ledger.is_empty()
     }
 
-    /// Starts a fresh day's progress, clearing yesterday's state.
+    /// Starts a fresh day's progress, clearing yesterday's routine state.
+    ///
+    /// The task ledger is deliberately left alone: one-time tasks are account
+    /// history, not daily work.
     pub fn reset_for_day(&mut self, day: &str) {
         if self.day != day {
             day.clone_into(&mut self.day);
             self.done.clear();
             self.attempts.clear();
         }
+    }
+
+    /// Whether the next growth-task scan is due at `now_secs`.
+    #[must_use]
+    pub fn task_scan_due(&self, now_secs: i64) -> bool {
+        self.task_ledger.scan_due(now_secs)
     }
 
     /// Whether one routine already succeeded on `day`.
@@ -352,6 +378,26 @@ mod tests {
             progress.due_routines(day, opening.timestamp()),
             vec![Routine::Growth]
         );
+    }
+
+    #[test]
+    fn a_new_beijing_day_keeps_the_task_ledger() {
+        let mut progress = WelfareProgress::default();
+        let day = "2026-12-17";
+        let now = at(2026, 12, 17, 12, 0, 0);
+        progress.task_ledger.scan.next_at = 1_800_000_000;
+        record_progress(&mut progress, day, &now, &[Routine::Checkin], &[], &[]);
+        let next = at(2026, 12, 18, 0, 5, 0);
+        record_progress(
+            &mut progress,
+            "2026-12-18",
+            &next,
+            &[Routine::Activity],
+            &[],
+            &[],
+        );
+        assert_eq!(progress.task_ledger.scan.next_at, 1_800_000_000);
+        assert_eq!(progress.day, "2026-12-18");
     }
 
     #[test]

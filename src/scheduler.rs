@@ -28,7 +28,7 @@ use crate::error::Result;
 use crate::http::HttpClient;
 use crate::pool::{AccountPool, PoolMode};
 use crate::welfare::schedule;
-use crate::welfare::{WelfarePlan, WelfareRunner};
+use crate::welfare::{Routine, WelfarePlan, WelfareRunner};
 
 /// How often the loop wakes.
 const TICK: Duration = Duration::from_secs(60);
@@ -167,7 +167,7 @@ impl Scheduler {
             if !schedule::attempt_window_open(&now) || !account.task_ready() {
                 continue;
             }
-            let due = account.welfare.due_routines(&day, now.timestamp());
+            let due = routines_due(&account, &day, now.timestamp());
             if due.is_empty() {
                 continue;
             }
@@ -323,16 +323,34 @@ impl Scheduler {
     }
 }
 
-/// Whether an account has any welfare routine due in the current Beijing day.
+/// The routines that should run for this account at `now_secs`.
+///
+/// Daily routines follow the Beijing-day due list, while growth tasks are
+/// driven by the independent scanner state: a growth run happens when its
+/// next scan is due even if today's growth routine is already marked done.
+fn routines_due(account: &Account, day: &str, now_secs: i64) -> Vec<Routine> {
+    let daily = account.welfare.due_routines(day, now_secs);
+    let scan_due = account.welfare.task_scan_due(now_secs);
+    Routine::ALL
+        .iter()
+        .copied()
+        .filter(|routine| {
+            if *routine == Routine::Growth {
+                scan_due
+            } else {
+                daily.contains(routine)
+            }
+        })
+        .collect()
+}
+
+/// Whether an account has any welfare routine or task scan due now.
 fn welfare_work_pending(account: &Account, now: &DateTime<FixedOffset>) -> bool {
     if !account.task_ready() || !schedule::attempt_window_open(now) {
         return false;
     }
     let day = clock::day_key(now);
-    !account
-        .welfare
-        .due_routines(&day, now.timestamp())
-        .is_empty()
+    !routines_due(account, &day, now.timestamp()).is_empty()
 }
 
 #[cfg(test)]
@@ -386,7 +404,11 @@ mod tests {
             .iter()
             .map(|routine| routine.name().to_owned())
             .collect();
+        done.welfare.task_ledger.scan.next_at = now.timestamp() + 600;
         assert!(!welfare_work_pending(&done, &now));
+        // A due growth scan is work even when every daily routine is done.
+        done.welfare.task_ledger.scan.next_at = now.timestamp() - 1;
+        assert!(welfare_work_pending(&done, &now));
         // Before the 00:05 guard nothing starts; at the guard it is due again.
         let before_guard = clock::from_parts(2026, 12, 18, 0, 4, 0)
             .unwrap_or_else(|| panic!("valid Beijing timestamp"));
@@ -394,6 +416,23 @@ mod tests {
         let guard = clock::from_parts(2026, 12, 18, 0, 5, 0)
             .unwrap_or_else(|| panic!("valid Beijing timestamp"));
         assert!(welfare_work_pending(&account, &guard));
+    }
+
+    #[test]
+    fn a_due_scan_runs_growth_even_when_daily_routines_are_done() {
+        let now = at(10, 0);
+        let day = clock::day_key(&now);
+        let mut account = account();
+        account.welfare.day = day.clone();
+        account.welfare.done = crate::welfare::Routine::DAILY
+            .iter()
+            .map(|routine| routine.name().to_owned())
+            .collect();
+        account.welfare.task_ledger.scan.next_at = now.timestamp() - 1;
+        let due = routines_due(&account, &day, now.timestamp());
+        assert_eq!(due, vec![Routine::Growth]);
+        account.welfare.task_ledger.scan.next_at = now.timestamp() + 600;
+        assert_eq!(routines_due(&account, &day, now.timestamp()), Vec::new());
     }
 
     #[test]

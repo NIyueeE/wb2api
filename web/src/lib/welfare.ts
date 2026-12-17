@@ -1,14 +1,13 @@
 import type { RoutineName, WelfareAttempt, WelfareProgress } from "../api/types";
 import type { TranslationKey } from "../i18n/messages";
 
-export const ROUTINES: readonly RoutineName[] = [
-  "checkin",
-  "activity",
-  "growth",
-  "travel",
-  "box",
-  "butler",
-];
+/**
+ * The daily routines shown in "today's welfare".
+ *
+ * Growth tasks are account-lifetime campaigns with their own ledger and
+ * scanner; they are not part of the daily count or the daily run dialog.
+ */
+export const ROUTINES: readonly RoutineName[] = ["checkin", "activity", "travel", "box", "butler"];
 
 export const ROUTINE_KEYS: Record<RoutineName, TranslationKey> = {
   checkin: "routine.checkin",

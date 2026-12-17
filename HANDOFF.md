@@ -76,6 +76,19 @@ the scope was later extended for the planned control panel:
   campaigns but only live-returned tasks run; names/rewards/deep links for the
   four active tasks were refreshed. Usage has a new “Growth tasks: automated and
   manual” section with the live snapshot and the manual-only categories.
+- **Growth tasks now have a persistent ledger, a 15-minute scanner and a front-end
+  activity-task center (2026-12-17).** The daily scheduler keeps five daily
+  routines (check-in, activity, travel, box, butler); growth tasks are scanned
+  independently at startup and every 15 minutes inside the attempt window, with
+  its own scan state and backoff. `welfare.taskLedger` stores each account's
+  task history across Beijing days (title, description, reward, progress,
+  status, disposition, validity, presence, first/last seen, claimed time) and
+  the scan state; claimed one-time tasks remain as history. `GET /admin/accounts`
+  exposes it as top-level `tasks`; the new Activity tasks card shows per-account
+  pending/manual/claimed/expired/retired tasks and has a Check tasks button
+  (`POST /admin/welfare {"routine":"growth"}`). The daily welfare dialog and
+  `今日福利 N/5` count now cover only the five daily routines; the API still
+  accepts all six routine names for manual calls.
 - **Welfare task event reports are zero-credit and metadata-driven (2026-12-17).**
   Generic growth chat/expert/automation/desktop-chain events now use an
   explicitly free model (`hy4flash-free`, name `Hy4 flash`, verified from the
@@ -1272,3 +1285,31 @@ upstream:
   docs alignment and docs self-test. New tests cover free-model selection and
   fallback, model propagation into each event family, zero-cost fields,
   metadata precedence, dynamic expert classification and slug/fixed fallbacks.
+
+## Verification record (2026-12-17 activity-task ledger, scanner and panel card)
+
+- **One-time growth tasks now have a persistent account ledger and independent
+  scanning.** Daily welfare retains five routines; the scheduler also runs a
+  growth-task scan when `welfare.taskLedger.scan.next_at` is due (startup and
+  every 15 minutes inside 00:05–23:30, with failure backoff and the night-window
+  deferral). The scanner observes the live task list into the ledger, marks
+  claims and progress, and records the next check even for `claim:false` manual
+  runs. The ledger survives Beijing-day resets and re-logins; claimed one-time
+  records remain as history.
+- **API and panel.** `GET /admin/accounts` exposes the ledger as top-level
+  `tasks` (`entries` and `scan`); the new `TaskCenterCard` renders per-account
+  pending/manual/claimed/expired/retired rows with reward, progress, deadline,
+  live instruction, disposition and scan state. Its Check tasks button posts
+  `{"routine":"growth","uid":...}`. The daily welfare dialog sends only the five
+  daily routine names, while `/admin/welfare` still accepts all six for manual
+  calls. The task center was previewed in a temporary local gateway seeded with
+  one account's ledger (Work laptop: 3 claimed + 1 desktop-needed + 1 expired
+  task; Travel tablet: empty ledger) and the preview screenshot was captured
+  after a CJK webfont was injected; the preview servers and seed directory were
+  temporary and are not part of the repository.
+- **Gates.** `just check` and `just verify` passed: **499 unit + 108 router + 5
+  CLI** and **27 frontend** tests, strict clippy, Biome, docs alignment and
+  docs self-test. New tests cover the ledger (claim history, absent tasks,
+  dispositions, scan due), the 15-minute scan/backoff, independent growth
+  scheduling, and the API summary `tasks` shape; frontend tests cover task
+  status/sort/count helpers and five-routine welfare counts.

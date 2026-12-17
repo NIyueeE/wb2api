@@ -29,7 +29,7 @@
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
 //! | [`api`] | the HTTP router: `OpenAI` / Claude endpoints plus `/admin` |
 //! | [`web`] | the browser control panel embedded at `/` and its static routes |
-//! | [`welfare`] | the daily welfare cycle, routines and Beijing-day due state |
+//! | [`welfare`] | the daily welfare cycle, routines, task ledger and Beijing-day due state |
 //! | [`scheduler`] | the background due loop, token refresh and auto credit sweep |
 //!
 //! # Extension points

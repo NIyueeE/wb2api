@@ -33,7 +33,9 @@ What the crate does:
   scheduler with persisted per-account progress, backoff retries and an
   explicit night-window rule instead of fixed hour slots. Growth tasks use
   zero-credit event reports, live task metadata and a live free model rather
-  than possibly billed fixed ids; plus a one-shot `POST /admin/welfare` for
+  than possibly billed fixed ids; a persistent per-account activity-task ledger
+  and 15-minute scanner keep one-time tasks visible and claimable, with a
+  front-end Activity tasks card; plus a one-shot `POST /admin/welfare` for
   running a cycle by hand.
 - **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
