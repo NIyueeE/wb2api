@@ -89,6 +89,8 @@ What the crate does:
   so rustup resolves the newest stable release on each machine. `clippy` and
   `rustfmt` are required components.
 - Strict lints: `unsafe_code = "forbid"`; clippy `all` and `pedantic` are
+  denied. The embedded console is typechecked under strict TypeScript and
+  linted/formatted by Biome with React, a11y and type-aware rules and warnings
   denied (see [Lint policy](docs/lint-policy.md)).
 - Layered check gates: pre-commit runs the fast checks, pre-push runs the heavy
   checks, and CI adds the release build, macOS/Windows tests, an image smoke

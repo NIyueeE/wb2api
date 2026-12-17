@@ -1,14 +1,18 @@
 import { describe, expect, test } from "bun:test";
 
-import { en, zh, type TranslationKey } from "./messages";
+import { en, type TranslationKey, zh } from "./messages";
 
 function placeholders(text: string): string[] {
-  return [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1] ?? "").sort();
+  return [...text.matchAll(/\{(\w+)\}/g)]
+    .map((match) => match[1] ?? "")
+    .sort((a, b) => a.localeCompare(b));
 }
 
 describe("message dictionaries", () => {
   test("both locales carry the exact same key set", () => {
-    expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort());
+    expect(Object.keys(en).sort((a, b) => a.localeCompare(b))).toEqual(
+      Object.keys(zh).sort((a, b) => a.localeCompare(b)),
+    );
   });
 
   test("no translation is empty and placeholders match across locales", () => {

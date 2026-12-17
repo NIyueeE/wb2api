@@ -1,9 +1,4 @@
-import {
-  useEffect,
-  useRef,
-  type MouseEvent,
-  type ReactNode,
-} from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
 import { cx } from "../lib/cx";
@@ -37,6 +32,7 @@ export function Dialog({
   placement = "center",
 }: DialogProps) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
 
   useEffect(() => {
@@ -113,23 +109,34 @@ export function Dialog({
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [open, dismissible]);
 
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const overlay = overlayRef.current;
+    if (!overlay) {
+      return;
+    }
+    // Backdrop dismissal is mouse convenience; the dialog also closes from its
+    // visible close control and (when dismissible) Escape. Listening natively
+    // keeps the backdrop out of the accessibility tree as an interactive node.
+    const onMouseDown = (event: globalThis.MouseEvent) => {
+      if (dismissible && event.target === overlay) {
+        onCloseRef.current();
+      }
+    };
+    overlay.addEventListener("mousedown", onMouseDown);
+    return () => overlay.removeEventListener("mousedown", onMouseDown);
+  }, [open, dismissible]);
+
   if (!open) {
     return null;
   }
 
-  const handleBackdrop = (event: MouseEvent<HTMLDivElement>) => {
-    if (dismissible && event.target === event.currentTarget) {
-      onCloseRef.current();
-    }
-  };
-
   return createPortal(
     <div
-      className={cx(
-        "modal-overlay",
-        placement === "bottom" && "modal-overlay-bottom",
-      )}
-      onMouseDown={handleBackdrop}
+      ref={overlayRef}
+      className={cx("modal-overlay", placement === "bottom" && "modal-overlay-bottom")}
     >
       <div
         ref={panelRef}

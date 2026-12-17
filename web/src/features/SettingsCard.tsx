@@ -1,9 +1,9 @@
 import { SlidersHorizontal } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import type { ModelsConfig, ModelsResponse, PoolMode, Settings } from "../api/types";
-import { Button, Segmented, Spinner, Switch } from "../components/ui";
 import { useToast } from "../components/Toast";
+import { Button, Segmented, Spinner, Switch } from "../components/ui";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { ModelsDialog } from "./ModelsDialog";
@@ -23,6 +23,7 @@ export function SettingsCard({
 }: SettingsCardProps) {
   const { t } = useI18n();
   const toast = useToast();
+  const titleId = useId();
   const [busy, setBusy] = useState<"pool" | "welfare" | null>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
 
@@ -57,10 +58,10 @@ export function SettingsCard({
   };
 
   return (
-    <section className="card settings-card" aria-labelledby="settings-title">
+    <section className="card settings-card" aria-labelledby={titleId}>
       <header className="card-head">
         <div className="title-line">
-          <h2 id="settings-title">{t("settings.title")}</h2>
+          <h2 id={titleId}>{t("settings.title")}</h2>
         </div>
         <SlidersHorizontal size={15} className="head-icon" aria-hidden="true" />
       </header>

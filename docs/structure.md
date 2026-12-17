@@ -56,6 +56,7 @@
 | `tests/api.rs` | router tests over a stub upstream channel, including the embedded panel and welfare summary |
 | `build.rs` | runs `bun run build` when `web/` inputs change; fails clearly when Bun or frontend dependencies are missing |
 | `web/` | control-panel source (Vite, React, TypeScript, Tailwind); `bun.lock` pins dependencies, `public/theme-init.js` sets theme/language before first paint |
+| `web/biome.json` | strict frontend lint/format configuration (Biome) run by `just web-check` and `just fmt` |
 | `.bun-version` | the Bun version installed by `just setup`, shared CI setup and release builds |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |

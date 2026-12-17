@@ -6,9 +6,11 @@
   "scripts": {
     "dev": "bun --bun vite",
     "build": "bun run typecheck && bun --bun vite build",
+    "format": "biome check --write .",
+    "lint": "biome ci --error-on-warnings .",
     "typecheck": "bun --bun tsc --noEmit",
     "test": "bun test",
-    "check": "bun run typecheck && bun test"
+    "check": "bun run typecheck && bun run lint && bun test"
   },
   "dependencies": {
     "lucide-react": "^1.93.0",
@@ -16,6 +18,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@tailwindcss/vite": "^4.3.5",
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.12",

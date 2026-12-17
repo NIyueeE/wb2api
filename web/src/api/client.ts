@@ -139,7 +139,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 
   const text = await response.text();
-  let parsed: unknown = undefined;
+  let parsed: unknown;
   if (text) {
     try {
       parsed = JSON.parse(text);
@@ -312,11 +312,7 @@ export const api = {
     return request<ModelsConfig>("/admin/models-config", { method: "DELETE" });
   },
 
-  welfare(body: {
-    uid?: string;
-    claim?: boolean;
-    routine?: string;
-  }): Promise<WelfareResponse> {
+  welfare(body: { uid?: string; claim?: boolean; routine?: string }): Promise<WelfareResponse> {
     return request<WelfareResponse>("/admin/welfare", { method: "POST", body });
   },
 

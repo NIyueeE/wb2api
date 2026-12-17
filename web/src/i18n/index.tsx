@@ -1,15 +1,15 @@
 import {
   createContext,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
-  type ReactNode,
 } from "react";
 
 import type { Lang } from "../lib/format";
-import { en, zh, type TranslationKey } from "./messages";
+import { en, type TranslationKey, zh } from "./messages";
 
 export type { Lang, TranslationKey };
 
@@ -43,17 +43,12 @@ function detectLang(): Lang {
   return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-function interpolate(
-  template: string,
-  vars?: Record<string, string | number>,
-): string {
+function interpolate(template: string, vars?: Record<string, string | number>): string {
   if (!vars) {
     return template;
   }
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name)
-      ? String(vars[name])
-      : match,
+    Object.hasOwn(vars, name) ? String(vars[name]) : match,
   );
 }
 

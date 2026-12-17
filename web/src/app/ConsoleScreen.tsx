@@ -1,15 +1,11 @@
 import { AlertCircle, X } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 
 import { api } from "../api/client";
-import type {
-  AccountSummary,
-  CreditsDetail,
-  PasswordChangeResponse,
-} from "../api/types";
+import type { AccountSummary, CreditsDetail, PasswordChangeResponse } from "../api/types";
 import { Dialog } from "../components/Dialog";
-import { Button, IconButton, Spinner } from "../components/ui";
 import { useToast } from "../components/Toast";
+import { Button, IconButton, Spinner } from "../components/ui";
 import { AddAccountDialog } from "../features/AddAccountDialog";
 import { DiagnosticsDrawer } from "../features/DiagnosticsDrawer";
 import { PasswordChangeForm } from "../features/PasswordChangeForm";
@@ -30,6 +26,8 @@ export interface ConsoleScreenProps {
 export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenProps) {
   const { t } = useI18n();
   const toast = useToast();
+  const deleteTitleId = useId();
+  const passwordTitleId = useId();
 
   const accountsRes = useApiResource((signal) => api.accounts(signal), 5000);
   const creditsRes = useApiResource((signal) => api.credits(signal), 5000);
@@ -41,11 +39,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const pendingRes = useApiResource((signal) => api.pendingLogins(signal), 0);
 
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const quotasRes = useApiResource(
-    (signal) => api.quotas(signal),
-    5000,
-    diagnosticsOpen,
-  );
+  const quotasRes = useApiResource((signal) => api.quotas(signal), 5000, diagnosticsOpen);
   const logs = useLogTail(true, diagnosticsOpen ? 2000 : 4000);
 
   const [pendingUids, setPendingUids] = useState<ReadonlySet<string>>(new Set());
@@ -55,9 +49,9 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const [creditDetailsLoading, setCreditDetailsLoading] = useState<
     Record<string, boolean | undefined>
   >({});
-  const [creditDetailsError, setCreditDetailsError] = useState<
-    Record<string, string | undefined>
-  >({});
+  const [creditDetailsError, setCreditDetailsError] = useState<Record<string, string | undefined>>(
+    {},
+  );
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<"device" | "import">("device");
   const [resumeState, setResumeState] = useState<string | null>(null);
@@ -88,6 +82,23 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     refreshPending();
   }, [refreshPending]);
 
+  const handleLoadModels = useCallback(async () => {
+    const [modelsConfig, models] = await Promise.all([api.modelsConfig(), api.models()]);
+    return { config: modelsConfig, models };
+  }, []);
+
+  const handleSaveModels = useCallback(
+    async (models: string[] | null) => {
+      if (models === null) {
+        await api.showAllModels();
+      } else {
+        await api.saveModels(models);
+      }
+      refreshSettings();
+    },
+    [refreshSettings],
+  );
+
   const retryCore = () => {
     refreshAccounts();
     refreshCredits();
@@ -113,12 +124,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     settingsRes.data !== null &&
     keysRes.data !== null;
   const coreLoading =
-    accountsRes.loading ||
-    creditsRes.loading ||
-    settingsRes.loading ||
-    keysRes.loading;
-  const coreError =
-    accountsRes.error ?? creditsRes.error ?? settingsRes.error ?? keysRes.error;
+    accountsRes.loading || creditsRes.loading || settingsRes.loading || keysRes.loading;
+  const coreError = accountsRes.error ?? creditsRes.error ?? settingsRes.error ?? keysRes.error;
   const settings = settingsRes.data;
   const keys = keysRes.data;
   const config = configRes.data;
@@ -372,20 +379,6 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     refreshSettings();
   };
 
-  const handleLoadModels = async () => {
-    const [modelsConfig, models] = await Promise.all([api.modelsConfig(), api.models()]);
-    return { config: modelsConfig, models };
-  };
-
-  const handleSaveModels = async (models: string[] | null) => {
-    if (models === null) {
-      await api.showAllModels();
-    } else {
-      await api.saveModels(models);
-    }
-    refreshSettings();
-  };
-
   return (
     <>
       <Console
@@ -408,8 +401,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
             setAddOpen(true);
           },
           onToggleEnabled: (account, enabled) => void handleToggleEnabled(account, enabled),
-          onToggleTasks: (account, tasksEnabled) =>
-            void handleToggleTasks(account, tasksEnabled),
+          onToggleTasks: (account, tasksEnabled) => void handleToggleTasks(account, tasksEnabled),
           onRefreshToken: (account) => void handleRefreshToken(account),
           onSavePriority: (account, priority) => void handleSavePriority(account, priority),
           onRunWelfare: openWelfareForAccount,
@@ -477,12 +469,12 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           }
         }}
         dismissible={!deleting}
-        labelledBy="delete-account-title"
+        labelledBy={deleteTitleId}
         className="dialog-narrow"
       >
         <div className="dialog-body">
           <div className="dialog-head">
-            <h2 id="delete-account-title">{t("accountDelete.title")}</h2>
+            <h2 id={deleteTitleId}>{t("accountDelete.title")}</h2>
             <IconButton
               size="sm"
               label={t("common.close")}
@@ -517,11 +509,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
             >
               {t("common.cancel")}
             </Button>
-            <Button
-              variant="danger"
-              disabled={deleting}
-              onClick={() => void confirmDelete()}
-            >
+            <Button variant="danger" disabled={deleting} onClick={() => void confirmDelete()}>
               {deleting ? t("common.saving") : t("accountDelete.confirm")}
             </Button>
           </div>
@@ -531,17 +519,13 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
       <Dialog
         open={passwordOpen}
         onClose={() => setPasswordOpen(false)}
-        labelledBy="change-password-title"
+        labelledBy={passwordTitleId}
         className="dialog-narrow"
       >
         <div className="dialog-body">
           <div className="dialog-head">
-            <h2 id="change-password-title">{t("password.changeTitle")}</h2>
-            <IconButton
-              size="sm"
-              label={t("common.close")}
-              onClick={() => setPasswordOpen(false)}
-            >
+            <h2 id={passwordTitleId}>{t("password.changeTitle")}</h2>
+            <IconButton size="sm" label={t("common.close")} onClick={() => setPasswordOpen(false)}>
               <X size={14} aria-hidden="true" />
             </IconButton>
           </div>

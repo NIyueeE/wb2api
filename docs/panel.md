@@ -324,9 +324,12 @@ For development, run `just web-dev` (Vite on `127.0.0.1:5173`) beside
 `wb2api serve` (default `127.0.0.1:8788`); Vite proxies `/admin`, `/v1`,
 `/models`, `/chat`, `/messages`, `/responses` and `/health` to `WB_DEV_PROXY`
 (default `http://127.0.0.1:8788`). The same-origin production path is the
-gateway itself. `just web-check` runs `tsc --noEmit` and `bun test`; the pure
-tests cover API error/session semantics, message-key parity, Beijing formatting
-and welfare progress; browser checks are manual.
+gateway itself. `just web-check` runs `tsc --noEmit`,
+`biome ci --error-on-warnings .` and `bun test`; the pure tests cover API
+error/session semantics, message-key parity, Beijing formatting and welfare
+progress. `just fmt` also formats the console with Biome. Frontend lint
+strictness mirrors the backend clippy profile (see [Lint policy](lint-policy.md));
+browser checks are manual.
 
 ## Not in v1
 

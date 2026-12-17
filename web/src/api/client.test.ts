@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { ApiError, api, clearSessionToken, sessionToken, setSessionExpiredHandler, setSessionToken } from "./client";
+import {
+  ApiError,
+  api,
+  clearSessionToken,
+  sessionToken,
+  setSessionExpiredHandler,
+  setSessionToken,
+} from "./client";
 
 const originalFetch = globalThis.fetch;
 
@@ -11,14 +18,16 @@ afterEach(() => {
 });
 
 function mockFetch(handler: (input: string, init: RequestInit) => Response): void {
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    return handler(String(input), init ?? {});
-  }) as typeof fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    Promise.resolve().then(() => handler(String(input), init ?? {}))) as typeof fetch;
 }
 
 describe("admin API client", () => {
   test("429 responses expose Retry-After seconds from the body or header", async () => {
-    mockFetch(() => new Response(JSON.stringify({ error: "slow down", retryAfterSecs: 42 }), { status: 429 }));
+    mockFetch(
+      () =>
+        new Response(JSON.stringify({ error: "slow down", retryAfterSecs: 42 }), { status: 429 }),
+    );
     const error = await api.accounts().catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).status).toBe(429);
@@ -41,7 +50,12 @@ describe("admin API client", () => {
     setSessionExpiredHandler(() => {
       expired += 1;
     });
-    mockFetch(() => new Response(JSON.stringify({ error: "missing or invalid admin credential" }), { status: 401 }));
+    mockFetch(
+      () =>
+        new Response(JSON.stringify({ error: "missing or invalid admin credential" }), {
+          status: 401,
+        }),
+    );
     const error = await api.accounts().catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ApiError);
     expect(expired).toBe(1);
@@ -54,8 +68,13 @@ describe("admin API client", () => {
     setSessionExpiredHandler(() => {
       expired += 1;
     });
-    mockFetch(() => new Response(JSON.stringify({ error: "the current password is wrong" }), { status: 401 }));
-    const error = await api.changePassword("wrong", "a-new-password-123").catch((caught: unknown) => caught);
+    mockFetch(
+      () =>
+        new Response(JSON.stringify({ error: "the current password is wrong" }), { status: 401 }),
+    );
+    const error = await api
+      .changePassword("wrong", "a-new-password-123")
+      .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ApiError);
     expect(expired).toBe(0);
     expect(sessionToken()).toBe("session-token");

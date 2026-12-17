@@ -9,8 +9,8 @@ import {
   setSessionToken,
 } from "../api/client";
 import type { PasswordChangeResponse } from "../api/types";
-import { Button, Spinner } from "../components/ui";
 import { ToastProvider } from "../components/Toast";
+import { Button, Spinner } from "../components/ui";
 import { LoginScreen } from "../features/LoginScreen";
 import { PasswordChangeForm } from "../features/PasswordChangeForm";
 import { I18nProvider, useI18n } from "../i18n";
@@ -116,11 +116,7 @@ function AuthGate() {
             <code>{bootError}</code>
           </div>
         ) : null}
-        <Button
-          variant="primary"
-          className="auth-submit"
-          onClick={() => void checkSession()}
-        >
+        <Button variant="primary" className="auth-submit" onClick={() => void checkSession()}>
           {t("auth.retry")}
         </Button>
       </AuthLayout>
@@ -141,16 +137,9 @@ function AuthGate() {
       <AuthLayout>
         <h1 className="auth-title">{t("password.forceTitle")}</h1>
         <p className="auth-subtitle">{t("password.forceSubtitle")}</p>
-        <PasswordChangeForm
-          submitLabel={t("password.submit")}
-          onDone={handlePasswordChanged}
-        />
+        <PasswordChangeForm submitLabel={t("password.submit")} onDone={handlePasswordChanged} />
         <div className="auth-secondary">
-          <button
-            type="button"
-            className="auth-link"
-            onClick={() => void handleLogout()}
-          >
+          <button type="button" className="auth-link" onClick={() => void handleLogout()}>
             {t("topbar.signOut")}
           </button>
         </div>

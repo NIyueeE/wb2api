@@ -1,11 +1,11 @@
 import {
   createContext,
+  type ReactNode,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
-  type ReactNode,
 } from "react";
 
 export type ThemePref = "system" | "light" | "dark";
@@ -46,8 +46,7 @@ function systemIsDark(): boolean {
 }
 
 function applyTheme(pref: ThemePref, dark: boolean): EffectiveTheme {
-  const effective: EffectiveTheme =
-    pref === "system" ? (dark ? "dark" : "light") : pref;
+  const effective: EffectiveTheme = pref === "system" ? (dark ? "dark" : "light") : pref;
   const root = document.documentElement;
   root.dataset.theme = effective;
   root.dataset.themePref = pref;
@@ -68,8 +67,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => query.removeEventListener("change", onChange);
   }, []);
 
-  const effective: EffectiveTheme =
-    pref === "system" ? (systemDark ? "dark" : "light") : pref;
+  const effective: EffectiveTheme = pref === "system" ? (systemDark ? "dark" : "light") : pref;
 
   useEffect(() => {
     applyTheme(pref, systemDark);

@@ -1,13 +1,16 @@
 import { AlertCircle } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { type FormEvent, useState } from "react";
 
 import { ApiError, api } from "../api/client";
 import type { PasswordChangeResponse } from "../api/types";
 import { Button } from "../components/ui";
-import { useI18n, type TranslationKey } from "../i18n";
+import { type TranslationKey, useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 
-function passwordError(error: unknown, t: (key: TranslationKey, vars?: Record<string, string | number>) => string): string {
+function passwordError(
+  error: unknown,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
+): string {
   if (error instanceof ApiError) {
     if (error.status === 401) {
       return t("password.currentWrong");
@@ -36,6 +39,8 @@ export function PasswordChangeForm({
   const [confirm, setConfirm] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const submitLabelText = pending ? t("password.submitting") : submitLabel;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -112,7 +117,7 @@ export function PasswordChangeForm({
         className="auth-submit"
         disabled={pending || !current || !next || !confirm}
       >
-        {pending ? t("password.submitting") : submitLabel}
+        {submitLabelText}
       </Button>
     </form>
   );

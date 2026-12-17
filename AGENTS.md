@@ -60,7 +60,7 @@ Principle: **fix the code first; a waiver is the last resort, and only
 code-level.**
 
 - Never "make errors disappear" by editing `Cargo.toml` `[lints]`,
-  `githooks/pre-commit`, or any check command.
+  `web/biome.json`, `githooks/pre-commit`, or any check command.
 - When a waiver is truly needed, relax **in code only**:
   - prefer `#[expect(clippy::lint_name)]` (it starts producing a compile
     warning once the lint stops firing, preventing stale allows), fall back to
@@ -75,15 +75,21 @@ code-level.**
   2. **upstream problems** — false positives, macro/derive-generated code, or
      audit noise from dependencies themselves (e.g. RustSec unmaintained
      notices).
+- Frontend lint (Biome, `web/biome.json`) follows the same rule: fix the code
+  first. A genuinely unavoidable waiver is a narrow
+  `// biome-ignore lint/<group>/<rule>: <reason>` comment on the offending
+  line; never lower `--error-on-warnings` or turn a rule off globally to hide a
+  failure.
 - All other audits and extra checks (machete, audit, deny, docs-sync, and
   anything added later) follow the **same discipline**: fix if
   fixable; waive only as above when truly unfixable. Never delete, comment
   out, or bypass a check.
 - The chain has three local moments: **fast gates** (`githooks/pre-commit`:
-  fmt / secrets / machete / docs / frontend / clippy) run on commit, **heavy gates**
-  (`githooks/pre-push`: audit / deny / test) run on push, and the **release
-  review** (`githooks/pre-tag`: tag↔version, changelog shape, clean tree,
-  advisory checklist) runs on a `v*` tag. CI runs the context-free gates
+  fmt / secrets / machete / docs / frontend (TypeScript + Biome) / clippy) run
+  on commit, **heavy gates** (`githooks/pre-push`: audit / deny / test) run on
+  push, and the **release review** (`githooks/pre-tag`: tag↔version, changelog
+  shape, clean tree, advisory checklist) runs on a `v*` tag. CI runs the
+  context-free gates
   (`just verify`, `just deps`, `just build-release`, `just image`) plus
   macOS/Windows tests and workflow/hook lint; a scheduled security workflow
   re-checks advisories on an unchanged tree. The release review is not part of
@@ -241,11 +247,13 @@ code-level.**
   docs-only PR is not blocked by a missing context. Branch protection on
   `main` requires that check, forbids force-pushes, and auto-deletes merged
   branches. A weekly security workflow re-checks advisories without a push.
-- Formatting: `just fmt` auto-fixes; `just check` rehearses the local hooks
-  before committing; `just verify` runs the deterministic CI/release subset
-  (including `just web-check`). `just web-dev` runs the Vite dev server beside
-  the gateway; `just web-build` builds once; `just web-install` refreshes the
-  frontend dependencies.
+- Formatting: `just fmt` auto-fixes Rust and (through Biome's `check --write`)
+  the console; `just check` rehearses the local hooks before committing;
+  `just verify` runs the deterministic CI/release subset (including
+  `just web-check`: `tsc --noEmit`, `biome ci --error-on-warnings .` and
+  `bun test`). `just web-dev` runs the Vite dev server beside the gateway;
+  `just web-build` builds once; `just web-install` refreshes the frontend
+  dependencies.
 - Dependencies: add or remove Rust crates only through cargo — `cargo add`
   (add `--dev` for dev-dependencies, `--package` in workspaces) and
   `cargo remove`. Never hand-edit the `[dependencies]` / `[dev-dependencies]`

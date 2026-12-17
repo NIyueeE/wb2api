@@ -20,12 +20,7 @@ export function Button({
   return (
     <button
       type={type}
-      className={cx(
-        "btn",
-        `btn-${variant}`,
-        size === "sm" && "btn-sm",
-        className,
-      )}
+      className={cx("btn", `btn-${variant}`, size === "sm" && "btn-sm", className)}
       {...rest}
     />
   );
@@ -140,10 +135,7 @@ export function Segmented<T extends string>({
       {options.map((option) => {
         const active = option.value === value;
         return (
-          <label
-            key={option.value}
-            className={cx("segmented-item", active && "is-active")}
-          >
+          <label key={option.value} className={cx("segmented-item", active && "is-active")}>
             <input
               type="radio"
               className="segmented-input"

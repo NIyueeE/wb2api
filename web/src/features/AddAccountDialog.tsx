@@ -1,22 +1,12 @@
-import {
-  AlertCircle,
-  ExternalLink,
-  FileJson,
-  Upload,
-  X,
-} from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { AlertCircle, ExternalLink, FileJson, Upload, X } from "lucide-react";
+import { type ChangeEvent, type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { ApiError, api } from "../api/client";
-import type {
-  LoginPollResponse,
-  LoginStarted,
-  PendingLogin,
-} from "../api/types";
+import type { LoginPollResponse, LoginStarted, PendingLogin } from "../api/types";
 import { CopyButton } from "../components/CopyButton";
 import { Dialog } from "../components/Dialog";
-import { Button, IconButton, Segmented, Spinner } from "../components/ui";
 import { useToast } from "../components/Toast";
+import { Button, IconButton, Segmented, Spinner } from "../components/ui";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 
@@ -43,6 +33,7 @@ export function AddAccountDialog({
 }: AddAccountDialogProps) {
   const { t } = useI18n();
   const toast = useToast();
+  const titleId = useId();
 
   const [tab, setTab] = useState<AddTab>(initialTab);
   const [pending, setPending] = useState<PendingLogin[]>([]);
@@ -297,12 +288,12 @@ export function AddAccountDialog({
       open={open}
       onClose={close}
       dismissible={!starting && !importing && !cancelling}
-      labelledBy="add-account-title"
+      labelledBy={titleId}
       className="dialog-wide"
     >
       <div className="dialog-body">
         <div className="dialog-head">
-          <h2 id="add-account-title">{t("addAccount.title")}</h2>
+          <h2 id={titleId}>{t("addAccount.title")}</h2>
           <IconButton size="sm" label={t("common.close")} onClick={close}>
             <X size={14} aria-hidden="true" />
           </IconButton>
@@ -332,11 +323,7 @@ export function AddAccountDialog({
               <div className="login-panel">
                 <div className="secret-row">
                   <code className="inline-code mono login-url">{login.authUrl}</code>
-                  <CopyButton
-                    value={login.authUrl}
-                    label={t("addAccount.copyUrl")}
-                    showLabel
-                  />
+                  <CopyButton value={login.authUrl} label={t("addAccount.copyUrl")} showLabel />
                 </div>
                 <div className="login-actions">
                   <a
@@ -370,14 +357,8 @@ export function AddAccountDialog({
                   >
                     {t("addAccount.cancel")}
                   </Button>
-                  {status?.status === "expired" ||
-                  status?.status === "failed" ||
-                  deviceError ? (
-                    <Button
-                      variant="primary"
-                      disabled={starting}
-                      onClick={() => void startLogin()}
-                    >
+                  {status?.status === "expired" || status?.status === "failed" || deviceError ? (
+                    <Button variant="primary" disabled={starting} onClick={() => void startLogin()}>
                       {starting ? t("addAccount.starting") : t("addAccount.restart")}
                     </Button>
                   ) : null}
@@ -397,11 +378,7 @@ export function AddAccountDialog({
                             seconds: Math.floor(entry.ageSecs),
                           })}
                         </span>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => resume(entry)}
-                        >
+                        <Button size="sm" variant="secondary" onClick={() => resume(entry)}>
                           {t("addAccount.continue")}
                         </Button>
                       </div>
@@ -418,11 +395,7 @@ export function AddAccountDialog({
                   <Button variant="secondary" onClick={close}>
                     {t("common.cancel")}
                   </Button>
-                  <Button
-                    variant="primary"
-                    disabled={starting}
-                    onClick={() => void startLogin()}
-                  >
+                  <Button variant="primary" disabled={starting} onClick={() => void startLogin()}>
                     {starting ? t("addAccount.starting") : t("addAccount.start")}
                   </Button>
                 </div>
@@ -465,11 +438,7 @@ export function AddAccountDialog({
               <Button variant="secondary" disabled={importing} onClick={close}>
                 {t("common.cancel")}
               </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={importing || !importText.trim()}
-              >
+              <Button type="submit" variant="primary" disabled={importing || !importText.trim()}>
                 <Upload size={13} aria-hidden="true" />
                 {importing ? t("addAccount.importing") : t("addAccount.importSubmit")}
               </Button>

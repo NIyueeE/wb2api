@@ -1,10 +1,10 @@
 import { AlertCircle, Info } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { type FormEvent, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { AuthLayout } from "../app/AuthLayout";
 import { Button } from "../components/ui";
-import { useI18n, type TranslationKey } from "../i18n";
+import { type TranslationKey, useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 
 function loginError(
@@ -72,7 +72,6 @@ export function LoginScreen({
             type="password"
             value={password}
             autoComplete="current-password"
-            autoFocus
             placeholder={t("login.passwordPlaceholder")}
             onChange={(event) => setPassword(event.target.value)}
           />

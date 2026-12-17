@@ -1,8 +1,8 @@
 import { ChevronDown, Monitor, Moon, Sun } from "lucide-react";
 
 import { useI18n } from "../i18n";
-import { useTheme, type ThemePref } from "../theme";
 import { cx } from "../lib/cx";
+import { type ThemePref, useTheme } from "../theme";
 
 const THEME_ICONS: Record<ThemePref, typeof Monitor> = {
   system: Monitor,
@@ -17,11 +17,7 @@ export function PreferenceControls({ className }: { className?: string }) {
 
   return (
     <div className={cx("pref-controls", className)}>
-      <div
-        className="lang-toggle"
-        role="group"
-        aria-label={t("topbar.language")}
-      >
+      <fieldset className="lang-toggle" aria-label={t("topbar.language")}>
         <button
           type="button"
           className={cx("lang-option", lang === "zh" && "is-active")}
@@ -40,7 +36,7 @@ export function PreferenceControls({ className }: { className?: string }) {
         >
           EN
         </button>
-      </div>
+      </fieldset>
       <label className="theme-select" title={t("topbar.theme")}>
         <ThemeIcon size={13} aria-hidden="true" />
         <select

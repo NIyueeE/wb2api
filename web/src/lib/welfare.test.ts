@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { WelfareProgress } from "../api/types";
-import { ROUTINES, nextWelfareRetry, routineStatuses, welfareDoneCount } from "./welfare";
+import { nextWelfareRetry, ROUTINES, routineStatuses, welfareDoneCount } from "./welfare";
 
 const NOW = 1_800_000_000;
 
@@ -20,7 +20,9 @@ describe("welfare progress helpers", () => {
   test("yesterday's progress is not shown as today's", () => {
     const old = progress({ day: "2026-12-16", done: ["checkin", "activity"] });
     expect(welfareDoneCount(old, "2026-12-17")).toBe(0);
-    expect(routineStatuses(old, "2026-12-17", NOW).every((row) => row.status === "idle")).toBe(true);
+    expect(routineStatuses(old, "2026-12-17", NOW).every((row) => row.status === "idle")).toBe(
+      true,
+    );
     expect(nextWelfareRetry(old, "2026-12-17")).toBeNull();
   });
 
@@ -57,9 +59,7 @@ describe("welfare progress helpers", () => {
     const current = progress({
       attempts: { travel: { lastAt: NOW - 400, failures: 1, nextAt: NOW - 10 } },
     });
-    const travel = routineStatuses(current, "2026-12-17", NOW).find(
-      (row) => row.name === "travel",
-    );
+    const travel = routineStatuses(current, "2026-12-17", NOW).find((row) => row.name === "travel");
     expect(travel?.status).toBe("retry");
     expect(travel?.dueNow).toBe(true);
   });

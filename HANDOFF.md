@@ -61,6 +61,18 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **Frontend lint and formatting now mirror the backend strictness
+  (2026-12-17).** `web/biome.json` configures Biome 2.6 (`@biomejs/biome` dev
+  dependency) for the console: `recommended` plus explicit strict rules, React
+  and type-aware domains at `all`, the full a11y group at `error`, test rules
+  recommended, and the type-aware nursery promise rules. `just web-check` now
+  runs `tsc --noEmit`, `biome ci --error-on-warnings .` and `bun test`;
+  `just fmt` runs `cargo fmt` plus Biome's `check --write`. The lint effort
+  fixed real issues rather than only reformatting: semantic fieldsets (language
+  toggle and model list), native checkbox rows in the model picker, `useId`
+  element IDs, hook order and stable model callbacks, the modal backdrop out of
+  static JSX, no autofocus, and CSS ordering plus removal/waived `!important`.
+  See the lint decision below and [Lint policy](docs/lint-policy.md).
 - **The embedded bilingual control panel is implemented (2026-12-17).** `web/`
   is a Bun + Vite + React + TypeScript + Tailwind console built by `build.rs`
   and embedded with `include_dir!`; `/` serves the single page, `/assets/*` the
@@ -229,6 +241,25 @@ the scope was later extended for the planned control panel:
 
 ## Decisions worth knowing
 
+- **Frontend lint is Biome, not `typescript-eslint`.** TypeScript 7 is the
+  native compiler and no longer exposes the JavaScript compiler API that
+  `typescript-eslint` needs, so Biome 2.6 parses TypeScript itself and also
+  formats it (`web/biome.json`). The profile is Biome `recommended` plus
+  explicit strict rules (unused/undeclared, `any`, non-null assertions, `var`,
+  shadowing, `console`/debugger/alert, loose equality, hook dependencies and
+  top-level hooks, unique element IDs, leaked renders, array sort comparators,
+  `useAwait`, CSS specificity/`!important`), React and type-aware domains at
+  `all`, the full a11y group at `error`, test rules recommended, and the
+  type-aware nursery rules `noFloatingPromises` / `noMisusedPromises`. Warnings
+  fail (`biome ci --error-on-warnings .`). Three rules are off by decision:
+  `performance/noJsxPropsBind` (inline JSX handlers are idiomatic; no React
+  Compiler), `style/useComponentExportOnlyModules` (dev-refresh preference, not
+  correctness) and `security/noSecrets` (repository secret scan is authoritative
+  and the rule false-positives on test fixtures). Waivers follow the backend
+  discipline: a narrow `biome-ignore` comment with a reason on the offending
+  line only; the reduced-motion `!important` declarations currently carry three
+  such comments. `just web-check` includes the gate and `just fmt` includes the
+  Biome fix pass; docs/checks and the docs gate assert the wiring.
 - **`ChatChannel` is the channel seam.** The API layer holds
   `Arc<dyn ChatChannel>` and never names a concrete exit. `WorkBuddy` is the
   only production implementation; tests inject stub channels. The trait method
@@ -1009,3 +1040,45 @@ upstream:
   AGENTS, CHANGELOG and this file describe the embedded panel, the pinned Bun
   toolchain, `just web-check`, the `/` static routes and the `welfare` summary.
   The docs gate's new Bun/frontend wiring assertions pass.
+
+## Verification record (2026-12-17 strict frontend lint)
+
+- **Strict frontend gate is green.** `just web-check` passed
+  `tsc --noEmit`, `biome ci --error-on-warnings .` (44 files, zero diagnostics)
+  and all 19 Bun tests. The final Biome profile includes the configured React
+  and type-aware domains (`all`), full a11y group (`error`), test domain
+  (`recommended`), `a11y: error`, the explicit strict rule set and the
+  type-aware nursery promise rules. `just fmt` ran cleanly (no residual format
+  changes).
+- **Lint fixes are functionally covered by the existing browser and unit
+  checks.** The model dialog now uses native checkbox inputs inside labels and
+  a fieldset; language prefs use a fieldset; every static element ID is
+  generated with `useId` and `aria-labelledby` resolves (verified in the
+  browser); the modal backdrop listener is native in an effect after moving it
+  off a static JSX node and backdrop mousedown closes the dialog; the status
+  bar action renders at 24px height / 8px horizontal padding / 11px type without
+  `!important`; the reduced-motion rules carry three narrow reasoned
+  `biome-ignore` comments. No `!important` remains elsewhere.
+- **Embedded release smoke after the lint cleanup.** `just build-release`
+  passed; the self-contained release binary was copied to a fresh directory and
+  run under `env -i` with `PATH=/usr/bin:/bin` (no Bun) and a temporary accounts
+  directory. `/` returned 200 with CSP, `/assets/index-D2hMEUWp.js` and
+  `/assets/index-uMpywEzM.css` returned 200 with immutable cache headers,
+  `/admin/accounts` returned 401 and `/nope` 404. `just image` also built and
+  smoke-tested `wb2api:dev` as `wb2api 0.1.0`.
+- **Browser smoke on the embedded build.** A temporary gateway on
+  `127.0.0.1:8788` completed bootstrap sign-in → forced password change →
+  sign-in → console; the account dialog showed `aria-labelledby` resolving to
+  its heading, backdrop click closed it, the language toggle was a styled
+  fieldset, and the status bar action computed to the intended 24px/0 8px/11px
+  values. A screenshot of the empty console was reviewed. The temporary
+  accounts directory and log (containing the generated password) were removed;
+  no real account, model or welfare call was made.
+- **Docs and checks are in sync.** `githooks/check-docs` (including the new
+  Biome assertions), `tests/check-docs.sh`, `actionlint` and
+  `shellcheck -x githooks/* tests/check-docs.sh` passed; `just verify` passed
+  (477 unit + 108 router + 5 CLI tests). `just check` completed pre-commit; a
+  full local `just check` pre-push attempt hit a transient GitHub fetch failure
+  in `cargo audit` (standalone `cargo audit` passed, including the allowed
+  unmaintained-`chrono` advisory), so CI is the authoritative full chain for
+  this commit.

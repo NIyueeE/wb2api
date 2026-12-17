@@ -270,8 +270,10 @@ base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'`�
 （Vite 在 `127.0.0.1:5173`）；Vite 把 `/admin`、`/v1`、`/models`、`/chat`、
 `/messages`、`/responses` 与 `/health` 代理到 `WB_DEV_PROXY`（默认
 `http://127.0.0.1:8788`）。生产同源路径就是网关本身。`just web-check` 运行
-`tsc --noEmit` 与 `bun test`；纯逻辑测试覆盖 API 错误/会话语义、消息键一致性、
-北京时间格式化和福利进度；浏览器检查为人工执行。
+`tsc --noEmit`、`biome ci --error-on-warnings .` 和 `bun test`；纯逻辑测试覆盖
+API 错误/会话语义、消息键一致性、北京时间格式化和福利进度。`just fmt` 也会用
+Biome 格式化控制台。前端 lint 严格程度与后端 clippy 配置对齐（见
+[Lint 策略](lint-policy.zh.md)）；浏览器检查为人工执行。
 
 ## v1 不包含
 

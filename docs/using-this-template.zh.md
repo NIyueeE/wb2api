@@ -20,7 +20,7 @@
 | 7 | `CHANGELOG.md` | 历史重置，项目从 `## [Unreleased]` 起步。 |
 | 8 | `LICENSE` | MIT 许可与版权持有人。 |
 | 9 | `.gitignore` | 增加 `/accounts/`（运行时凭证）与 `/reference/`（上游参考工程的本地 clone）。 |
-| 10 | `web/`、`.bun-version`、`build.rs` | 项目界面：由 Bun 构建并嵌入二进制的 Vite + React + TypeScript + Tailwind 控制面板。`.bun-version` 固定 Bun；`web/dist` 与 `web/node_modules` 不入仓。 |
+| 10 | `web/`、`.bun-version`、`build.rs` | 项目界面：由 Bun 构建并嵌入二进制的 Vite + React + TypeScript + Tailwind 控制面板。`.bun-version` 固定 Bun；`web/biome.json` 是严格 Biome lint/格式化配置；`web/dist` 与 `web/node_modules` 不入仓。 |
 
 其余全部是模板原样：`rust-toolchain.toml`、`deny.toml` 中除上面列出之外的
 策略、`Containerfile`、`.editorconfig`、`githooks/*`（除上面那一处断言）、

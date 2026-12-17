@@ -1,11 +1,5 @@
-import {
-  AlertCircle,
-  Check,
-  ListChecks,
-  Search,
-  Star,
-} from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, Check, ListChecks, Search, Star } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import type { ModelsConfig, ModelsResponse } from "../api/types";
 import { Dialog } from "../components/Dialog";
@@ -31,8 +25,9 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [validation, setValidation] = useState<string | null>(null);
+  const titleId = useId();
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     setSaveError(null);
@@ -42,10 +37,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
       setConfig(result.config);
       setCatalogue(result.models);
       const ids = result.models.models.map((entry) => entry.id);
-      if (
-        result.config.advertising === "all" ||
-        result.config.models.length === 0
-      ) {
+      if (result.config.advertising === "all" || result.config.models.length === 0) {
         setSelected(new Set(ids));
       } else {
         setSelected(new Set(result.config.models));
@@ -55,7 +47,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     } finally {
       setLoading(false);
     }
-  };
+  }, [onLoad]);
 
   useEffect(() => {
     if (!open) {
@@ -71,9 +63,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     setSaveError(null);
     setValidation(null);
     void load();
-    // `load` closes over the callback; the dialog is only opened deliberately.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, load]);
 
   const entries = catalogue?.models ?? [];
   const visible = useMemo(() => {
@@ -164,13 +154,13 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
       open={open}
       onClose={close}
       dismissible={!saving}
-      labelledBy="models-dialog-title"
+      labelledBy={titleId}
       className="dialog-wide"
     >
       <div className="dialog-body models-dialog">
         <div className="dialog-head">
           <div>
-            <h2 id="models-dialog-title">{t("models.title")}</h2>
+            <h2 id={titleId}>{t("models.title")}</h2>
             <p className="dialog-note">{t("models.subtitle")}</p>
           </div>
           <Button size="sm" variant="secondary" disabled={saving} onClick={close}>
@@ -229,9 +219,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
               <p className="section-note">{t("models.listAllHint")}</p>
             ) : null}
             {staleIds.length > 0 ? (
-              <p className="section-note">
-                {t("models.stale", { count: staleIds.length })}
-              </p>
+              <p className="section-note">{t("models.stale", { count: staleIds.length })}</p>
             ) : null}
 
             {entries.length === 0 ? (
@@ -239,25 +227,23 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
             ) : visible.length === 0 ? (
               <p className="dialog-empty">{t("models.empty")}</p>
             ) : (
-              <div className="model-list" role="group" aria-label={t("models.title")}>
+              <fieldset className="model-list" aria-label={t("models.title")}>
                 {visible.map((entry) => {
                   const checked = selected.has(entry.id);
                   const free = entry.isFree === true;
                   const priced =
-                    entry.creditMultiplier !== null &&
-                    entry.creditMultiplier !== undefined
+                    entry.creditMultiplier !== null && entry.creditMultiplier !== undefined
                       ? true
                       : entry.credits !== undefined;
                   const rate = entry.credits ?? null;
                   return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      role="checkbox"
-                      aria-checked={checked}
-                      className={`model-row${checked ? " is-selected" : ""}`}
-                      onClick={() => toggle(entry.id)}
-                    >
+                    <label key={entry.id} className={`model-row${checked ? " is-selected" : ""}`}>
+                      <input
+                        type="checkbox"
+                        className="model-check-input"
+                        checked={checked}
+                        onChange={() => toggle(entry.id)}
+                      />
                       <span className={`model-check${checked ? " is-on" : ""}`} aria-hidden="true">
                         {checked ? <Check size={12} /> : null}
                       </span>
@@ -286,10 +272,10 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                           <Chip tone="neutral">{t("models.unpriced")}</Chip>
                         )}
                       </span>
-                    </button>
+                    </label>
                   );
                 })}
-              </div>
+              </fieldset>
             )}
 
             {validation ? (

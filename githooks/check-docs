@@ -365,6 +365,29 @@ for page in docs/structure.md docs/structure.zh.md; do
   expect "bun.lock documented ($page)" "$page" 'bun.lock'
 done
 
+# 17) frontend lint/format gate: Biome config, scripts and docs agree.
+if [ -f web/biome.json ]; then
+  echo "  ok    web/biome.json defines the frontend lint contract"
+else
+  fail "web/biome.json is missing"
+fi
+expect "Biome dev dependency declared" web/package.json '@biomejs/biome'
+expect "frontend lint script runs Biome CI" web/package.json '"lint": "biome ci --error-on-warnings ."'
+expect "frontend check runs lint" web/package.json '"check": "bun run typecheck && bun run lint && bun test"'
+expect "just fmt formats the frontend" justfile 'cd web && bun run format'
+expect "Biome config enables type-aware promise rules" web/biome.json 'noFloatingPromises'
+for page in docs/checks.md docs/checks.zh.md; do
+  expect "Biome lint gate documented ($page)" "$page" 'Biome'
+  expect "Biome CI command documented ($page)" "$page" 'biome ci --error-on-warnings'
+done
+for page in docs/lint-policy.md docs/lint-policy.zh.md; do
+  expect "frontend lint policy documented ($page)" "$page" 'Biome'
+  expect "Biome config documented ($page)" "$page" 'web/biome.json'
+done
+for page in docs/structure.md docs/structure.zh.md; do
+  expect "Biome config listed ($page)" "$page" 'web/biome.json'
+done
+
 # soft notice: placeholders are expected in the template repo itself
 if grep -qF '{{' README.md README.zh.md; then
   echo "  note: {{...}} placeholders still present (normal for this template repo)"

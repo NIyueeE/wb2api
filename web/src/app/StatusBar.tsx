@@ -12,12 +12,7 @@ export interface StatusBarProps {
   onOpenDiagnostics: () => void;
 }
 
-export function StatusBar({
-  stats,
-  throttleCount,
-  latestLog,
-  onOpenDiagnostics,
-}: StatusBarProps) {
+export function StatusBar({ stats, throttleCount, latestLog, onOpenDiagnostics }: StatusBarProps) {
   const { t } = useI18n();
   const levelClass = latestLog?.level.toUpperCase() ?? "";
   return (
@@ -29,18 +24,12 @@ export function StatusBar({
             {t("diag.live")}
           </span>
           <span className="status-metric">
-            {stats
-              ? t("status.inFlight", { count: stats.inFlight })
-              : t("diag.inFlight")}
+            {stats ? t("status.inFlight", { count: stats.inFlight }) : t("diag.inFlight")}
           </span>
           <span className="status-metric">
-            {stats
-              ? t("status.failures", { count: stats.failures })
-              : t("diag.failures")}
+            {stats ? t("status.failures", { count: stats.failures }) : t("diag.failures")}
           </span>
-          <span className="status-metric">
-            {t("status.cooling", { count: throttleCount })}
-          </span>
+          <span className="status-metric">{t("status.cooling", { count: throttleCount })}</span>
           {latestLog ? (
             <span className="log-preview" title={latestLog.message}>
               <span className="log-time mono">{latestLog.iso.slice(0, 8)}</span>
@@ -59,12 +48,7 @@ export function StatusBar({
             <span className="log-preview log-preview-empty">{t("diag.noLogs")}</span>
           )}
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="statusbar-action"
-          onClick={onOpenDiagnostics}
-        >
+        <Button variant="ghost" size="sm" className="statusbar-action" onClick={onOpenDiagnostics}>
           <PanelBottom size={13} aria-hidden="true" />
           {t("diag.title")}
         </Button>

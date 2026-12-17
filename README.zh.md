@@ -68,8 +68,9 @@
 
 - 最新 stable 工具链：`rust-toolchain.toml` 声明 `channel = "stable"`，
   rustup 在每台机器上解析最新 stable 版本，`clippy` 与 `rustfmt` 是必需组件。
-- 严格 lint：`unsafe_code = "forbid"`；clippy `all` 与 `pedantic` 全部 deny
-  （见 [Lint policy](docs/lint-policy.zh.md)）。
+- 严格 lint：`unsafe_code = "forbid"`；clippy `all` 与 `pedantic` 全部 deny。
+  嵌入的控制台使用严格 TypeScript，并由 Biome 做 lint/格式化，启用 React、
+  a11y 与类型感知规则且警告即失败（见 [Lint policy](docs/lint-policy.zh.md)）。
 - 分层检查门禁：pre-commit 跑快检，pre-push 跑重检，CI 再加上发布构建、
   macOS/Windows 测试、镜像冒烟与 workflow/hook lint（见
   [Checks](docs/checks.zh.md)）。

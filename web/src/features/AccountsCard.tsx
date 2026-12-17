@@ -12,7 +12,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import type {
   AccountSummary,
@@ -21,10 +21,10 @@ import type {
   CreditsSummary,
   PendingLogin,
 } from "../api/types";
-import { ActionMenu, MenuItem } from "../components/Menu";
 import { CopyButton } from "../components/CopyButton";
+import { ActionMenu, MenuItem } from "../components/Menu";
 import { Button, Chip, IconButton, Switch } from "../components/ui";
-import { useI18n, type TranslationKey } from "../i18n";
+import { type TranslationKey, useI18n } from "../i18n";
 import {
   accountDisplayName,
   accountStateLabelKey,
@@ -40,12 +40,7 @@ import {
   formatNumber,
   shortUid,
 } from "../lib/format";
-import {
-  ROUTINE_KEYS,
-  nextWelfareRetry,
-  routineStatuses,
-  welfareDoneCount,
-} from "../lib/welfare";
+import { nextWelfareRetry, ROUTINE_KEYS, routineStatuses, welfareDoneCount } from "../lib/welfare";
 
 const CREDIT_STATE_KEYS: Record<string, TranslationKey> = {
   active: "credits.state.active",
@@ -96,13 +91,12 @@ export interface AccountsCardProps {
 
 export function AccountsCard(props: AccountsCardProps) {
   const { t, lang } = useI18n();
+  const accountsTitleId = useId();
   const [expanded, setExpanded] = useState<string | null>(null);
   const nowSecs = Math.floor(Date.now() / 1000);
   const today = beijingDayString();
   const accounts = props.accounts;
-  const creditsByUid = new Map(
-    (props.credits?.data ?? []).map((row) => [row.uid, row] as const),
-  );
+  const creditsByUid = new Map((props.credits?.data ?? []).map((row) => [row.uid, row] as const));
   const total = props.credits?.balance ?? null;
   const updatedAt = props.credits?.updatedAt ?? null;
   const pending = props.pendingUids ?? new Set<string>();
@@ -116,16 +110,18 @@ export function AccountsCard(props: AccountsCardProps) {
   };
 
   return (
-    <section className="card accounts-card" aria-labelledby="accounts-title">
+    <section className="card accounts-card" aria-labelledby={accountsTitleId}>
       <header className="card-head accounts-head">
         <div className="accounts-heading">
           <div className="title-line">
-            <h2 id="accounts-title">{t("accounts.title")}</h2>
+            <h2 id={accountsTitleId}>{t("accounts.title")}</h2>
             <span className="count-badge">{accounts.length}</span>
           </div>
           <div className="accounts-total" title={t("accounts.total")}>
             <span className="muted">{t("accounts.total")}</span>
-            <strong>{total === null ? t("accounts.unknownBalance") : formatNumber(total, lang)}</strong>
+            <strong>
+              {total === null ? t("accounts.unknownBalance") : formatNumber(total, lang)}
+            </strong>
             {total !== null ? <span className="muted">{t("accounts.creditUnit")}</span> : null}
             {updatedAt ? (
               <span className="accounts-updated">
@@ -227,17 +223,13 @@ export function AccountsCard(props: AccountsCardProps) {
             const isExpanded = expanded === account.uid;
             const isPending = pending.has(account.uid);
             const creditRow = creditsByUid.get(account.uid);
-            const hasBalance =
-              creditRow !== undefined && Number.isFinite(creditRow.remain);
+            const hasBalance = creditRow !== undefined && Number.isFinite(creditRow.remain);
             const progress = account.welfare;
             const dayMatches = Boolean(progress && progress.day === today);
             const done = welfareDoneCount(progress, today);
             const retry = nextWelfareRetry(progress, today);
             return (
-              <div
-                key={account.uid}
-                className={cx("account-row", isExpanded && "is-expanded")}
-              >
+              <div key={account.uid} className={cx("account-row", isExpanded && "is-expanded")}>
                 <div className="account-line">
                   <button
                     type="button"
@@ -267,9 +259,7 @@ export function AccountsCard(props: AccountsCardProps) {
                             className="account-state-chip"
                             icon={kind === "disabled" ? undefined : <AlertCircle size={11} />}
                           >
-                            <span title={account.state}>
-                              {t(accountStateLabelKey(kind))}
-                            </span>
+                            <span title={account.state}>{t(accountStateLabelKey(kind))}</span>
                           </Chip>
                         ) : null}
                       </span>
@@ -322,9 +312,7 @@ export function AccountsCard(props: AccountsCardProps) {
                           <span className="account-credit-number">
                             {formatNumber(creditRow.remain, lang)}
                           </span>
-                          <span className="account-credit-unit">
-                            {t("accounts.creditUnit")}
-                          </span>
+                          <span className="account-credit-unit">{t("accounts.creditUnit")}</span>
                         </>
                       ) : (
                         "—"
@@ -381,10 +369,7 @@ export function AccountsCard(props: AccountsCardProps) {
                 </div>
 
                 {isExpanded ? (
-                  <div
-                    className="account-detail"
-                    id={`account-detail-${account.uid}`}
-                  >
+                  <div className="account-detail" id={`account-detail-${account.uid}`}>
                     <div className="fact-grid">
                       <div className="fact fact-wide">
                         <span className="fact-label">{t("accounts.uid")}</span>
@@ -419,9 +404,7 @@ export function AccountsCard(props: AccountsCardProps) {
                       </div>
                       <div className="fact">
                         <span className="fact-label">{t("accounts.lastActivity")}</span>
-                        <span className="fact-value">
-                          {account.lastActivityReport || "—"}
-                        </span>
+                        <span className="fact-value">{account.lastActivityReport || "—"}</span>
                       </div>
                       <div className="fact">
                         <span className="fact-label">{t("accounts.priority")}</span>
@@ -441,9 +424,7 @@ export function AccountsCard(props: AccountsCardProps) {
                       <div className="detail-error" role="note">
                         <AlertCircle size={14} aria-hidden="true" />
                         <div>
-                          <span className="detail-error-label">
-                            {t("accounts.lastError")}
-                          </span>
+                          <span className="detail-error-label">{t("accounts.lastError")}</span>
                           <code>{account.lastError}</code>
                         </div>
                       </div>
@@ -611,17 +592,8 @@ function CreditDetailSection({
       <header className="detail-section-head">
         <h3>{t("accounts.creditsTitle")}</h3>
         <div className="detail-section-actions">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={loading}
-            onClick={() => onLoad(uid, true)}
-          >
-            <RefreshCw
-              size={12}
-              className={loading ? "spin" : undefined}
-              aria-hidden="true"
-            />
+          <Button size="sm" variant="ghost" disabled={loading} onClick={() => onLoad(uid, true)}>
+            <RefreshCw size={12} className={loading ? "spin" : undefined} aria-hidden="true" />
             {t("accounts.creditRefresh")}
           </Button>
         </div>
@@ -644,12 +616,10 @@ function CreditDetailSection({
         <>
           <div className="credit-overview">
             <span>
-              {t("accounts.creditTotal")}{" "}
-              <strong>{formatNumber(credits.size, lang)}</strong>
+              {t("accounts.creditTotal")} <strong>{formatNumber(credits.size, lang)}</strong>
             </span>
             <span>
-              {t("accounts.creditUsed")}{" "}
-              <strong>{formatNumber(credits.used, lang)}</strong>
+              {t("accounts.creditUsed")} <strong>{formatNumber(credits.used, lang)}</strong>
             </span>
             <span>
               {t("accounts.creditEarliest")}{" "}
@@ -664,8 +634,11 @@ function CreditDetailSection({
             <p className="section-note">{t("accounts.creditEmpty")}</p>
           ) : (
             <div className="package-list">
-              {packages.map((pkg, index) => (
-                <PackageRow key={`${pkg.packageCode}-${pkg.resourceId}-${index}`} pkg={pkg} />
+              {packages.map((pkg) => (
+                <PackageRow
+                  key={`${pkg.packageCode}-${pkg.resourceId}-${pkg.createTime}-${pkg.expireTime}`}
+                  pkg={pkg}
+                />
               ))}
             </div>
           )}
@@ -679,8 +652,7 @@ function CreditDetailSection({
 
 function PackageRow({ pkg }: { pkg: CreditPackage }) {
   const { t, lang } = useI18n();
-  const percent =
-    pkg.size > 0 ? Math.max(0, Math.min(100, (pkg.remain / pkg.size) * 100)) : 0;
+  const percent = pkg.size > 0 ? Math.max(0, Math.min(100, (pkg.remain / pkg.size) * 100)) : 0;
   const stateTone = creditStateTone(pkg.state);
   const expiry = pkg.expireTime || (pkg.daysLeft === null ? t("accounts.noExpiry") : "");
   return (
@@ -699,10 +671,10 @@ function PackageRow({ pkg }: { pkg: CreditPackage }) {
         <span className="progress-fill" style={{ width: `${percent}%` }} />
       </div>
       <div className="package-meta">
-        <span>{t("accounts.creditUsed")} {formatNumber(pkg.used, lang)}</span>
-        {expiry ? (
-          <span>{t("accounts.creditExpire", { time: expiry })}</span>
-        ) : null}
+        <span>
+          {t("accounts.creditUsed")} {formatNumber(pkg.used, lang)}
+        </span>
+        {expiry ? <span>{t("accounts.creditExpire", { time: expiry })}</span> : null}
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import { AlertCircle, Check, Play, X } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { type FormEvent, useEffect, useId, useState } from "react";
 
 import { ApiError, api } from "../api/client";
 import type { RoutineName, WelfareResponse } from "../api/types";
@@ -8,7 +8,7 @@ import { Button, Chip, IconButton, Spinner, Switch } from "../components/ui";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { shortUid } from "../lib/format";
-import { ROUTINES, ROUTINE_KEYS } from "../lib/welfare";
+import { ROUTINE_KEYS, ROUTINES } from "../lib/welfare";
 
 export interface WelfareTarget {
   uid: string | null;
@@ -34,6 +34,7 @@ export function WelfareDialog({
   onOpenLogs,
 }: WelfareDialogProps) {
   const { t } = useI18n();
+  const titleId = useId();
   const [selected, setSelected] = useState<Set<RoutineName>>(new Set(ROUTINES));
   const [claim, setClaim] = useState(true);
   const [pending, setPending] = useState(false);
@@ -49,7 +50,7 @@ export function WelfareDialog({
     setPending(false);
     setError(null);
     setResponse(null);
-  }, [open, target]);
+  }, [open]);
 
   const noTargets = target !== null && target.uid === null && target.eligibleCount === 0;
 
@@ -121,13 +122,13 @@ export function WelfareDialog({
       open={open}
       onClose={close}
       dismissible={!pending}
-      labelledBy="welfare-dialog-title"
+      labelledBy={titleId}
       className="dialog-wide"
     >
       <form className="dialog-body" onSubmit={(event) => void submit(event)}>
         <div className="dialog-head">
           <div>
-            <h2 id="welfare-dialog-title">{title}</h2>
+            <h2 id={titleId}>{title}</h2>
             <p className="dialog-note">
               {target
                 ? target.uid === null
@@ -218,19 +219,19 @@ export function WelfareDialog({
                       )}
                     </div>
                     <div className="result-chips">
-                      {outcome.completed.map((name) => (
-                        <span className="result-chip result-done" key={`done-${name}`}>
-                          {labelForRoutine(name, t)} · {t("welfareDialog.completed")}
+                      {outcome.completed.map((routine) => (
+                        <span className="result-chip result-done" key={`done-${routine}`}>
+                          {labelForRoutine(routine, t)} · {t("welfareDialog.completed")}
                         </span>
                       ))}
-                      {outcome.deferred.map((name) => (
-                        <span className="result-chip result-deferred" key={`deferred-${name}`}>
-                          {labelForRoutine(name, t)} · {t("welfareDialog.deferred")}
+                      {outcome.deferred.map((routine) => (
+                        <span className="result-chip result-deferred" key={`deferred-${routine}`}>
+                          {labelForRoutine(routine, t)} · {t("welfareDialog.deferred")}
                         </span>
                       ))}
-                      {outcome.failed.map((name) => (
-                        <span className="result-chip result-failed" key={`failed-${name}`}>
-                          {labelForRoutine(name, t)} · {t("welfareDialog.failed")}
+                      {outcome.failed.map((routine) => (
+                        <span className="result-chip result-failed" key={`failed-${routine}`}>
+                          {labelForRoutine(routine, t)} · {t("welfareDialog.failed")}
                         </span>
                       ))}
                     </div>

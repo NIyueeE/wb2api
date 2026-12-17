@@ -1,30 +1,13 @@
-import {
-  AlertCircle,
-  AlertTriangle,
-  Pause,
-  Play,
-  Search,
-  X,
-} from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, Pause, Play, Search, X } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
-import type {
-  Config,
-  QuotasResponse,
-  Stats,
-  ThrottlesResponse,
-} from "../api/types";
+import type { Config, QuotasResponse, Stats, ThrottlesResponse } from "../api/types";
 import { Dialog } from "../components/Dialog";
 import { Button, Chip, IconButton, Spinner } from "../components/ui";
 import type { LogTail } from "../hooks/useLogTail";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import {
-  formatBeijingTime,
-  formatUptime,
-  poolModeLabel,
-  shortUid,
-} from "../lib/format";
+import { formatBeijingTime, formatUptime, poolModeLabel, shortUid } from "../lib/format";
 
 type LevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
 
@@ -58,6 +41,7 @@ export function DiagnosticsDrawer({
   onLiftThrottles,
 }: DiagnosticsDrawerProps) {
   const { t, lang } = useI18n();
+  const titleId = useId();
   const [level, setLevel] = useState<LevelFilter>("ALL");
   const [query, setQuery] = useState("");
   const [liftConfirm, setLiftConfirm] = useState(false);
@@ -74,14 +58,9 @@ export function DiagnosticsDrawer({
       return;
     }
     followRef.current = true;
+    setLiftConfirm(false);
+    setLiftError(null);
   }, [open]);
-
-  useEffect(() => {
-    if (open) {
-      setLiftConfirm(false);
-      setLiftError(null);
-    }
-  }, [open, throttles?.count]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -100,16 +79,15 @@ export function DiagnosticsDrawer({
     });
   }, [logs.lines, level, query]);
 
-  const lastSeq = filtered[filtered.length - 1]?.seq ?? 0;
   useEffect(() => {
-    if (!open || !followRef.current) {
+    if (!open || !followRef.current || filtered.length === 0) {
       return;
     }
     const node = listRef.current;
     if (node) {
       node.scrollTop = node.scrollHeight;
     }
-  }, [open, lastSeq, logs.paused, level, query]);
+  }, [open, filtered]);
 
   const lift = async () => {
     if (lifting) {
@@ -138,14 +116,14 @@ export function DiagnosticsDrawer({
       open={open}
       onClose={onClose}
       dismissible
-      labelledBy="diagnostics-title"
+      labelledBy={titleId}
       placement="bottom"
       className="dialog-sheet"
     >
       <div className="diag-drawer">
         <header className="diag-head">
           <div className="title-line">
-            <h2 id="diagnostics-title">{t("diag.title")}</h2>
+            <h2 id={titleId}>{t("diag.title")}</h2>
             {logs.paused ? (
               <Chip tone="warn">{t("diag.paused")}</Chip>
             ) : (
@@ -156,11 +134,7 @@ export function DiagnosticsDrawer({
             )}
           </div>
           <div className="diag-head-actions">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => logs.setPaused(!logs.paused)}
-            >
+            <Button size="sm" variant="secondary" onClick={() => logs.setPaused(!logs.paused)}>
               {logs.paused ? (
                 <Play size={12} aria-hidden="true" />
               ) : (
@@ -217,8 +191,7 @@ export function DiagnosticsDrawer({
               ref={listRef}
               onScroll={(event) => {
                 const node = event.currentTarget;
-                followRef.current =
-                  node.scrollHeight - node.scrollTop - node.clientHeight < 28;
+                followRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 28;
               }}
             >
               {logs.loading && logs.lines.length === 0 ? (
@@ -399,9 +372,7 @@ export function DiagnosticsDrawer({
                         <div className="quota-head">
                           <span className="mono">{shortUid(row.uid)}</span>
                           <span className="throttle-model">{row.model}</span>
-                          {row.full ? (
-                            <Chip tone="danger">{t("diag.quotaFull")}</Chip>
-                          ) : null}
+                          {row.full ? <Chip tone="danger">{t("diag.quotaFull")}</Chip> : null}
                         </div>
                         <div className="quota-percent">
                           <span>{t("diag.quotaPercent", { percent: Math.round(percent) })}</span>

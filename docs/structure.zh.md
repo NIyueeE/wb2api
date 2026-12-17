@@ -55,6 +55,7 @@
 | `tests/api.rs` | 基于桩上游通道的路由测试，含嵌入面板与福利摘要 |
 | `build.rs` | 当 `web/` 输入变化时运行 `bun run build`；缺 Bun 或前端依赖时给出明确失败 |
 | `web/` | 控制台源码（Vite、React、TypeScript、Tailwind）；`bun.lock` 锁定依赖，`public/theme-init.js` 在首次绘制前设置主题/语言 |
+| `web/biome.json` | 严格的前端 lint/格式化配置（Biome），由 `just web-check` 与 `just fmt` 使用 |
 | `.bun-version` | `just setup`、共享 CI setup 与发布构建安装的 Bun 版本 |
 | `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |
 | `Cargo.lock` | 已提交（二进制工程的模板约定） |

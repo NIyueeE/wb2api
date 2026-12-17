@@ -22,8 +22,8 @@ pre-commit 是每次提交的快循环;pre-push 运行重检查;pre-tag 是简�
 
 ## 工具
 
-检查门依赖四个 cargo 工具外加 Bun;`just setup` 会自动安装缺失的(并激活
-git hook)、按 `.bun-version` 安装固定版本的 Bun,并在 `web/` 执行
+检查门依赖四个 cargo 工具外加 Bun 和 Biome;`just setup` 会自动安装缺失的
+(并激活 git hook)、按 `.bun-version` 安装固定版本的 Bun,并在 `web/` 执行
 `bun install --frozen-lockfile`:
 
 ```bash
@@ -42,6 +42,13 @@ Bun、读取 `.bun-version` 并执行 `bun install --frozen-lockfile`。
 `cargo test`、`just verify`、`just build-release`、`just image` 和
 `just web-check` 都需要同一套 setup。编译后的二进制内嵌构建好的控制台;
 生产环境不需要 Bun、Node 或静态目录。
+
+`bun install` 同时安装控制台的 lint 与格式化工具 Biome(由 `web/bun.lock`
+固定,配置在 `web/biome.json`)。`just web-check` 运行 `tsc --noEmit`、
+`biome ci --error-on-warnings .` 和 `bun test`;任何警告都是硬失败,对应
+`cargo clippy -- -D warnings`。`just fmt` 运行 `cargo fmt` 加 Biome 的
+`check --write` 修复。前端规则配置和放行规则见
+[Lint 策略](lint-policy.zh.md)。
 
 镜像 recipe(`just image`)额外需要 `musl-gcc`(Debian/Ubuntu 上的
 `musl-tools` 包)、`rustup`,以及 `docker` 或 `podman`;它只能在 Linux 上运行。
@@ -77,7 +84,7 @@ workflow/hook lint。
 | 2 | secrets | `githooks/check-secrets` | 暂存区密钥扫描 |
 | 3 | machete | `cargo machete` | 未使用的依赖 |
 | 4 | docs | `githooks/check-docs` | 文档与代码对齐 |
-| 4b | 前端 | `just web-check` | 严格 TypeScript + Bun 测试 |
+| 4b | 前端 | `just web-check` | 严格 TypeScript + Biome lint/format + Bun 测试 |
 | 5 | clippy | `cargo clippy --all-targets --all-features -- -D warnings` | 严格 lint |
 
 某一行必须出现密钥形态的字符串时(如密钥格式说明文档),在该行加
@@ -139,8 +146,8 @@ PR 不会因为等一个永远不会出现的检查而卡住。同样出于这�
 workflow 级 `paths-ignore`:必需的 context 必须在每个 PR 上存在。
 
 `just check` 是本地 hook 入口(pre-commit + pre-push)。`just verify` 是 CI 与
-release preflight 使用的、无 Git 上下文的子集:fmt、docs、`just web-check`、
-clippy、带锁文件的测试。它不包含依赖网络的审计与新鲜度门。
+release preflight 使用的、无 Git 上下文的子集:fmt、docs、`just web-check`
+(含 Biome)、clippy、带锁文件的测试。它不包含依赖网络的审计与新鲜度门。
 
 ## 定时安全
 
@@ -154,7 +161,7 @@ clippy、带锁文件的测试。它不包含依赖网络的审计与新鲜度�
 ```bash
 just check              # 本地 hook:pre-commit + pre-push
 just verify             # CI/release 确定性门(不含网络审计)
-just web-check          # 嵌入控制台的严格 TypeScript + Bun 测试
+just web-check          # 嵌入控制台:类型检查 + Biome + Bun 测试
 just build-release      # release profile(LTO/panic=abort/strip)
 just image              # 静态 musl 二进制 + scratch GHCR 镜像(smoke test)
 just deps               # machete + audit + deny

@@ -36,6 +36,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Frontend lint and formatting now match the backend's strictness.** Biome
+  2.6 is the console's linter and formatter (`web/biome.json`, dev dependency):
+  `recommended` plus React, test and type-aware domains, strict
+  correctness/suspicious/style/complexity rules (no unused code, `any`,
+  non-null assertions, `var`, shadowing, `console`, loose equality or insecure
+  context; hook dependency and top-level checks; unique element IDs; a11y;
+  exhaustive array sorts), the type-aware nursery rules `noFloatingPromises`
+  and `noMisusedPromises`, and warnings treated as errors via
+  `biome ci --error-on-warnings .`. `just web-check` now runs `tsc --noEmit`,
+  Biome and `bun test`; `just fmt` also formats the console. A11y and semantic
+  issues found in the panel were fixed: fieldsets for grouped controls, native
+  checkbox rows in the model picker, generated element IDs, backdrop handling
+  with no static interactive element, no autofocus, and CSS specificity/order
+  cleanups (`!important` only in reduced-motion rules, with narrow reasoned
+  suppressions). `performance/noJsxPropsBind`,
+  `style/useComponentExportOnlyModules` and `security/noSecrets` are off by
+  documented decision.
+
 - **Welfare automation is now a Beijing-time due scheduler, not a fixed hour
   table.** The scheduler wakes once a minute (and immediately on startup) and
   runs whatever is still due for the current Beijing day: attempts from 00:05

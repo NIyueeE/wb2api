@@ -26,9 +26,9 @@ ordinary development commit.
 
 ## Tools
 
-The gates use four cargo tools plus Bun; `just setup` installs any that are
-missing (and activates the git hooks), installs the Bun version pinned by
-`.bun-version`, and runs `bun install --frozen-lockfile` in `web/`:
+The gates use four cargo tools plus Bun and Biome; `just setup` installs any
+that are missing (and activates the git hooks), installs the Bun version pinned
+by `.bun-version`, and runs `bun install --frozen-lockfile` in `web/`:
 
 ```bash
 cargo install cargo-machete cargo-audit cargo-outdated cargo-deny --locked
@@ -48,6 +48,13 @@ setup is required by `cargo build`, `cargo test`, `just verify`,
 `just build-release`, `just image` and `just web-check`. The compiled binary
 embeds the built console; production needs neither Bun nor Node nor a static
 directory.
+
+`bun install` also installs Biome, the console's linter and formatter pinned by
+`web/bun.lock` and configured in `web/biome.json`. `just web-check` runs
+`tsc --noEmit`, `biome ci --error-on-warnings .` and `bun test`; any warning is
+a hard failure, matching `cargo clippy -- -D warnings`. `just fmt` runs
+`cargo fmt` plus Biome's `check --write` fix pass. The frontend rule profile and
+waiver discipline are in [Lint policy](lint-policy.md).
 
 The image recipe (`just image`) additionally needs `musl-gcc` (the
 `musl-tools` package on Debian/Ubuntu), `rustup`, and `docker` or `podman`;
@@ -86,7 +93,7 @@ code.
 | 2 | secrets | `githooks/check-secrets` | secret scan on staged changes |
 | 3 | machete | `cargo machete` | unused dependencies |
 | 4 | docs | `githooks/check-docs` | docs ↔ code alignment |
-| 4b | frontend | `just web-check` | strict TypeScript + Bun tests |
+| 4b | frontend | `just web-check` | strict TypeScript + Biome lint/format + Bun tests |
 | 5 | clippy | `cargo clippy --all-targets --all-features -- -D warnings` | strict lints |
 
 Lines that must carry a secret-shaped string (e.g. key-format documentation)
@@ -155,8 +162,8 @@ appears. For the same reason the workflow does not use workflow-level
 
 `just check` is the local hook entry point (pre-commit + pre-push).
 `just verify` is the context-free subset CI and release preflight use: fmt,
-docs, `just web-check`, clippy, and tests with the lockfile. It leaves out the
-network-dependent audit and freshness gates.
+docs, `just web-check` (including Biome), clippy, and tests with the lockfile.
+It leaves out the network-dependent audit and freshness gates.
 
 ## Scheduled security
 
@@ -171,7 +178,7 @@ dispatch. It re-checks the unchanged tree with `cargo audit` and
 ```bash
 just check              # local hooks: pre-commit + pre-push
 just verify             # deterministic CI/release gates (no network audit)
-just web-check          # strict TypeScript + Bun tests for the embedded panel
+just web-check          # embedded panel: typecheck + Biome + Bun tests
 just build-release      # release profile (LTO/panic=abort/strip)
 just image              # static musl binary + scratch GHCR image (smoke-tested)
 just deps               # machete + audit + deny

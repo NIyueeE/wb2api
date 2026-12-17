@@ -155,7 +155,8 @@ export const zh = {
   "keys.revoke": "撤销",
   "keys.revokeTitle": "撤销 API 密钥",
   "keys.revokeBody": "撤销“{name}”后，使用它的客户端将立即收到 401。",
-  "keys.revokeLastWarning": "这是最后一把托管密钥，且没有静态密钥。撤销后 API 会保持关闭，不会重新开放。",
+  "keys.revokeLastWarning":
+    "这是最后一把托管密钥，且没有静态密钥。撤销后 API 会保持关闭，不会重新开放。",
   "keys.revokeConfirm": "撤销密钥",
   "keys.revoked": "密钥已撤销",
   "keys.created": "密钥已创建",
@@ -399,7 +400,8 @@ export const en: Record<TranslationKey, string> = {
   "password.submitting": "Updating…",
   "password.currentWrong": "The current password is not correct.",
   "password.changed": "Password updated. Sign in again.",
-  "password.warning": "The password changed for this run but could not be written to disk: {warning}. Check disk permissions before restarting.",
+  "password.warning":
+    "The password changed for this run but could not be written to disk: {warning}. Check disk permissions before restarting.",
 
   "accounts.title": "Accounts",
   "accounts.total": "Total credits",
@@ -413,7 +415,8 @@ export const en: Record<TranslationKey, string> = {
   "accounts.import": "Import",
   "accounts.login": "Sign in account",
   "accounts.emptyTitle": "No accounts yet",
-  "accounts.emptyBody": "Sign in with the WorkBuddy device-code flow, or import a credential exported from the desktop app.",
+  "accounts.emptyBody":
+    "Sign in with the WorkBuddy device-code flow, or import a credential exported from the desktop app.",
   "accounts.emptyLogin": "Sign in account",
   "accounts.emptyImport": "Import credential",
   "accounts.expand": "Show details",
@@ -480,12 +483,15 @@ export const en: Record<TranslationKey, string> = {
   "keys.emptyTitle": "No API keys yet",
   "keys.emptyBody": "Create a key to protect API access.",
   "keys.emptyCreate": "Create key",
-  "keys.openWarning": "No API key is configured. Anyone who can reach this address can call the API.",
-  "keys.staticNote": "Static keys from the deployment: {count}. They are not shown or revocable here.",
+  "keys.openWarning":
+    "No API key is configured. Anyone who can reach this address can call the API.",
+  "keys.staticNote":
+    "Static keys from the deployment: {count}. They are not shown or revocable here.",
   "keys.revoke": "Revoke",
   "keys.revokeTitle": "Revoke API key",
   "keys.revokeBody": "Revoking “{name}” makes clients using it receive 401 immediately.",
-  "keys.revokeLastWarning": "This is the last managed key and there are no static keys. Revoking it keeps the API closed; it does not reopen.",
+  "keys.revokeLastWarning":
+    "This is the last managed key and there are no static keys. Revoking it keeps the API closed; it does not reopen.",
   "keys.revokeConfirm": "Revoke key",
   "keys.revoked": "Key revoked",
   "keys.created": "Key created",
@@ -496,7 +502,8 @@ export const en: Record<TranslationKey, string> = {
   "keys.dialog.create": "Create key",
   "keys.dialog.creating": "Creating…",
   "keys.dialog.revealTitle": "Save your API key",
-  "keys.dialog.revealBody": "This is the only time the full key is shown. It cannot be viewed again after closing.",
+  "keys.dialog.revealBody":
+    "This is the only time the full key is shown. It cannot be viewed again after closing.",
   "keys.dialog.copyKey": "Copy key",
   "keys.dialog.copyBase": "Copy Base URL",
   "keys.dialog.baseUrl": "Base URL",
@@ -524,7 +531,8 @@ export const en: Record<TranslationKey, string> = {
   "settings.poolLabel": "Pool mode",
 
   "models.title": "Advertised models",
-  "models.subtitle": "Choose which models appear in /v1/models. Hiding a model does not disable calls to it.",
+  "models.subtitle":
+    "Choose which models appear in /v1/models. Hiding a model does not disable calls to it.",
   "models.search": "Search models…",
   "models.all": "Show all",
   "models.save": "Save",
@@ -541,10 +549,12 @@ export const en: Record<TranslationKey, string> = {
   "models.saved": "Advertised models updated.",
   "models.noCatalogue": "No model catalogue is available.",
   "models.rate": "{rate}",
-  "models.listAllHint": "All models are advertised. Uncheck any model and save to switch to a listed set.",
+  "models.listAllHint":
+    "All models are advertised. Uncheck any model and save to switch to a listed set.",
 
   "welfareDialog.title": "Run welfare",
-  "welfareDialog.subtitle": "A manual run ignores the daily schedule but still respects upstream windows.",
+  "welfareDialog.subtitle":
+    "A manual run ignores the daily schedule but still respects upstream windows.",
   "welfareDialog.routines": "Routines",
   "welfareDialog.claim": "Claim rewards",
   "welfareDialog.claimHint": "When off, routines run without claiming rewards.",
@@ -594,7 +604,8 @@ export const en: Record<TranslationKey, string> = {
   "diag.noThrottles": "No model cooldowns right now",
   "diag.liftAll": "Lift all cooldowns",
   "diag.liftConfirmTitle": "Lift all cooldowns?",
-  "diag.liftConfirmBody": "The next requests retry those models immediately and may hit the upstream limit again.",
+  "diag.liftConfirmBody":
+    "The next requests retry those models immediately and may hit the upstream limit again.",
   "diag.lifted": "Lifted {count} cooldowns.",
   "diag.throttleRemaining": "{seconds}s left",
   "diag.quotas": "Quota windows",
@@ -615,7 +626,8 @@ export const en: Record<TranslationKey, string> = {
   "addAccount.title": "Add account",
   "addAccount.deviceTab": "Device-code login",
   "addAccount.importTab": "Import credential",
-  "addAccount.deviceHint": "Generate an authorization link, then approve it on the official WorkBuddy page with the account to add.",
+  "addAccount.deviceHint":
+    "Generate an authorization link, then approve it on the official WorkBuddy page with the account to add.",
   "addAccount.start": "Start login",
   "addAccount.starting": "Creating authorization link…",
   "addAccount.waiting": "Waiting for authorization…",
@@ -631,20 +643,23 @@ export const en: Record<TranslationKey, string> = {
   "addAccount.pendingAge": "Waiting {seconds}s",
   "addAccount.continue": "Continue",
   "addAccount.cancelPending": "Cancel",
-  "addAccount.importHint": "Paste or choose an account credential exported from the WorkBuddy desktop app.",
+  "addAccount.importHint":
+    "Paste or choose an account credential exported from the WorkBuddy desktop app.",
   "addAccount.importPlaceholder": "Paste credential JSON",
   "addAccount.chooseFile": "Choose JSON file",
   "addAccount.importSubmit": "Import account",
   "addAccount.importing": "Importing…",
   "addAccount.importInvalid": "Enter a valid JSON object.",
   "addAccount.importDone": "Account imported.",
-  "addAccount.importPrivacy": "The credential goes only to this gateway and is not saved in the browser.",
+  "addAccount.importPrivacy":
+    "The credential goes only to this gateway and is not saved in the browser.",
   "addAccount.close": "Close",
   "addAccount.importFileTooBig": "The file is too large; check that it is an account credential.",
   "addAccount.chooseFileLabel": "{name} selected",
 
   "accountDelete.title": "Remove account",
-  "accountDelete.body": "This deletes the credential file for “{name}” and removes the account from the pool immediately. It cannot be undone.",
+  "accountDelete.body":
+    "This deletes the credential file for “{name}” and removes the account from the pool immediately. It cannot be undone.",
   "accountDelete.confirm": "Remove account",
   "accountDelete.done": "Account removed.",
 

@@ -3,13 +3,7 @@
 
 export type PoolMode = "auto" | "manual";
 
-export type RoutineName =
-  | "checkin"
-  | "activity"
-  | "growth"
-  | "travel"
-  | "box"
-  | "butler";
+export type RoutineName = "checkin" | "activity" | "growth" | "travel" | "box" | "butler";
 
 export interface WelfareAttempt {
   lastAt: number;
@@ -204,10 +198,7 @@ export interface Stats {
   failures: number;
   inFlight: number;
   routes: Record<string, RouteTally>;
-  models: Record<
-    string,
-    { requests: number; promptTokens: number; completionTokens: number }
-  >;
+  models: Record<string, { requests: number; promptTokens: number; completionTokens: number }>;
   accounts: Record<
     string,
     {
@@ -294,13 +285,7 @@ export interface LoginPollResponse {
 }
 
 export type AccountStateLabel =
-  | "ready"
-  | "disabled"
-  | "loginExpired"
-  | "tokenExpired"
-  | "restricted"
-  | "cooling"
-  | "unknown";
+  "ready" | "disabled" | "loginExpired" | "tokenExpired" | "restricted" | "cooling" | "unknown";
 
 export interface SessionStartResponse {
   token: string;

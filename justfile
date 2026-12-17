@@ -49,15 +49,16 @@ setup:
     (cd web && bun install --frozen-lockfile)
     echo "setup complete"
 
-# Auto-fix formatting across the workspace.
+# Auto-fix formatting across the workspace (Rust + frontend format/safe fixes).
 fmt:
     cargo fmt --all
+    cd web && bun run format
 
 # Install/refresh the frontend dependencies with the pinned Bun version.
 web-install:
     cd web && bun install --frozen-lockfile
 
-# Typecheck and test the browser console.
+# Typecheck, strictly lint/format-check and test the browser console.
 web-check:
     cd web && bun run check
 

@@ -35,7 +35,14 @@ export function BrandMark({ size = 26 }: { size?: number }) {
           <stop offset="0" stopColor="#F7C860" />
           <stop offset="1" stopColor="#E9A42B" />
         </linearGradient>
-        <linearGradient id={catId} x1="14.6642" y1="11.0783" x2="33.3762" y2="43.4885" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={catId}
+          x1="14.6642"
+          y1="11.0783"
+          x2="33.3762"
+          y2="43.4885"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0" stopColor="#FFFFFF" stopOpacity="0.82" />
           <stop offset="0.437689" stopColor="#FFFFFF" stopOpacity="1" />
         </linearGradient>
@@ -45,13 +52,7 @@ export function BrandMark({ size = 26 }: { size?: number }) {
       </defs>
       <g clipPath={`url(#${clipId})`}>
         <rect width="40" height="40" fill={`url(#${bgId})`} />
-        <circle
-          className="brand-glow"
-          cx="31.34"
-          cy="43.62"
-          r="12.87"
-          filter={`url(#${blurId})`}
-        />
+        <circle className="brand-glow" cx="31.34" cy="43.62" r="12.87" filter={`url(#${blurId})`} />
         <path d={CAT_PATH} fill={`url(#${catId})`} />
         <rect
           x="16.4961"

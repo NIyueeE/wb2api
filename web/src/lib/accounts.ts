@@ -2,13 +2,7 @@ import type { AccountSummary } from "../api/types";
 import type { TranslationKey } from "../i18n/messages";
 
 export type AccountStateKind =
-  | "ready"
-  | "disabled"
-  | "loginExpired"
-  | "tokenExpired"
-  | "restricted"
-  | "cooling"
-  | "unknown";
+  "ready" | "disabled" | "loginExpired" | "tokenExpired" | "restricted" | "cooling" | "unknown";
 
 const STATE_KEYS: Record<AccountStateKind, TranslationKey> = {
   ready: "accounts.state.ready",
@@ -47,9 +41,7 @@ export function accountStateLabelKey(kind: AccountStateKind): TranslationKey {
   return STATE_KEYS[kind];
 }
 
-export function accountStateTone(
-  kind: AccountStateKind,
-): "green" | "neutral" | "warn" | "danger" {
+export function accountStateTone(kind: AccountStateKind): "green" | "neutral" | "warn" | "danger" {
   switch (kind) {
     case "ready":
       return "green";

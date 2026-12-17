@@ -1,9 +1,4 @@
-import {
-  AlertTriangle,
-  KeyRound,
-  LockKeyhole,
-  LogOut,
-} from "lucide-react";
+import { AlertTriangle, KeyRound, LockKeyhole, LogOut } from "lucide-react";
 
 import { BrandMark } from "../components/Brand";
 import { ActionMenu, MenuItem } from "../components/Menu";
@@ -18,12 +13,7 @@ export interface TopBarProps {
   onSignOut: () => void;
 }
 
-export function TopBar({
-  version,
-  apiOpen,
-  onChangePassword,
-  onSignOut,
-}: TopBarProps) {
+export function TopBar({ version, apiOpen, onChangePassword, onSignOut }: TopBarProps) {
   const { t } = useI18n();
 
   return (
@@ -51,11 +41,7 @@ export function TopBar({
                 )
               }
             >
-              <span
-                title={
-                  apiOpen ? t("topbar.apiOpenTitle") : t("topbar.apiRequiredTitle")
-                }
-              >
+              <span title={apiOpen ? t("topbar.apiOpenTitle") : t("topbar.apiRequiredTitle")}>
                 {apiOpen ? t("topbar.apiOpen") : t("topbar.apiRequired")}
               </span>
             </Chip>
@@ -63,17 +49,10 @@ export function TopBar({
           <PreferenceControls />
           <span className="topbar-divider" aria-hidden="true" />
           <ActionMenu>
-            <MenuItem
-              icon={<KeyRound size={14} aria-hidden="true" />}
-              onSelect={onChangePassword}
-            >
+            <MenuItem icon={<KeyRound size={14} aria-hidden="true" />} onSelect={onChangePassword}>
               {t("topbar.changePassword")}
             </MenuItem>
-            <MenuItem
-              danger
-              icon={<LogOut size={14} aria-hidden="true" />}
-              onSelect={onSignOut}
-            >
+            <MenuItem danger icon={<LogOut size={14} aria-hidden="true" />} onSelect={onSignOut}>
               {t("topbar.signOut")}
             </MenuItem>
           </ActionMenu>

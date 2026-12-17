@@ -1,9 +1,5 @@
 import { MoreHorizontal } from "lucide-react";
-import {
-  useEffect,
-  useRef,
-  type ReactNode,
-} from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 
 import { useI18n } from "../i18n";
 import { cx } from "../lib/cx";
@@ -28,7 +24,7 @@ export function ActionMenu({
   useEffect(() => {
     const close = (event: Event) => {
       const node = ref.current;
-      if (!node || !node.open) {
+      if (!node?.open) {
         return;
       }
       if (event.type === "keydown") {
@@ -51,7 +47,11 @@ export function ActionMenu({
 
   return (
     <details className="action-menu" ref={ref}>
-      <summary className="icon-btn" aria-label={label ?? t("common.more")} title={label ?? t("common.more")}>
+      <summary
+        className="icon-btn"
+        aria-label={label ?? t("common.more")}
+        title={label ?? t("common.more")}
+      >
         <MoreHorizontal size={15} aria-hidden="true" />
       </summary>
       <div className={cx("menu-panel", align === "left" && "menu-panel-left")} role="menu">
