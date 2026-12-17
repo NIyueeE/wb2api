@@ -2,8 +2,9 @@
 
 > English | [简体中文](release.zh.md)
 
-Releases are tag-driven. The first release is `v0.1.0` (2026-12-17), matching
-`Cargo.toml`. Cutting a release is a review plus a tag push:
+Releases are tag-driven. The first release was `v0.1.0` (2026-12-17); the
+current release is `v0.1.1` (2026-12-17), matching `Cargo.toml`. Cutting a
+release is a review plus a tag push:
 
 ```bash
 just tag                 # release review, then create the local vX.Y.Z tag

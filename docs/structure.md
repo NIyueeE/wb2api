@@ -35,7 +35,7 @@
 | `src/api/credits.rs` | the credit routes |
 | `src/api/logs.rs` | the log routes: the tail and the live stream |
 | `src/api/stats.rs` | the counter middleware and the stats route |
-| `src/api/models.rs` | the operator's catalogue view: provenance and rates |
+| `src/api/models.rs` | the operator's catalogue view: provenance, rates, limits and capabilities |
 | `src/api/cors.rs` | the browser origin policy |
 | `src/observe.rs` | the log ring and the `tracing` layer that feeds it |
 | `src/stats.rs` | the since-start counters and their usage parsers |

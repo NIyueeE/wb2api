@@ -60,7 +60,7 @@ into what the client asked for.
 | `api::credits` | also `GET /v1/balance-summary`, the aggregate under the API key |
 | `api::logs` | the log routes: a bounded tail and a live stream of it |
 | `api::stats` | the counter middleware and the stats route |
-| `api::models` | the operator's catalogue view: provenance and rates |
+| `api::models` | the operator's catalogue view: provenance, rates, limits and capabilities |
 | `api::models_config` | the advertised-model list the public route reads |
 | `api::throttles` | the live model cooldowns and quota windows, and the way to lift them |
 | `api::cors` | the browser origin policy, applied to every route |
@@ -129,7 +129,12 @@ The pool has two modes, chosen with `WB_POOL_MODE` (or `pool_mode` in
 Selection reads each package's absolute deadline against the current clock,
 not the frozen `daysLeft`/`isExpired` fields written at fetch time. The auto
 mode therefore remains correct when a package crosses its deadline between
-refreshes.
+refreshes. A snapshot assembled only from the summary totals because a package
+list was unavailable is marked partial and is treated as unknown rather than
+permanent; a summary without its `Packages` array is an error, not a zero
+balance. A partial snapshot is retried instead of waiting the full refresh
+interval, and it never replaces an existing detailed snapshot: the caller keeps
+the detailed one until a later refresh succeeds.
 
 Auto mode also keeps the snapshot it depends on fresh. The scheduler's minute
 loop checks each enabled account that is not in a restriction window or a short
@@ -185,7 +190,7 @@ next 23:00 opening when that comes sooner. Persisted next-scan times are clamped
 to the attempt window. Claimed one-time tasks are terminal and remain as
 history; a stale scan cannot regress their claimed status or progress. A new
 Beijing day clears only the five daily routines; growth is not written into
-their `done`/`attempts` state. The panel's Activity tasks card and
+their `done`/`attempts` state. The panel's account detail and
 `GET /admin/accounts` read this ledger, and
 `POST /admin/welfare {"routine":"growth"}` triggers the same scan immediately.
 
@@ -198,8 +203,9 @@ unfinished is reported as failed and retried like any other routine. Deferred
 work is not a failure: `/admin/welfare` reports
 `completed`, `deferred` and `failed` routine names separately. Growth campaigns
 come from the live task list; a task that is locked or past its `valid_end` is
-skipped as done, while one before `valid_start` is retried, and unknown codes
-or manual-only actions are logged and skipped rather than guessed (see
+skipped as done, while one before `valid_start` is retried. Manual-only and
+unknown codes are never progressed or guessed; a task the upstream reports as
+completed is claimed on a later run instead (see
 [Usage](usage.md#growth-tasks-automated-and-manual)).
 
 A token that enters its refresh margin is refreshed in the same due pass, with
@@ -207,7 +213,10 @@ a 15-minute retry backoff after a failure, rather than at a fixed keepalive
 hour. The same pass keeps the two-second account stagger and the one-second
 upstream call gap. A manual `POST /admin/welfare` bypasses the daily schedule and
 still respects the night window; a claiming run writes the same progress, while
-`claim: false` is a report and does not mark routines done.
+`claim: false` skips reward claims (check-in, travel claim, box opening, gift/
+tier/lottery, growth claims) and does not mark routine progress done. Progress
+reporting such as activity events, travel departure and make-up-card use still
+runs.
 
 All of this runs on a fixed Beijing (`UTC+8`) clock implemented in
 [`clock`], never on the host or container timezone: a scratch image without
@@ -531,8 +540,11 @@ a client disconnect.
 
 ## Credential files
 
-One JSON file per account, named `<uid>.json`, with the camelCase shape the
-official desktop client writes:
+One JSON file per account with the camelCase shape the official desktop client
+writes. Ordinary ASCII uids keep the `<uid>.json` name; reserved stems
+(`auth`, `config`), uids needing sanitisation and over-long uids use a
+deterministic `acct-<hash>.json` name so they can neither overwrite another
+state file nor collide with another account:
 
 ```json
 {

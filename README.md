@@ -57,8 +57,9 @@ What the crate does:
   zero-credit event reports, live task metadata and a live free model rather
   than possibly billed fixed ids; a persistent per-account activity-task ledger
   and 15-minute scanner keep one-time tasks visible and claimable, with a
-  front-end Activity tasks card; plus a one-shot `POST /admin/welfare` for
-  running a cycle by hand.
+  per-account Activity tasks section in the panel; plus a one-shot
+  `POST /admin/welfare` for running a cycle by hand. Tasks the operator
+  completes by hand are claimed automatically on the next scan.
 - **API endpoints**: `GET /v1/models`, `POST /v1/chat/completions`,
   `POST /v1/messages` (plus `count_tokens`) and `POST /v1/responses`, streaming
   and non-streaming, backed by an account pool with failover, priority and
@@ -75,9 +76,11 @@ What the crate does:
   at `/`. It signs in with the admin password, changes the bootstrap password,
   adds accounts by device-code login or import, manages the pool live, creates
   and revokes API keys, edits pool mode, welfare automation and advertised
-  models, runs welfare by hand, and exposes a live log tail with stats, model
-  cooldowns, quota windows and read-only deployment info. Chinese/English and
-  light/dark (system-following by default) are built in.
+  models (showing each model's context/output limits and capabilities), runs
+  welfare by hand, shows a since-start runtime overview and exposes a live log
+  tail with route stats, model cooldowns, quota windows and read-only deployment
+  info. Sign-in can optionally remember the session in the current browser.
+  Chinese/English and light/dark (system-following by default) are built in.
 - **Operator routes**: `/admin/*` is the primary configuration entry and needs
   no config file for a first start. It manages the pool live (import, list,
   enable/disable, retire, refresh), creates and revokes API keys, and persists
@@ -106,9 +109,9 @@ What the crate does:
 - Configuration is operator environment variables and an optional `config.json`,
   plus panel-managed state (`accounts/panel/settings.json`); runtime state is
   JSON under `accounts/`. There is no database.
-- The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
-  `v0.1.0` (2026-12-17) is the first release. The repository, release assets
-  and GHCR image are public.
+- The license is MIT. Releases are `v*` tags; the manifest is `0.1.1`, the
+  current release is `v0.1.1` (2026-12-17), and `v0.1.0` is the first release.
+  The repository, release assets and GHCR image are public.
 
 ## Features
 

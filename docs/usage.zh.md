@@ -95,10 +95,11 @@ vary: Origin
 - “API 密钥”卡片创建只展示一次的密钥，在 API 开放时警告，并处理最后一把托管密钥
   的规则。“服务设置”修改池模式、福利自动化和展示模型。
 - 底部状态条汇总实时计数与最新日志；“活动与诊断”抽屉按 `since=seq` 轮询最近 500 行
-  日志，带级别/文本过滤和暂停/继续，旁边是运行统计、模型冷却（可一键解除）、配额
-  窗口与只读部署信息。SSE 端点仍留给 shell。
-- 主题与语言偏好存在 `localStorage`；会话令牌只在内存 + `sessionStorage`，绝不放进
-  URL。
+  日志，带级别/文本过滤和暂停/继续，旁边是按路由统计、模型冷却（可一键解除）、
+  配额窗口与只读部署信息。运行概览卡片（请求、Token、进行中、运行时间与头部模型）
+  在服务设置下方。SSE 端点仍留给 shell。
+- 主题与语言偏好存在 `localStorage`；会话令牌在内存中并镜像到 `sessionStorage`，
+  绝不放进 URL。登录表单可选择在当前浏览器把会话保存在 `localStorage`。
 
 面板由 `web/` 用 Bun 与 Vite 构建，所以 `cargo build` 和 `cargo test` 需要固定版本
 的 Bun 与已安装的前端依赖（`just setup` 一并处理），产出的二进制运行时不需要。完整
@@ -146,6 +147,10 @@ true 时，先让运维走 `POST /admin/password`，再使用面板其余部分�
   码倒是能留下——死的只是令牌。
 - **最多同时十六个。** 忘了关的看板不会把运维者锁在自己的网关外面；被淘汰的是
   最快过期的那个会话。
+
+登录表单里可选的“记住登录（本浏览器）”复选框把同一个会话令牌存进
+`localStorage` 而不是 `sessionStorage`。它不会延长固定的 12 小时有效期，改密会
+像其他会话一样撤销它，网关重启后也仍然会退出登录。退出登录会同时清空两处。
 
 `mustChange: true` 表示在用的还是第一次启动那个口令。只要它还是 `true` 并且绑
 定不是回环，每次启动都会重复这个警告——因为"公网绑定 + 没改过的口令"正是这套
@@ -278,6 +283,10 @@ curl -s -X POST http://127.0.0.1:8788/admin/accounts \
 POST /v1/chat/completions  Conversation-Id: conv-1
 POST /v1/chat/completions  Conversation-Id: conv-2
 ```
+
+普通 ASCII uid 的文件名沿用 `<uid>.json`；保留名（`auth`、`config`）、需要清洗的
+uid 和过长的 uid 会改用确定性的 `acct-<hash>.json`，因此导入的账号不会覆盖口令
+或配置文件，也不会与另一个账号撞名。
 
 既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。静态
 `ck_` / `pt_` API Key 会被明确拒绝（`400`）：只支持设备码或导出的 OAuth 凭证。
@@ -483,7 +492,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 
 ```json
 {"realm":"cn","source":"remote","fetchedAt":1794278917000,
- "models":[{"id":"glm-5.3","credits":"x0.34 credits","creditMultiplier":0.34,
+ "models":[{"id":"glm-5.3","context_length":1000000,
+            "max_output_tokens":64000,"vision":true,
+            "tool_calls":true,"reasoning":true,
+            "credits":"x0.34 credits","creditMultiplier":0.34,
             "isFree":false}],
  "counts":{"models":27,"priced":19,"free":0}}
 ```
@@ -495,6 +507,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 
 倍率变化对 `/v1/models` 生效最多等五分钟；`/admin/models` 立即抓，而且因为目录是
 共享的，它会把新鲜答案留在公共路由读的那份缓存里。
+
+同一批条目还带有上游目录里的上下文/输出上限以及图片、工具调用、推理标志（缺失
+字段按项回退到内置快照）。展示模型对话框会在每个模型名下列出这些参数，并在顶部
+标明目录来源与抓取时间；合并后的目录仍然没有的字段会被省略，而不是猜测。
 
 ### 选择对外显示哪些模型
 
@@ -525,7 +541,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 `GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 
 ```json
-{"version":"0.1.0","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.1","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}
@@ -1088,10 +1104,11 @@ deferred 不算失败。官方的
 - **站外真实操作**：`wb_wechat_oa_subscribe_task`、`wb_finder_follow` 和
   `Expert_Philanthropy` 需要通过微信或 WorkBuddy 小程序关注官方公众号/视频号满
   24 小时，或真实捐款。它们设置了
-  `unforgeable_reason`，网关连接取、进度和领取全部跳过；请在 WorkBuddy/微信里完成并
-  手动领取。
+  `unforgeable_reason`，网关永不接取它们、也不伪造进度；请在 WorkBuddy/微信里完成
+  操作，上游随后报告完成时，下一次开启领取的成长任务运行会自动代领。
 - **未知或已下线的 code**：不认识的 code 会记日志并跳过；实时列表没返回的 code 永远
-  不会运行。只有等活动回归并核对动作后再加自动化。
+  不会运行。上游报告已完成的未知 code 仍可领取奖励，未完成的未知 code 不会被碰。
+  只有等活动回归并核对动作后再加自动化。
 
 2026-12-17 的实时读取返回了四个桌面任务：`RichMeow_Chat`（“桌面端对话1次”，50 积分，
 有效期到当天北京时间 23:59）、`first_buddy`（“领取一只 Buddy”，300）、
@@ -1113,10 +1130,11 @@ deferred 不算失败。官方的
 块中，跨北京日保留；五个每日 `done`/`attempts` 字段不再写入成长任务。
 
 扫描器在启动时以及北京时间 00:05–23:30 每 15 分钟运行一次，独立于五个每日例程。
-`POST /admin/welfare` 带 `routine=growth`（活动任务卡的“检查任务”按钮）会立即触发
+`POST /admin/welfare` 带 `routine=growth`（账号任务区域的“检查任务”按钮）会立即触发
 同一次扫描；不带 routine 的默认请求为了 API 兼容仍会跑六个例程，而面板的每日福利
-对话框只发送五个每日例程。活动任务卡显示每个账号的待处理、需手动、已领取、已过期
-和已下架任务，含奖励、截止时间与实时操作说明；`GET /admin/accounts` 携带同样数据。
+对话框只发送五个每日例程。展开的账号详情显示该账号的待处理、需手动、已领取、
+已过期和已下架任务，含奖励、截止时间与实时操作说明；已领取/已过期/已下架默认
+折叠为历史；`GET /admin/accounts` 携带同样数据。
 最新扫描没返回的任务会标成已下架，但仍保留为历史。任务列表解析要求成功信封和
 `data.tasks` 数组：应用层错误或畸形应答会退避，而不是装成空列表；合法空列表则是
 成功扫描并下架缺失活动。面板的“检查任务”按钮显示自己的进度指示，共享忙碌状态只
@@ -1145,7 +1163,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"routine":"checkin"}' \
   http://127.0.0.1:8788/admin/welfare
 
-# 活动任务卡的立即成长任务扫描
+# 账号任务区域的立即成长任务扫描
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"routine":"growth"}' \
   http://127.0.0.1:8788/admin/welfare
@@ -1159,8 +1177,11 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
  "routines":["checkin"]}
 ```
 
-带领取的手动运行会写同一份进度，所以当天晚些时候调度器不会再重复跑；
-`claim: false` 只是报告，不会动每日进度。手动运行仍然遵守 `black_cat` 的夜间窗口。
+带领取的手动运行会写同一份进度，所以当天晚些时候调度器不会再重复跑。
+`claim: false` 会跳过领奖动作：不发送签到、跳过旅行领取、盲盒开启和礼包/档位/
+抽奖，成长任务也在领取前停下。进度报告（活跃事件、旅行出发、补签卡使用等）仍会
+执行，但不会写入例程的 `done`/`attempts` 进度。手动运行仍然遵守 `black_cat` 的
+夜间窗口。
 
 手动 API 仍接受六个例程的固定顺序——签到、活跃上报、成长任务、猫旅行、buddy
 盲盒、连登管家——而 `routine` 点名要跑哪几段，写成逗号分隔的列表（`box,butler`）。
@@ -1168,7 +1189,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 为已经做完的工作再付一遍。名字是 `checkin`、`activity`、`growth`、`travel`、`box`
 和 `butler`；不认识的名字会被拒并附上这份列表，而不是退回整轮——打了 `chekin` 的
 调用方要的是签到，悄悄把六个都跑一遍会让它把福利花错地方。面板的每日福利对话框
-只发送五个每日例程；活动任务卡发送 `routine=growth`，而每日调度器用台账的扫描
+只发送五个每日例程；账号任务区域发送 `routine=growth`，而每日调度器用台账的扫描
 计划处理成长任务，不再依赖每日 `done` 列表。
 
 一轮领取会汇报连签天数、点亮并领取成长任务、跑猫旅行、开 buddy box、问连签管家，

@@ -13,7 +13,7 @@
 
 两个容器部署文件都直接从 GitHub Container Registry 拉取已发布镜像
 （`ghcr.io/niyueee/wb2api`），不会在本地构建镜像。镜像与发布归档由 `v*` tag 生成
-（见[发布](release.zh.md)）；当前发布是 `v0.1.0`。仓库是公开的，所以 GitHub
+（见[发布](release.zh.md)）；当前发布是 `v0.1.1`。仓库是公开的，所以 GitHub
 Release、下载链接、SBOM、attestation 与 GHCR 镜像均为公开，无需登录 GitHub 即可
 访问。`:latest` 跟随稳定版发布，预发布只发布自己的 `vX.Y.Z-rc.N` tag。
 生产环境请固定版本 tag。
@@ -109,11 +109,11 @@ docker compose -f deploy/compose.yaml logs -f wb2api
 | macOS x86_64 | `wb2api-x86_64-apple-darwin.tar.gz` |
 | Windows x86_64 | `wb2api-x86_64-pc-windows-msvc.zip` |
 
-以 Linux x86_64 归档为例下载、校验并安装（把 `v0.1.0` 换成实际部署的发布
+以 Linux x86_64 归档为例下载、校验并安装（把 `v0.1.1` 换成实际部署的发布
 tag）：
 
 ```bash
-tag=v0.1.0
+tag=v0.1.1
 release=wb2api-x86_64-unknown-linux-musl
 base="https://github.com/NIyueeE/wb2api/releases/download/${tag}"
 curl -fsSLO "${base}/${release}.tar.gz"

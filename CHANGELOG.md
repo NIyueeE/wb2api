@@ -7,6 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-17
+
+### Added
+
+- **Account-scoped activity tasks in the control panel.** The growing
+  all-account task card is gone. Each task-enabled personal China account's
+  persistent growth-task ledger now lives in that account's expanded detail,
+  while collapsed rows carry a compact summary (not checked, none pending, or
+  pending/attention counts). Claimed, expired and retired tasks are grouped into
+  a collapsed history, and the Check tasks button keeps its own progress
+  indicator. Page height is now bounded by one expanded account instead of
+  growing with every account.
+- **Runtime overview card** below service settings: since-start chat
+  request/failure counts, input/output token totals, in-flight requests, uptime
+  and the busiest models by token count, refreshed by the existing five-second
+  stats poll. The duplicate summary tiles in diagnostics were removed; its route
+  table and deployment information remain.
+- **Model limits in the advertised-models dialog.** Each row now shows the
+  catalogue's context/output token limits and vision, tool-call and reasoning
+  capabilities below the name, alongside the existing rate data. The dialog
+  labels the catalogue source and fetch time; missing fields are omitted rather
+  than guessed.
+- **Remember this browser.** The sign-in form has an opt-in checkbox that keeps
+  the session token in `localStorage` instead of `sessionStorage`. It keeps the
+  fixed 12-hour lifetime and is still invalidated by sign-out, password change
+  or a gateway restart; sign-out clears both stores. The default remains
+  tab-scoped.
+
+### Changed
+
+- **Completed tasks are now claimed automatically.** Real-world manual,
+  desktop-only and unknown tasks are still never accepted or progressed by
+  fabricated events, but once upstream reports them completed a later scan
+  claims the reward, and the console shows that completed manual task as
+  claimable/claimed.
+- **`claim: false` now suppresses reward claims across the whole welfare plan.**
+  Check-in, travel claim, blind-box opening, gift/tier/lottery actions and
+  growth claims are skipped, while progress reporting such as activity events,
+  travel departure and make-up-card use still runs. The panel hint and both
+  language docs describe this precisely.
+- **Console polish.** The native theme `<select>` is a styled system/light/dark
+  menu, the API chip reads “API open” versus “API protected” with a matching
+  tooltip, and the decorative Service settings header icon was removed.
+- **Console refresh actions report their real outcome.** A one-account token
+  refresh with `ok:false` now shows its error, a pool token sweep reports how
+  many accounts failed, and a pool credit refresh that is already running shows
+  the informational `busy` notice instead of silently refreshing stale data.
+- **Account files are collision-safe.** Ordinary ASCII uids keep `<uid>.json`;
+  reserved stems (`auth`, `config`), uids requiring sanitisation and over-long
+  uids use a deterministic `acct-<hash>.json`. Re-login preserves the file a
+  credential was loaded from, and removal deletes the file before dropping the
+  account from memory.
+- **Quota windows now reach the dispatcher from streaming traffic too.**
+  Streaming Messages/Responses chunks record their quota block under the
+  requested model, and the dispatcher and admin route share one quota registry
+  (the shared registry was previously not wired into the API state).
+- **Log pagination cannot skip lines.** `/admin/logs` returns the sequence of
+  the last line in the page under the same lock; a truncated page resumes after
+  what it actually returned instead of the current tail.
+
+### Fixed
+
+- **Credential refresh races no longer overwrite rotated tokens.** Credit
+  refresh, welfare snapshots and token refreshes only write back values an
+  await may not have invalidated: a stale pre-await copy can no longer replace a
+  newer login/refresh, and a refresh writes only while the observed access token
+  is still the stored one. The scheduler no longer retries permanently dead
+  credentials every 15 minutes.
+- **Admin and account state transitions are ordered.** Login verification runs
+  outside the password-change lock, then rechecks the record and issues the
+  session under it, so an old-password login cannot mint a session after
+  revocation while concurrent logins no longer serialize their PBKDF2 work; a
+  delayed success cannot clear a newer cooldown or restriction window; and the
+  account store no longer drops an account from memory when its file cannot be
+  removed.
+- **Credits snapshots are honest.** A summary without its `Packages` array is
+  an error rather than a zero balance, and a summary-only snapshot created
+  because package lists were unavailable is marked partial, ranked as unknown
+  rather than permanent, retried, and never allowed to replace an existing
+  detailed snapshot.
+- **Protocol and request handling:** streaming Responses now emit
+  `response.incomplete` for length stops, a client `stream_options` block can
+  no longer turn off mandatory usage reporting, `count_tokens` no longer counts
+  tool calls twice, and sanitisation preserves user/tool whitespace when a
+  marker substring merely appears in the text.
+- **Resource and security hardening:** throttle and quota maps drop expired
+  rows and respect a bound, client session keys are length-bounded, account
+  prefixes are taken by character (a non-ASCII uid no longer panics), CORS
+  preflights advertise every credential/session header the gateway accepts, and
+  429 `Retry-After` reports the shortest window observed across attempts after
+  clamping it to the installed window.
+- **Console:** the per-account task-check spinner now starts when checking and
+  is no longer left running by an enable/disable toggle.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

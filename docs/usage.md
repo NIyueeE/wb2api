@@ -115,11 +115,13 @@ the browser language) and has system/light/dark themes (system by default).
   welfare automation and the advertised-model list.
 - The bottom status strip summarizes live counters and the latest log. Its
   **Activity & diagnostics** drawer polls the last 500 log lines (`since=seq`),
-  with level/text filters and pause/resume, alongside runtime stats, model
-  cooldowns (with lift-all), quota windows and read-only deployment info. The SSE
-  endpoint remains for shells.
+  with level/text filters and pause/resume, alongside route statistics, model
+  cooldowns (with lift-all), quota windows and read-only deployment info. The
+  runtime overview card (requests, tokens, in-flight, uptime and top models)
+  sits below service settings. The SSE endpoint remains for shells.
 - Preferences (theme and language) stay in `localStorage`; the session token is
-  memory + `sessionStorage` and is never put in a URL.
+  memory + `sessionStorage` and is never put in a URL. The sign-in form can opt
+  into remembering the session in `localStorage` for this browser.
 
 The panel is built from `web/` with Bun and Vite; `cargo build` and `cargo test`
 therefore need the pinned Bun and installed frontend dependencies (`just setup`
@@ -172,6 +174,12 @@ Three properties are worth knowing before a dashboard is built on this:
   only the tokens die.
 - **At most sixteen at once.** A forgotten dashboard cannot lock an operator
   out of their own gateway; the session closest to expiry is evicted instead.
+
+The sign-in form's optional “remember this browser” checkbox stores the same
+session token in `localStorage` instead of `sessionStorage`. It does not extend
+the fixed 12-hour lifetime, is revoked by a password change like every other
+session, and a gateway restart still logs it out. Signing out clears both
+stores.
 
 `mustChange: true` means the password in use is still the first-start one. The
 gateway repeats the warning on every start while that is true and the bind is
@@ -316,6 +324,11 @@ prefers the account that served its previous turn):
 POST /v1/chat/completions  Conversation-Id: conv-1
 POST /v1/chat/completions  Conversation-Id: conv-2
 ```
+
+The filename is `<uid>.json` for ordinary ASCII uids. Reserved stems (`auth`,
+`config`), uids that need sanitising, and over-long uids use a deterministic
+`acct-<hash>.json` name instead, so an imported account can never overwrite the
+password or configuration file or collide with another account.
 
 A credential with no `uid` and no readable access token is refused rather than
 stored as an empty account. Static `ck_` / `pt_` API keys are refused with a
@@ -527,7 +540,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 
 ```json
 {"realm":"cn","source":"remote","fetchedAt":1794278917000,
- "models":[{"id":"glm-5.3","credits":"x0.34 credits","creditMultiplier":0.34,
+ "models":[{"id":"glm-5.3","context_length":1000000,
+            "max_output_tokens":64000,"vision":true,
+            "tool_calls":true,"reasoning":true,
+            "credits":"x0.34 credits","creditMultiplier":0.34,
             "isFree":false}],
  "counts":{"models":27,"priced":19,"free":0}}
 ```
@@ -542,6 +558,12 @@ without walking the list.
 A rate change takes effect for `/v1/models` within five minutes; `/admin/models`
 fetches immediately and, because the catalogue is shared, leaves the fresh
 answer in the cache the public route reads.
+
+The same entries also carry the context/output limits and vision, tool-call and
+reasoning flags from the upstream catalogue (with the bundled snapshot as the
+field-level fallback). The advertised-models dialog shows them under each model
+name and labels the catalogue source and fetch time; fields the merged catalogue
+cannot supply are omitted rather than guessed.
 
 ### Choose which models are advertised
 
@@ -590,7 +612,7 @@ the snapshot is a floor, not a ceiling.
 with keys shown as counts rather than values:
 
 ```json
-{"version":"0.1.0","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.1","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}
@@ -1264,11 +1286,14 @@ Three groups need manual work:
 - **Real-world actions**: `wb_wechat_oa_subscribe_task`, `wb_finder_follow` and
   `Expert_Philanthropy` need an official-account/video-channel follow through
   WeChat or the WorkBuddy mini-program for 24 hours, or a real donation.
-  Their `unforgeable_reason` is set, so the gateway skips accepting, progress
-  and claiming entirely; complete and claim them in WorkBuddy/WeChat.
+  Their `unforgeable_reason` is set, so the gateway never accepts them or
+  fabricates progress. Complete the action in WorkBuddy/WeChat; once the
+  upstream reports the task completed, a later growth run with claiming enabled
+  claims it automatically.
 - **Unknown or retired codes**: unknown codes are logged and skipped; codes
-  absent from the live list are never run. Add automation only after a campaign
-  returns and its action is verified.
+  absent from the live list are never run. A completed unknown code can still
+  have its reward claimed; non-completed unknown codes are left alone. Add
+  automation only after a campaign returns and its action is verified.
 
 A live read on 2026-12-17 returned four desktop tasks:
 `RichMeow_Chat` ("桌面端对话1次", 50 credits, valid until 23:59 Beijing that
@@ -1299,12 +1324,12 @@ growth.
 
 The scanner runs at startup and every 15 minutes between 00:05 and 23:30
 Beijing time, independently of the five daily routines. `POST /admin/welfare`
-with `routine=growth` (the Activity tasks card's Check tasks button) triggers
+with `routine=growth` (the account task section's Check tasks button) triggers
 the same scan immediately; the default no-routine request still runs all six
 routines for API compatibility, while the panel's daily dialog sends only the
-five daily routines. The panel's Activity tasks card shows each account's
-pending, manual, claimed, expired and retired tasks with reward, deadline and
-the live instruction; `GET /admin/accounts` carries the same data. Tasks absent
+five daily routines. The panel's account detail shows the account's pending,
+manual, claimed, expired and retired tasks with reward, deadline and the live
+instruction; `GET /admin/accounts` carries the same data. Tasks absent
 from the latest scan are marked retired but remain visible as history. The task
 list parser requires a successful envelope with a `data.tasks` array: an
 application error or malformed answer backs off instead of looking like an
@@ -1336,7 +1361,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"routine":"checkin"}' \
   http://127.0.0.1:8788/admin/welfare
 
-# the Activity tasks card's immediate growth scan
+# the account task section's immediate growth scan
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' -d '{"routine":"growth"}' \
   http://127.0.0.1:8788/admin/welfare
@@ -1351,8 +1376,12 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 ```
 
 A manual claim run writes the same progress, so the scheduler does not repeat
-it later that day; `claim: false` is a report and leaves daily progress
-untouched. A manual run still respects the night window for `black_cat`.
+it later that day. `claim: false` skips reward claims: check-in is not sent,
+travel claims, blind-box opening and gift/tier/lottery actions are skipped, and
+growth tasks stop before claiming. Progress reporting such as activity events,
+travel departure and make-up-card use still runs; the routine `done`/`attempts`
+progress is not written. A manual run still respects the night window for
+`black_cat`.
 
 The manual API still accepts the six-routine sequence — check-in, activity
 report, growth tasks, cat travel, buddy boxes, streak butler — and `routine`
@@ -1363,7 +1392,7 @@ are `checkin`, `activity`, `growth`, `travel`, `box` and `butler`; an unknown on
 is refused with that list rather than falling back to the whole cycle, because a
 caller that typed `chekin` wants the check-in and silently running all six would
 spend its welfare on the wrong thing. The panel's daily dialog sends only the
-five daily routines; the Activity tasks card sends `routine=growth`, and the
+five daily routines; the account task section sends `routine=growth`, and the
 daily scheduler uses the ledger's scan schedule for growth rather than the daily
 `done` list.
 

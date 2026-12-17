@@ -47,9 +47,9 @@ the scope was later extended for the planned control panel:
 - For API-only validation start with `WB_WELFARE_ENABLED=false` and, unless the
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
-- The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
-  `v0.1.0` (2026-12-17) is the first release. The repository, release assets
-  and GHCR image are public.
+- The license is MIT. Releases are `v*` tags; the manifest and current release
+  are `0.1.1` (`v0.1.1`, 2026-12-17), and `v0.1.0` was the first release. The
+  repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
   database. One process owns an accounts directory.
@@ -62,6 +62,27 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **v0.1.1 is the current release state (2026-12-17).** The console now keeps
+  activity tasks inside each account's expanded detail (collapsed-row summary;
+  claimed/expired/retired history collapsed) and adds a since-start runtime
+  overview card below service settings. The theme control is a styled menu, the
+  API chip reads “API protected” once a key exists, the decorative settings
+  header icon is gone, and the task-check spinner no longer sticks. The
+  advertised-models dialog shows context/output limits and capabilities from the
+  existing catalogue, and sign-in has an opt-in remember-this-browser option
+  that mirrors the token into `localStorage` without changing the 12-hour
+  server session. Token-refresh failures and a busy credit sweep are surfaced in
+  the console. The backend audit fixed manual-task auto-claim, `claim:false`
+  across the welfare routines, stale credential/token writeback races,
+  reserved/unsafe account filenames, non-ASCII uid panics, password-change/login
+  ordering, scheduler retry of dead credentials, quota registry sharing and
+  streaming recording, expired throttle/quota eviction, `stream_options` usage
+  forcing, Responses `response.incomplete`, log `seq` paging, CORS header
+  coverage, session-key bounds, credit-summary partial/error handling with
+  previous-detailed preservation, partial-snapshot retry, and the shortest
+  429 `Retry-After` across attempts. Version is `0.1.1` in `Cargo.toml`,
+  `Cargo.lock` and `web/package.json`; `CHANGELOG.md` has the dated section. No
+  tag has been created until the human asks for the release push.
 - **Growth tasks now track the live campaign list (2026-12-17).** A read-only
   live probe of the single account's `/v2/activity/growth/tasks` returned four
   desktop tasks and no new codes: `RichMeow_Chat` (“桌面端对话1次”, claimed,
@@ -745,6 +766,16 @@ Residual differences are listed under Open threads rather than hidden.
   no mini-program task set, so the dead `miniprogram` flag was removed and the
   PC activity tasks that the reference documents are catalogued instead. Add the
   chain only if a live account actually reports those tasks.
+- **v0.1.1 follow-up decisions.** “Remember this browser” is localStorage
+  session persistence, not a trusted-device system: it does not extend the
+  fixed 12-hour session and does not survive a gateway restart or password
+  change. Login verification now runs its PBKDF2 check outside the
+  password-change lock and rechecks the record plus issues the session under
+  it; a deterministic concurrent login/change test is still absent. Partial
+  credit answers never replace a detailed snapshot, are retried sooner, and are
+  still marked partial in the stored shape (the admin detail response does not
+  expose a separate partial flag). No blocking audit findings remain for
+  v0.1.1.
 
 ## Verification commands
 
@@ -757,6 +788,30 @@ just web-dev        # Vite dev server; proxy target is WB_DEV_PROXY or :8788
 just deps           # machete + audit + deny
 just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 ```
+
+## Verification record (2026-12-17 v0.1.1 preparation)
+
+- **Gates.** `just verify` and `just check` passed on the prepared tree:
+  **525 unit + 109 router + 5 CLI** Rust tests, **40 Bun** tests, strict clippy,
+  Biome/TypeScript, docs alignment, machete, cargo audit (only the allowed
+  `chrono` unmaintained warning) and cargo deny. `just build-release` built the
+  optimized release profile; `just image` built and smoke-tested the static
+  musl scratch image as **`wb2api 0.1.1`**.
+- **Browser smoke.** A temporary local gateway on `127.0.0.1:18988` with one
+  seeded account and task ledger was driven through the console: the sign-in
+  form's remember-browser checkbox stored the token in `localStorage` when
+  checked and `sessionStorage` when not, and sign-out cleared both; the account
+  row showed `2 pending · 1 need attention` and the expanded detail showed the
+  active tasks plus collapsed claimed history; the advertised-models dialog
+  showed context/output limits, vision/tool-call/reasoning capability labels and
+  the catalogue source/fetch time; creating a key changed the top-bar chip to
+  `API protected`; diagnostics showed the route table with no duplicate stat
+  grid. The seed had a dummy token, so its expected credit-detail 401 and bundled
+  model catalogue were also visible; no live upstream data was used.
+- **Release state.** Version `0.1.1` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has the dated `0.1.1` section and an empty
+  `[Unreleased]`; `/admin/config`/docs examples show `0.1.1`. No `v0.1.1` tag has
+  been created; that remains the human-approved release act.
 
 ## Verification record (2026-11-09, historical)
 

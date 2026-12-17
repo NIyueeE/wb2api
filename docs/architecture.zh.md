@@ -58,7 +58,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::credits` | 另有 `GET /v1/balance-summary`，API 密钥下的同一份汇总 |
 | `api::logs` | 日志路由：一段有界尾行，以及它的实时流 |
 | `api::stats` | 计数器中间件与统计路由 |
-| `api::models` | 运维视角的目录：来源与倍率 |
+| `api::models` | 运维视角的目录：来源、倍率、上限与能力 |
 | `api::models_config` | 公共路由读的对外模型列表 |
 | `api::throttles` | 在生的模型冷却与配额窗口，以及解除它的办法 |
 | `api::cors` | 浏览器来源策略，套在每条路由上 |
@@ -114,6 +114,9 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 
 选择比较的是包裹的绝对到期时刻与当前时钟，而不是拉取快照时冻结的
 `daysLeft`/`isExpired`；所以有两轮刷新之间跨过到期时间的包裹，判断仍然正确。
+仅因资源包列表不可用而用汇总数字拼出的快照会标记为 partial，并按未知而不是长期
+积分处理；汇总缺少 `Packages` 数组会按错误处理，而不是当成零余额。partial 快照会
+提前重试，不会覆盖已有的详细快照：调用方会保留旧快照，直到后来的刷新成功。
 
 自动模式也会保持它依赖的快照新鲜。排程器的分钟循环逐个检查已启用、不在风控窗口
 或短冷却里、令牌可用（过期但还有 refresh token 也可）的账号：快照缺失或超过固定
@@ -152,7 +155,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 时仍保持 15 分钟的发现节奏，并在下一个 23:00 窗口（若更早）醒来执行。持久化的
 下次扫描时间会夹在允许时段内。已领取的一次性任务是终态，并保留为历史；滞后扫描
 不能把 claimed 状态或进度改回去。新的北京日只清空五个每日例程；成长任务不写入
-它们的 `done`/`attempts` 状态。面板的活动任务卡与 `GET /admin/accounts` 读取这份台账，
+它们的 `done`/`attempts` 状态。面板的账号详情与 `GET /admin/accounts` 读取这份台账，
 `POST /admin/welfare {"routine":"growth"}` 会立即触发同一次扫描。
 
 唯一真正的上游时钟约束是 `black_cat` 的夜间窗口（北京时间 23:00–08:00）。成长
@@ -161,14 +164,17 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 未领取或未完成，就报告为 failed，和其他例程一样按退避重试。deferred 不算失败：
 `/admin/welfare` 会分别返回
 `completed`、`deferred` 和 `failed` 例程名。成长活动以实时任务列表为准：
-锁定或已过 `valid_end` 的任务按已完成跳过，尚未到 `valid_start` 的任务重试，未知
-code 与必须人工完成的任务只记日志跳过，不去猜（见
+锁定或已过 `valid_end` 的任务按已完成跳过，尚未到 `valid_start` 的任务重试；未知
+code 与必须人工完成的任务永不上报或猜测进度，但上游报告已完成时会在后续运行中
+自动领取（见
 [使用](usage.zh.md#成长任务自动与手动)）。
 
 进入刷新余量的令牌在同一次到期扫描中刷新，失败后按 15 分钟重试，不再等固定的保活
 整点。扫描仍保留账号之间 2 秒错峰、上游调用之间 1 秒间隔。手动
 `POST /admin/welfare` 会绕过每日调度，但仍遵守夜间窗口；带领取的手动运行会写入同一
-份进度，`claim: false` 只是报告，不会把例程标成完成。
+份进度。`claim: false` 会跳过领奖动作（签到、旅行领取、盲盒开启、礼包/档位/抽奖、
+成长任务领取），也不会把例程进度标成完成；活跃事件、旅行出发、补签卡使用等进度
+报告仍会执行。
 
 以上全部使用固定的北京时间（`UTC+8`）时钟（见 [`clock`]），不跟随宿主机或容器
 时区：没有 tzdata 的 scratch 镜像否则会把日期边界和夜间窗口整体偏移。积分到期
@@ -425,8 +431,10 @@ Responses 上的全局信号量：名额都被占着时新来的请求立刻得�
 
 ## 凭证文件
 
-每个账号一个 JSON 文件，名为 `<uid>.json`，用官方桌面客户端写出的 camelCase
-形状：
+每个账号一个 JSON 文件，用官方桌面客户端写出的 camelCase 形状。普通 ASCII uid
+沿用 `<uid>.json`；保留名（`auth`、`config`）、需要清洗的 uid 和过长的 uid
+使用确定性的 `acct-<hash>.json`，因此既不会覆盖其他状态文件，也不会和其他账号
+撞名：
 
 ```json
 {

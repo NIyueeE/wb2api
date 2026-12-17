@@ -50,14 +50,17 @@ Beijing-time policy, not panel fields; the panel only exposes the
 
 Theme (`system` / `light` / `dark`) and language (`zh` / `en`) are browser-local
 preferences in `localStorage`; they are never sent to or stored by the gateway.
-The session token is memory + `sessionStorage`, never a URL or cookie.
+The session token is memory + `sessionStorage`, or memory + `localStorage` when
+the sign-in form's “remember this browser” option is selected; it is never a URL
+or cookie. The remembered token keeps the same 12-hour lifetime and still ends
+on sign-out, password change or a gateway restart.
 
 State layout under the accounts directory:
 
 | Path | Owner | Contents |
 |------|-------|----------|
 | `auth.json` | gateway | admin password digest |
-| `<uid>.json` | gateway / import | one account credential, including internal `welfare` progress |
+| `<uid>.json` or `acct-<hash>.json` | gateway / import | one account credential, including internal `welfare` progress; reserved or unsafe uids use the hashed name |
 | `panel/settings.json` | gateway | managed API keys and saved panel preferences |
 | `config.json` | operator, optional | bootstrap/deployment preferences and static keys |
 
@@ -140,7 +143,7 @@ password digest, panel settings and managed keys.
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "bind": "127.0.0.1:8788",
   "accountsDir": "./accounts",
   "accounts": 1,
@@ -222,7 +225,7 @@ the summary.
 |--------|------|---------|
 | `GET` | `/admin/pool` | mode, effective account order, bindings and restriction hold |
 | `PATCH` | `/admin/pool` | set mode, `clearAffinity`, `clearRestrictionHold` |
-| `GET` | `/admin/models` | fresh upstream catalogue with provenance and rates |
+| `GET` | `/admin/models` | fresh upstream catalogue with provenance, rates, limits and capabilities |
 | `GET` | `/admin/models-config` | advertised-model list plus catalogue preview |
 | `POST` | `/admin/models-config` | replace the advertised-model list |
 | `DELETE` | `/admin/models-config` | advertise everything again |
@@ -248,27 +251,32 @@ Hiding a model is a display filter only; it does not disable calls to that id.
 | `GET` | `/admin/quotas` | quota windows reported by the upstream |
 
 `GET /admin/logs` returns `{seq, lines}`; `since` is exclusive and `limit` is
-bounded by the 500-line ring. The panel polls `since=seq` from console load,
-faster while the diagnostics drawer is open, and stops while the tail is paused
-or the tab is hidden. The SSE endpoint remains available for a shell (`curl -N`).
-Logs are process-local and bounded; there is no history, download or server-side
-search.
+bounded by the 500-line ring. `seq` is the last line returned in this page (or
+the current tail when the page is empty), so paging with a small limit never
+skips lines. The panel polls `since=seq` from console load, faster while the
+diagnostics drawer is open, and stops while the tail is paused or the tab is
+hidden. The SSE endpoint remains available for a shell (`curl -N`). Logs are
+process-local and bounded; there is no history, download or server-side search.
 
 ## Control panel behaviour
 
 The UI is a single page at `/` with no client-side router or sidebar. It has a
 top bar (brand, version, API state, language and theme controls, change-password
-and sign-out menu), a two-column main area (accounts on the left; API keys and
-service settings on the right), a bottom status strip (in-flight, failures,
-cooldowns, latest log line, diagnostics button) and overlays. Overlay components
-are accessible modals (`role="dialog"`, focus trap, Esc/backdrop rules, restored
-focus); the diagnostics view is a bottom sheet.
+and sign-out menu), a two-column main area (accounts on the left; API keys,
+service settings and a runtime overview on the right), a bottom status strip
+(in-flight, failures, cooldowns, latest log line, diagnostics button) and
+overlays. Overlay components are accessible modals (`role="dialog"`, focus
+trap, Esc/backdrop rules, restored focus); the diagnostics view is a bottom
+sheet.
 
 - **Sign-in and passwords**: first-run hint, password error mapping, 429 wait,
   forced password change for a bootstrap password, later password change from the
-  top-bar menu, sign-out, and session-expiry return to sign-in. The password
-  change form validates length (≥12), confirmation and difference before calling
-  the server; the server remains authoritative.
+  top-bar menu, sign-out, and session-expiry return to sign-in. The sign-in form
+  has an opt-in “remember this browser” checkbox that stores the session in
+  `localStorage` for this browser; the 12-hour lifetime, sign-out, password
+  change and a gateway restart still end it, and sign-out clears both stores.
+  The password change form validates length (≥12), confirmation and difference
+  before calling the server; the server remains authoritative.
 - **Accounts**: empty state with device-login/import actions; pending logins
   shown as a strip (continue/cancel) recovered from `GET /admin/login`; rows with
   state, welfare summary, credits, enabled/tasks switches, refresh and overflow
@@ -280,20 +288,22 @@ focus); the diagnostics view is a bottom sheet.
   until the writes and a fresh accounts read complete, rolls back on failure and
   announces the new position to assistive technology. Expanding a row shows
   UID (copy), realm/client/source, token expiry, last check-in/activity, last
-  error, the five daily-routine welfare breakdown and credit packages (loaded
-  on demand; per-account packages support an explicit refresh). Removing an
-  account asks for confirmation.
+  error, the five daily-routine welfare breakdown, the account's activity tasks
+  and credit packages (loaded on demand; per-account packages support an
+  explicit refresh). Removing an account asks for confirmation.
 - **Add account**: one dialog with device-code and import panes. Device login
   starts explicitly, shows the authorization URL with open/copy controls, polls
   every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts
   pasted JSON or a `.json` file; the credential is sent only to the gateway and
   cleared from the form.
-- **Activity tasks**: a card under the accounts list shows each task-enabled
-  China account with personal welfare's persistent growth-task ledger. It lists
-  active, manual, claimed, expired and retired tasks with reward, progress,
-  deadline, live instruction and the automatic/manual/desktop disposition; each
-  account has a Check tasks button and a last/next scan summary. The scanner
-  runs every 15 minutes independently of the daily routines and keeps
+- **Activity tasks**: each task-enabled personal China account shows its
+  persistent growth-task ledger inside its expanded detail, and the collapsed
+  account row carries a compact summary (not checked, none pending, or
+  pending/attention counts). Active tasks show reward, progress, deadline, live
+  instruction and the automatic/manual/desktop disposition; claimed, expired
+  and retired tasks are collapsed into a history group by default. The section
+  has one Check tasks button and a last/next scan summary per account. The
+  scanner runs every 15 minutes independently of the daily routines and keeps
   discovering new tasks while a night task is deferred; claimed one-time tasks
   stay as history and never regress on a stale scan.
 - **Manual welfare**: a dialog selects any subset of the five daily routines and
@@ -301,24 +311,34 @@ focus); the diagnostics view is a bottom sheet.
   China account with personal welfare. Results list completed/deferred/failed
   routines, earned credit and errors per account; a restriction hold (429) is
   explained.
-  Activity tasks are checked separately from the Activity tasks card. The
-  request locks while running so it cannot be submitted twice.
+  Activity tasks are checked from the account's task section. The request locks
+  while running so it cannot be submitted twice.
 - **API keys**: create with an optional label; the complete key is revealed once
   with copy, Base URL and a curl example, and the dialog cannot be dismissed by
   Esc/backdrop. An open API shows a warning; static keys are stated as count-only.
   Revoking asks for confirmation and warns when the last managed key with no
   static key is being revoked (the API stays closed).
+  The top-bar chip reads API open while the API is open and API protected once
+  a key is configured.
 - **Service settings**: pool-mode segmented control (with the binding-clearing
   note), welfare automation switch and model manager. The model manager loads
   the fresh catalogue and the current list, supports search, preserves stale
-  selections, and saves an explicit list or "Show all".
+  selections, and saves an explicit list or "Show all". Each model shows its
+  context/output limits and vision/tool/reasoning capabilities below the name,
+  with the catalogue source and fetch time at the top; metadata the catalogue
+  omits is not invented.
+- **Runtime overview**: a compact card below service settings shows since-start
+  chat request and failure counts, input/output token totals, in-flight
+  requests (including the panel's own polling), uptime and the busiest models by
+  token count. It reuses the existing 5-second stats poll and states that the
+  numbers reset on restart; the route breakdown stays in the diagnostics sheet.
 - **Activity & diagnostics**: pause/resume for the log tail, level filter and
   text filter, auto-follow while scrolled to the bottom, overflow notice when the
-  ring skipped lines. The right side shows runtime stats (with the note that the
-  panel's own polling is included), model cooldowns with an inline "lift all"
-  confirmation, quota windows, and read-only deployment info.
+  ring skipped lines. The right side shows route statistics (with the note that
+  the panel's own polling is included), model cooldowns with an inline "lift
+  all" confirmation, quota windows, and read-only deployment info.
 - **Theme and language**: the theme control is a three-state system/light/dark
-  selector stored in `localStorage`; `prefers-color-scheme` changes apply live.
+  styled menu stored in `localStorage`; `prefers-color-scheme` changes apply live.
   A blocking `theme-init.js` sets the initial theme and `<html lang>` before
   first paint. Language is Chinese/English, defaulting to the browser language;
   dates use `Intl` fixed to Asia/Shanghai. The mark is an original rounded-square
