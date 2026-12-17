@@ -846,11 +846,13 @@ pre,
 }
 
 .account-row.drop-before {
-  box-shadow: inset 0 2px 0 var(--accent);
+  background: var(--accent-softer);
+  box-shadow: inset 0 3px 0 var(--accent);
 }
 
 .account-row.drop-after {
-  box-shadow: inset 0 -2px 0 var(--accent);
+  background: var(--accent-softer);
+  box-shadow: inset 0 -3px 0 var(--accent);
 }
 
 .drag-handle {
