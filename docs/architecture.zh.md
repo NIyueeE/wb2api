@@ -64,7 +64,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::cors` | 浏览器来源策略，套在每条路由上 |
 | `web` | 嵌入的浏览器控制台：`/`、`/theme-init.js`、`/assets/*` 与缓存/安全响应头 |
 | `observe` | 装日志的环，由一个 `tracing` layer 喂 |
-| `stats` | 自启动以来的请求、令牌与账号计数器 |
+| `stats` | 自启动以来的请求、令牌、积分与账号计数器 |
 | `throttle` | 限流造成的按账号、按模型冷却 |
 | `welfare` | 每日福利周期、例程以及 `welfare::schedule` 中的到期/重试状态 |
 | `scheduler` | 按北京时间到期扫描的后台循环、令牌刷新与自动模式积分扫描 |
@@ -235,6 +235,12 @@ HTTP 读到的就是进程打印出来的那些——不多也不少。
 `prompt_tokens` / `completion_tokens`，Anthropic 族是 `input_tokens` /
 `output_tokens`，Responses 族则嵌在 `response` 底下。让每个 pump 认自己那套拼法，
 就是给三次搞错的机会。
+
+上游在用量对象里给出 `credit` 时，积分也走同一份数据。Messages 和 Responses 的
+流式转换会按客户端协议重塑 usage，不会把任意字段都带出去，所以三个 pump 用
+[`stats::CreditTracker`] 从原始上游块收集并在结束时记一次；折叠应答则走
+[`stats::note_response_usage`]。只有上游明确报告的积分才计入：`null` 表示没有
+报告，0 表示真实的免费回合；模型行与账号行都会累计。
 
 每张表都限制在 256 个键。模型 id 是客户端自己填的，所以一个不设上限的按模型映射
 就是一个名字好听的内存泄漏；到上限后新的键不再收入，而请求仍然计入总数。

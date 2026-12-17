@@ -23,7 +23,7 @@ const UPSTREAM_SSE: &str = concat!(
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-    "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\n",
+    "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12,\"credit\":0.42}}\n\n",
     "data: [DONE]\n\n",
 );
 
@@ -1610,7 +1610,7 @@ const RESPONSES_SSE: &str = concat!(
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
     "data: {\"id\":\"u1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-    "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\n",
+    "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12,\"credit\":0.42}}\n\n",
     "data: [DONE]\n\n",
 );
 
@@ -1642,6 +1642,7 @@ fn responses_app() -> axum::Router {
     let settings = Arc::new(Settings {
         accounts_dir: dir.into(),
         api_keys: vec!["test-key".to_owned()],
+        admin_keys: vec![ADMIN_KEY.to_owned()],
         ..Settings::default()
     });
     let store = AccountStore::open(dir).unwrap_or_default();
@@ -2307,7 +2308,9 @@ async fn a_chat_request_is_counted_with_its_tokens() {
     // The stub fixture reports 9 prompt and 3 completion tokens.
     assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
     assert_eq!(parsed["models"]["logical-model"]["completionTokens"], 3);
+    assert_eq!(parsed["models"]["logical-model"]["creditsUsed"], 0.42);
     assert_eq!(parsed["accounts"]["stub"]["requests"], 1);
+    assert_eq!(parsed["accounts"]["stub"]["creditsUsed"], 0.42);
 }
 
 #[tokio::test]
@@ -2332,6 +2335,8 @@ async fn a_streaming_chat_request_is_counted_too() {
     // there rather than in a folded object.
     assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
     assert_eq!(parsed["models"]["logical-model"]["completionTokens"], 3);
+    assert_eq!(parsed["models"]["logical-model"]["creditsUsed"], 0.42);
+    assert_eq!(parsed["accounts"]["stub"]["creditsUsed"], 0.42);
 }
 
 #[tokio::test]
@@ -2348,6 +2353,40 @@ async fn the_anthropic_spelling_is_counted_as_well() {
     let parsed = stats_of(app).await;
     assert_eq!(parsed["routes"]["messages"]["requests"], 1);
     assert_eq!(parsed["models"]["logical-model"]["promptTokens"], 9);
+    assert_eq!(parsed["models"]["logical-model"]["creditsUsed"], 0.42);
+}
+
+#[tokio::test]
+async fn a_streaming_messages_request_counts_reported_credits() {
+    let app = admin_app("stats-messages-stream");
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, _) = post_json(app.clone(), "/v1/messages", payload, Some("chat-key")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["models"]["logical-model"]["creditsUsed"], 0.42);
+    assert_eq!(parsed["accounts"]["stub"]["creditsUsed"], 0.42);
+}
+
+#[tokio::test]
+async fn a_streaming_responses_request_counts_reported_credits() {
+    let app = responses_app();
+    let payload = serde_json::json!({
+        "model": "logical-model",
+        "input": "hi",
+        "stream": true,
+    });
+    let (status, _) = post_json(app.clone(), "/v1/responses", payload, Some("test-key")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let parsed = stats_of(app).await;
+    assert_eq!(parsed["models"]["logical-model"]["creditsUsed"], 0.42);
+    assert_eq!(parsed["accounts"]["stub"]["creditsUsed"], 0.42);
 }
 
 #[tokio::test]

@@ -9,7 +9,9 @@
 //! Tokens are the exception. The upstream reports them on a trailing frame, so
 //! only the pump that reads the stream can see them — [`note_frame`] is the one
 //! line each pump calls, and it looks for a usage object rather than knowing
-//! where each family puts it.
+//! where each family puts it. Credits arrive in the same usage block, but the
+//! streaming pumps collect them from the raw chunk before conversion, because
+//! the Messages and Responses converters drop fields outside their client shape.
 
 use std::time::Instant;
 
@@ -61,7 +63,10 @@ pub async fn snapshot(State(state): State<AppState>, headers: axum::http::Header
 ///
 /// The `contains` guard is what keeps a stream of content deltas cheap: a frame
 /// without the substring cannot hold a usage object, and parsing every delta
-/// would put JSON work on the hot path for a number that arrives once.
+/// would put JSON work on the hot path for a number that arrives once. Credits
+/// are not read here: the Anthropic and Responses conversions reshape usage, so
+/// their streaming pumps collect the raw upstream `credit` with
+/// [`crate::stats::CreditTracker`].
 pub fn note_frame(stats: &Stats, model: &str, uid: &str, data: &str) {
     if !data.contains("usage") {
         return;

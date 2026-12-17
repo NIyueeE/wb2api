@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { Stats } from "../api/types";
-import { chatTotals, tokenTotals, topModels } from "./stats";
+import { accountUsage, chatTotals, tokenTotals, topModels } from "./stats";
 
 function stats(overrides: Partial<Stats> = {}): Stats {
   return {
@@ -50,5 +50,51 @@ describe("runtime overview helpers", () => {
     });
     expect(topModels(value, 3).map((row) => row.model)).toEqual(["delta", "alpha", "beta"]);
     expect(topModels(value, 3).map((row) => row.totalTokens)).toEqual([200, 120, 120]);
+  });
+
+  test("account usage ranks by reported credits, then requests, with missing last", () => {
+    const value = stats({
+      accounts: {
+        alpha: {
+          requests: 2,
+          failures: 0,
+          promptTokens: 1,
+          completionTokens: 1,
+          creditsUsed: 9,
+        },
+        beta: {
+          requests: 4,
+          failures: 0,
+          promptTokens: 1,
+          completionTokens: 1,
+          creditsUsed: 9,
+        },
+        gamma: {
+          requests: 1,
+          failures: 0,
+          promptTokens: 1,
+          completionTokens: 1,
+          creditsUsed: 1.5,
+        },
+        delta: {
+          requests: 3,
+          failures: 0,
+          promptTokens: 1,
+          completionTokens: 1,
+          creditsUsed: 0,
+        },
+        epsilon: {
+          requests: 5,
+          failures: 0,
+          promptTokens: 1,
+          completionTokens: 1,
+          creditsUsed: null,
+        },
+      },
+    });
+    const rows = accountUsage(value);
+    expect(rows.map((row) => row.account)).toEqual(["beta", "alpha", "gamma", "delta"]);
+    expect(accountUsage(value, 2).map((row) => row.account)).toEqual(["beta", "alpha"]);
+    expect(rows[0].creditsUsed).toBe(9);
   });
 });

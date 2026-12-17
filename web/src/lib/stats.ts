@@ -46,6 +46,34 @@ export interface ModelUsage {
   totalTokens: number;
 }
 
+export interface AccountUsage {
+  account: string;
+  requests: number;
+  failures: number;
+  creditsUsed: number | null;
+}
+
+/** Accounts with the most upstream-reported credit use first. */
+export function accountUsage(stats: Stats, limit = 4): AccountUsage[] {
+  return Object.entries(stats.accounts)
+    .map(([account, tally]) => ({
+      account,
+      requests: tally.requests,
+      failures: tally.failures,
+      creditsUsed: tally.creditsUsed ?? null,
+    }))
+    .sort((left, right) => {
+      const leftCredits = left.creditsUsed ?? -1;
+      const rightCredits = right.creditsUsed ?? -1;
+      return (
+        rightCredits - leftCredits ||
+        right.requests - left.requests ||
+        left.account.localeCompare(right.account)
+      );
+    })
+    .slice(0, limit);
+}
+
 /** The busiest models first, by total tokens, then requests, then name. */
 export function topModels(stats: Stats, limit = 4): ModelUsage[] {
   return Object.entries(stats.models)

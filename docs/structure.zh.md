@@ -38,7 +38,7 @@
 | `src/api/models.rs` | 运维视角的目录：来源、倍率、上限与能力 |
 | `src/api/cors.rs` | 浏览器来源策略 |
 | `src/observe.rs` | 日志环，以及喂它的 `tracing` layer |
-| `src/stats.rs` | 自启动以来的计数器及其用量解析 |
+| `src/stats.rs` | 自启动以来的请求、令牌、积分与账号计数器 |
 | `src/throttle.rs` | 按账号、按模型的冷却及其窗口 |
 | `src/api/throttles.rs` | 冷却路由：读与解除 |
 | `src/api/models_config.rs` | 对外模型列表：读、设、清 |

@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the busiest models by token count, refreshed by the existing five-second
   stats poll. The duplicate summary tiles in diagnostics were removed; its route
   table and deployment information remain.
+- **Per-account credit use in the runtime overview.** `/admin/stats` now exposes
+  upstream-reported `creditsUsed` on its model and account rows, and the
+  overview adds a **By account** ranking of accounts by credits and request
+  count. A missing credit report stays `null` rather than becoming a zero-cost
+  estimate; streaming credits are read from the raw upstream chunk because the
+  Messages and Responses conversions do not carry every upstream usage field
+  through.
 - **Model limits in the advertised-models dialog.** Each row now shows the
   catalogue's context/output token limits and vision, tool-call and reasoning
   capabilities below the name, alongside the existing rate data. The dialog

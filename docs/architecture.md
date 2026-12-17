@@ -66,7 +66,7 @@ into what the client asked for.
 | `api::cors` | the browser origin policy, applied to every route |
 | `web` | the embedded browser console: `/`, `/theme-init.js`, `/assets/*`, cache/security headers |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
-| `stats` | the since-start request, token and account counters |
+| `stats` | the since-start request, token, credit and account counters |
 | `throttle` | the per-account, per-model cooldowns a rate limit creates |
 | `welfare` | the daily cycle, its routines and the due/retry state in `welfare::schedule` |
 | `scheduler` | the background due loop (Beijing time), token refresh and the auto-mode credit sweep |
@@ -292,6 +292,15 @@ it looks for a usage object rather than knowing where each family puts one —
 `output_tokens` for Anthropic, nested under `response` for the Responses one.
 Teaching each pump its own spelling would have been three chances to get it
 wrong.
+
+Credits ride in the same upstream usage object when the upstream includes
+`credit`. Because the Messages and Responses stream conversions shape usage for
+their client protocol and do not carry arbitrary fields through, the streaming
+pumps gather it from the raw upstream chunk with [`stats::CreditTracker`] and
+record the final value once; folded answers use [`stats::note_response_usage`].
+Only an explicit credit report is counted: `null` means none was reported, and
+zero is a reported free turn. The sum is kept on both the model and account
+rows.
 
 Every table is bounded at 256 keys. A client chooses the model id it sends, so
 an unbounded per-model map is a memory leak with a friendly name; past the bound

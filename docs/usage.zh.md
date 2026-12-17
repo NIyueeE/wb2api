@@ -96,8 +96,8 @@ vary: Origin
   的规则。“服务设置”修改池模式、福利自动化和展示模型。
 - 底部状态条汇总实时计数与最新日志；“活动与诊断”抽屉按 `since=seq` 轮询最近 500 行
   日志，带级别/文本过滤和暂停/继续，旁边是按路由统计、模型冷却（可一键解除）、
-  配额窗口与只读部署信息。运行概览卡片（请求、Token、进行中、运行时间与头部模型）
-  在服务设置下方。SSE 端点仍留给 shell。
+  配额窗口与只读部署信息。运行概览卡片（请求、Token、进行中、运行时间、头部模型与
+  按报告积分排序的账号）在服务设置下方。SSE 端点仍留给 shell。
 - 主题与语言偏好存在 `localStorage`；会话令牌在内存中并镜像到 `sessionStorage`，
   绝不放进 URL。登录表单可选择在当前浏览器把会话保存在 `localStorage`。
 
@@ -1259,16 +1259,18 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/stats
 {"uptimeSecs":17,"requests":5,"failures":0,"inFlight":1,
  "routes":{"chat":{"requests":2,"failures":0,"avgMs":21},
            "admin":{"requests":2,"failures":0,"avgMs":1228}},
- "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6}},
- "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18}}}
+ "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6,"creditsUsed":0.84}},
+ "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18,"completionTokens":6,"creditsUsed":0.84}}}
 ```
 
 `inFlight` 是此刻正在发生的事，其余只增不减。`routes` 按族分（`chat`、
 `messages`、`responses`、`models`、`admin`、`health`、`other`），`models` 按客户端
 点名的模型分，`accounts` 按服务过请求的账号分——这是该和池子容量对照的数字，因为
-一个账号同时最多服务两个请求。`avgMs` 是整数毫秒。
+一个账号同时最多服务两个请求。`avgMs` 是整数毫秒。`creditsUsed` 是上游在用量块
+里返回的 `credit` 按模型或账号累计，没有报告过时为 `null`。面板的运行概览会把
+按报告积分排名靠前的账号读成“按账号”列表。
 
-这三个数字有三个刻意的性质：
+这组数字有四条刻意的性质：
 
 - **它们是自启动以来的，而且只在内存里。** 重启即归零，也不写盘，所以面板问不出
   "昨天发生了什么"。更长的记忆在 `/admin/logs`。
@@ -1276,6 +1278,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/stats
   零读起来像失败，不像一个空回答。账号行则数每一个到达账号的请求，有没有用量都算。
 - **`5xx` 是失败，`4xx` 不是。** 被拒的请求是客户端错误，网关答得没错；
   `failures` 数的是网关自己坏掉的时候。
+- **积分消耗由上游报告，不靠估算。** 没有 `credit` 字段时保持 `null`，不会变成
+  0；上游报告了 0 则是真实的免费请求。网关不会拿 token 乘模型倍率去填补缺值。
+  流式消费从原始上游块读取，因为 Messages 和 Responses 的客户端转换不会把每个
+  上游用量字段都传出去。
 
 两张表都限制在 256 个键。模型 id 是客户端自己填的，所以一个不设上限的按模型映射
 就是一个名字好听的内存泄漏；到上限后新的键不再收入，而请求仍然计入总数。

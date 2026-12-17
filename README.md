@@ -77,9 +77,10 @@ What the crate does:
   adds accounts by device-code login or import, manages the pool live, creates
   and revokes API keys, edits pool mode, welfare automation and advertised
   models (showing each model's context/output limits and capabilities), runs
-  welfare by hand, shows a since-start runtime overview and exposes a live log
-  tail with route stats, model cooldowns, quota windows and read-only deployment
-  info. Sign-in can optionally remember the session in the current browser.
+  welfare by hand, shows a since-start runtime overview (including per-account
+  upstream-reported credit use) and exposes a live log tail with route stats,
+  model cooldowns, quota windows and read-only deployment info. Sign-in can
+  optionally remember the session in the current browser.
   Chinese/English and light/dark (system-following by default) are built in.
 - **Operator routes**: `/admin/*` is the primary configuration entry and needs
   no config file for a first start. It manages the pool live (import, list,
@@ -88,10 +89,11 @@ What the crate does:
   and printed once on first start. Account edits and operator state are
   preserved across token refreshes and re-login.
 - **Observable**: the credit balance and its packages, each model's credit
-  multiplier, the gateway's own log and its since-start counters, all readable
-  over HTTP (`/admin/credits`, `/admin/models`, `/admin/logs`, `/admin/stats`
-  and a live `/admin/logs/stream`), with an origin policy so a browser panel
-  hosted on another origin can call the gateway (`WB_CORS_ORIGINS`). Accepted
+  multiplier, per-account upstream-reported chat credit use, the gateway's own
+  log and its since-start counters, all readable over HTTP (`/admin/credits`,
+  `/admin/models`, `/admin/logs`, `/admin/stats` and a live
+  `/admin/logs/stream`), with an origin policy so a browser panel hosted on
+  another origin can call the gateway (`WB_CORS_ORIGINS`). Accepted
   chats log their model, account prefix and elapsed time.
 
 ## Project constraints

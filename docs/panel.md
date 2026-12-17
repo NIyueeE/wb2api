@@ -243,7 +243,7 @@ Hiding a model is a display filter only; it does not disable calls to that id.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/admin/stats` | since-start counters, in-flight gauge and route timings |
+| `GET` | `/admin/stats` | since-start counters, credits used, in-flight gauge and route timings |
 | `GET` | `/admin/logs?since=&limit=` | log lines not yet seen, bounded ring |
 | `GET` | `/admin/logs/stream` | SSE live log tail (kept for shells; the panel polls) |
 | `GET` | `/admin/throttles` | live per-account/per-model cooldowns |
@@ -329,9 +329,12 @@ sheet.
   omits is not invented.
 - **Runtime overview**: a compact card below service settings shows since-start
   chat request and failure counts, input/output token totals, in-flight
-  requests (including the panel's own polling), uptime and the busiest models by
-  token count. It reuses the existing 5-second stats poll and states that the
-  numbers reset on restart; the route breakdown stays in the diagnostics sheet.
+  requests (including the panel's own polling), uptime, the busiest models by
+  token count and the top accounts by upstream-reported credits used. The
+  account rows show request count and credits; a `null` credit report is shown
+  as not reported, never as a zero-cost estimate. It reuses the existing
+  5-second stats poll and states that the numbers reset on restart; the route
+  breakdown stays in the diagnostics sheet.
 - **Activity & diagnostics**: pause/resume for the log tail, level filter and
   text filter, auto-follow while scrolled to the bottom, overflow notice when the
   ring skipped lines. The right side shows route statistics (with the note that

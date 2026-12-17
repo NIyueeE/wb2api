@@ -237,7 +237,15 @@ export interface Stats {
   failures: number;
   inFlight: number;
   routes: Record<string, RouteTally>;
-  models: Record<string, { requests: number; promptTokens: number; completionTokens: number }>;
+  models: Record<
+    string,
+    {
+      requests: number;
+      promptTokens: number;
+      completionTokens: number;
+      creditsUsed?: number | null;
+    }
+  >;
   accounts: Record<
     string,
     {
@@ -245,6 +253,7 @@ export interface Stats {
       failures: number;
       promptTokens: number;
       completionTokens: number;
+      creditsUsed?: number | null;
     }
   >;
 }

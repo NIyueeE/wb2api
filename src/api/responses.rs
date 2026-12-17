@@ -169,9 +169,7 @@ async fn answer_compaction(
         Ok(folded) => folded,
         Err(err) => return ApiError::openai(err).into_response(),
     };
-    if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
-        state.stats.note_usage(model, uid, prompt, completion);
-    }
+    crate::stats::note_response_usage(&state.stats, model, uid, &folded);
     super::stats::note_quota_value(&state.quotas, uid, model, &folded);
     let summary = folded
         .get("choices")
@@ -202,9 +200,7 @@ async fn answer_nonstream(
 ) -> Response {
     match stream.aggregate().await {
         Ok(folded) => {
-            if let Some((prompt, completion)) = crate::stats::usage_in(&folded) {
-                state.stats.note_usage(model, uid, prompt, completion);
-            }
+            crate::stats::note_response_usage(&state.stats, model, uid, &folded);
             super::stats::note_quota_value(&state.quotas, uid, model, &folded);
             if super::translate::is_reasoning_only(&folded) {
                 return ApiError::openai(Error::UpstreamStream(
@@ -340,6 +336,7 @@ fn responses_frames(
         let mut saw_done = false;
         let mut saw_finish = false;
         let mut reasoning = crate::upstream::sse::ReasoningNormalizer::default();
+        let mut credits = crate::stats::CreditTracker::default();
         while let Some(line) = lines.next().await {
             let chunk = match line {
                 Ok(line) => {
@@ -368,6 +365,9 @@ fn responses_frames(
                 saw_finish = true;
             }
             super::stats::note_quota_value(&quotas, &uid, &model, &chunk.value);
+            if let Some(usage) = chunk.usage() {
+                credits.observe(usage);
+            }
             reasoning.normalize(&mut chunk);
             for frame in converter.feed(&chunk) {
                 super::stats::note_frame(&stats, &model, &uid, &frame.data);
@@ -375,6 +375,9 @@ fn responses_frames(
                     return;
                 }
             }
+        }
+        if let Some(credit) = credits.credit() {
+            stats.note_credit(&model, &uid, credit);
         }
         if failure.is_none() && !saw_done && !saw_finish {
             failure = Some("upstream stream ended without [DONE]".to_owned());

@@ -347,6 +347,11 @@ export const zh = {
   "overview.models": "按模型",
   "overview.noModels": "还没有调用统计",
   "overview.modelUsage": "{requests} 次 · {tokens} tokens",
+  "overview.accounts": "按账号",
+  "overview.noAccounts": "还没有账号调用",
+  "overview.accountUsage": "{requests} 次 · {credits} 积分",
+  "overview.accountUsageNoCredit": "{requests} 次 · 未报告积分",
+  "overview.creditsHint": "积分消耗来自上游返回的 usage.credit，自本次启动累计",
 
   "addAccount.title": "添加账户",
   "addAccount.deviceTab": "设备码登录",
@@ -754,6 +759,12 @@ export const en: Record<TranslationKey, string> = {
   "overview.models": "By model",
   "overview.noModels": "No usage recorded yet",
   "overview.modelUsage": "{requests} calls · {tokens} tokens",
+  "overview.accounts": "By account",
+  "overview.noAccounts": "No account usage yet",
+  "overview.accountUsage": "{requests} calls · {credits} credits",
+  "overview.accountUsageNoCredit": "{requests} calls · credits not reported",
+  "overview.creditsHint":
+    "Credits used are the upstream-reported usage.credit since this process started",
 
   "addAccount.title": "Add account",
   "addAccount.deviceTab": "Device-code login",

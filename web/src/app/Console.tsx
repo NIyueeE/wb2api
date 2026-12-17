@@ -6,6 +6,7 @@ import { KeysCard, type KeysCardProps } from "../features/KeysCard";
 import { OverviewCard } from "../features/OverviewCard";
 import { SettingsCard, type SettingsCardProps } from "../features/SettingsCard";
 import { useI18n } from "../i18n";
+import { accountDisplayName } from "../lib/accounts";
 import { StatusBar } from "./StatusBar";
 import { TopBar } from "./TopBar";
 
@@ -43,6 +44,10 @@ export function Console({
   onRetryStale,
 }: ConsoleProps) {
   const { t } = useI18n();
+  const accountNames: Record<string, string> = {};
+  for (const account of accounts.accounts) {
+    accountNames[account.uid] = accountDisplayName(account);
+  }
 
   return (
     <div className="app-shell">
@@ -70,7 +75,7 @@ export function Console({
         <div className="workspace-col workspace-side">
           <KeysCard {...keys} />
           <SettingsCard {...settings} />
-          <OverviewCard stats={stats} statsError={statsError} />
+          <OverviewCard stats={stats} statsError={statsError} accountNames={accountNames} />
         </div>
       </main>
       <StatusBar

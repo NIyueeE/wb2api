@@ -42,6 +42,8 @@ pub struct ModelTally {
     pub prompt_tokens: u64,
     /// Output tokens the upstream reported.
     pub completion_tokens: u64,
+    /// Credits the upstream reported for turns of this model, if any.
+    pub credits_used: Option<f64>,
 }
 
 /// One account's counters.
@@ -55,6 +57,8 @@ pub struct AccountTally {
     pub prompt_tokens: u64,
     /// Output tokens the upstream reported.
     pub completion_tokens: u64,
+    /// Credits the upstream reported for turns served by this account, if any.
+    pub credits_used: Option<f64>,
 }
 
 /// Which family of the surface a request belongs to.
@@ -183,7 +187,8 @@ impl Stats {
     ///
     /// A zero-token request is not recorded: the upstream reports `0/0` for a
     /// turn that produced nothing, and a row of zeros reads as a failure rather
-    /// than as an empty answer.
+    /// than as an empty answer. Credit sums live beside the token sums and are
+    /// written only by [`Stats::note_credit`].
     pub fn note_usage(&self, model: &str, uid: &str, prompt: u64, completion: u64) {
         if prompt == 0 && completion == 0 {
             return;
@@ -199,6 +204,28 @@ impl Stats {
             let tally = inner.accounts.entry(uid.to_owned()).or_default();
             tally.prompt_tokens += prompt;
             tally.completion_tokens += completion;
+        }
+    }
+
+    /// Records the credits one upstream usage report said the turn cost.
+    ///
+    /// Only an explicit `usage.credit` reaches this method: a missing field is
+    /// not treated as a zero-cost turn. The value may be zero when the upstream
+    /// reported a free turn. No request count changes here; that belongs to
+    /// [`Stats::note_account`] and [`Stats::note_usage`].
+    pub fn note_credit(&self, model: &str, uid: &str, credit: f64) {
+        if !credit.is_finite() || credit < 0.0 {
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.models.len() < MAX_KEYS || inner.models.contains_key(model) {
+            let tally = inner.models.entry(model.to_owned()).or_default();
+            tally.credits_used = Some(tally.credits_used.unwrap_or(0.0) + credit);
+        }
+        if !uid.is_empty() && (inner.accounts.len() < MAX_KEYS || inner.accounts.contains_key(uid))
+        {
+            let tally = inner.accounts.entry(uid.to_owned()).or_default();
+            tally.credits_used = Some(tally.credits_used.unwrap_or(0.0) + credit);
         }
     }
 
@@ -254,6 +281,7 @@ impl Stats {
                         "requests": tally.requests,
                         "promptTokens": tally.prompt_tokens,
                         "completionTokens": tally.completion_tokens,
+                        "creditsUsed": tally.credits_used,
                     }),
                 )
             })
@@ -269,6 +297,7 @@ impl Stats {
                         "failures": tally.failures,
                         "promptTokens": tally.prompt_tokens,
                         "completionTokens": tally.completion_tokens,
+                        "creditsUsed": tally.credits_used,
                     }),
                 )
             })
@@ -352,6 +381,78 @@ pub fn usage_in(payload: &serde_json::Value) -> Option<(u64, u64)> {
     // The Responses family nests it under `response`.
     let response = payload.get("response")?;
     token_counts(response.get("usage")?)
+}
+
+/// Reads the credits one usage object says a turn cost, when it reports them.
+#[must_use]
+pub fn credit_amount(usage: &serde_json::Value) -> Option<f64> {
+    let value = usage.get("credit")?;
+    let parsed = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
+}
+
+/// Finds the credit amount in a folded answer or response frame.
+///
+/// The direct usage object is tried first, then the Responses nesting under
+/// `response.usage`, mirroring [`usage_in`].
+#[must_use]
+pub fn credit_in(payload: &serde_json::Value) -> Option<f64> {
+    if let Some(credit) = payload.get("usage").and_then(credit_amount) {
+        return Some(credit);
+    }
+    payload
+        .get("response")
+        .and_then(|response| response.get("usage"))
+        .and_then(credit_amount)
+}
+
+/// Records token and credit usage from one folded upstream answer.
+///
+/// Streaming pumps call [`CreditTracker`] instead for the credit half, because
+/// the Anthropic and Responses frame conversions reshape usage and do not carry
+/// every upstream field through to the client frame.
+pub fn note_response_usage(stats: &Stats, model: &str, uid: &str, payload: &serde_json::Value) {
+    if let Some((prompt, completion)) = usage_in(payload) {
+        stats.note_usage(model, uid, prompt, completion);
+    }
+    if let Some(credit) = credit_in(payload) {
+        stats.note_credit(model, uid, credit);
+    }
+}
+
+/// Tracks the final upstream-reported credit amount during one stream.
+///
+/// Some streams repeat cumulative usage objects. Keeping the object with the
+/// largest `total_tokens` means a repeated prefix cannot be charged twice.
+#[derive(Debug, Default)]
+pub struct CreditTracker {
+    total_tokens: u64,
+    credit: Option<f64>,
+}
+
+impl CreditTracker {
+    /// Considers one raw upstream usage object.
+    pub fn observe(&mut self, usage: &serde_json::Value) {
+        let Some(credit) = credit_amount(usage) else {
+            return;
+        };
+        let total = usage
+            .get("total_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if self.credit.is_none() || total >= self.total_tokens {
+            self.total_tokens = total;
+            self.credit = Some(credit);
+        }
+    }
+
+    /// The final reported credit amount, if the stream supplied one.
+    #[must_use]
+    pub fn credit(&self) -> Option<f64> {
+        self.credit
+    }
 }
 
 #[cfg(test)]
@@ -446,6 +547,95 @@ mod tests {
         assert_eq!(models, MAX_KEYS);
         // The first key is still there: the bound evicts nothing, it only refuses.
         assert_eq!(snapshot["models"]["model-0"]["requests"], 1);
+    }
+
+    #[test]
+    fn reported_credits_are_counted_against_model_and_account() {
+        let stats = stats();
+        stats.note_account("demo-1", false);
+        stats.note_credit("glm-5.3", "demo-1", 1.25);
+        stats.note_credit("glm-5.3", "demo-1", 0.75);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["models"]["glm-5.3"]["creditsUsed"], 2.0);
+        assert_eq!(snapshot["accounts"]["demo-1"]["creditsUsed"], 2.0);
+        // Credits do not invent request counts of their own.
+        assert_eq!(snapshot["models"]["glm-5.3"]["requests"], 0);
+        assert_eq!(snapshot["accounts"]["demo-1"]["requests"], 1);
+    }
+
+    #[test]
+    fn a_missing_credit_report_stays_null_rather_than_zero() {
+        let stats = stats();
+        stats.note_account("demo-1", false);
+        stats.note_usage("glm-5.3", "demo-1", 9, 3);
+        let snapshot = stats.snapshot();
+        assert!(snapshot["models"]["glm-5.3"]["creditsUsed"].is_null());
+        assert!(snapshot["accounts"]["demo-1"]["creditsUsed"].is_null());
+    }
+
+    #[test]
+    fn zero_reported_credits_are_distinct_from_no_report() {
+        let stats = stats();
+        stats.note_credit("free", "demo-1", 0.0);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["models"]["free"]["creditsUsed"], 0.0);
+        assert_eq!(snapshot["accounts"]["demo-1"]["creditsUsed"], 0.0);
+    }
+
+    #[test]
+    fn the_upstream_credit_is_read_from_numbers_and_strings() {
+        assert_eq!(
+            credit_in(&serde_json::json!({"usage": {"credit": 1.25}})),
+            Some(1.25)
+        );
+        assert_eq!(
+            credit_in(&serde_json::json!({"usage": {"credit": "0.5"}})),
+            Some(0.5)
+        );
+        assert_eq!(
+            credit_in(&serde_json::json!({"usage": {"credit": 0}})),
+            Some(0.0)
+        );
+        assert_eq!(
+            credit_in(&serde_json::json!({"response": {"usage": {"credit": 2}}})),
+            Some(2.0)
+        );
+        assert_eq!(
+            credit_in(&serde_json::json!({"usage": {"credit": -1}})),
+            None
+        );
+        assert_eq!(credit_in(&serde_json::json!({"usage": {}})), None);
+    }
+
+    #[test]
+    fn a_repeated_usage_frame_is_charged_once_from_the_largest_total() {
+        let mut tracker = CreditTracker::default();
+        tracker.observe(&serde_json::json!({"total_tokens": 10, "credit": 0.25}));
+        tracker.observe(&serde_json::json!({"total_tokens": 20, "credit": 0.5}));
+        assert_eq!(tracker.credit(), Some(0.5));
+        tracker.observe(&serde_json::json!({"total_tokens": 15, "credit": 0.4}));
+        assert_eq!(tracker.credit(), Some(0.5));
+    }
+
+    #[test]
+    fn a_folded_answer_records_tokens_and_credits_together() {
+        let stats = stats();
+        note_response_usage(
+            &stats,
+            "logical-model",
+            "demo-1",
+            &serde_json::json!({
+                "usage": {
+                    "prompt_tokens": 9,
+                    "completion_tokens": 3,
+                    "credit": 0.42,
+                }
+            }),
+        );
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["models"]["logical-model"]["promptTokens"], 9);
+        assert_eq!(snapshot["models"]["logical-model"]["creditsUsed"], 0.42);
+        assert_eq!(snapshot["accounts"]["demo-1"]["creditsUsed"], 0.42);
     }
 
     #[test]

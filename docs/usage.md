@@ -117,8 +117,9 @@ the browser language) and has system/light/dark themes (system by default).
   **Activity & diagnostics** drawer polls the last 500 log lines (`since=seq`),
   with level/text filters and pause/resume, alongside route statistics, model
   cooldowns (with lift-all), quota windows and read-only deployment info. The
-  runtime overview card (requests, tokens, in-flight, uptime and top models)
-  sits below service settings. The SSE endpoint remains for shells.
+  runtime overview card (requests, tokens, in-flight, uptime, top models and
+  accounts by reported credits) sits below service settings. The SSE endpoint
+  remains for shells.
 - Preferences (theme and language) stay in `localStorage`; the session token is
   memory + `sessionStorage` and is never put in a URL. The sign-in form can opt
   into remembering the session in `localStorage` for this browser.
@@ -1474,8 +1475,8 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/stats
 {"uptimeSecs":17,"requests":5,"failures":0,"inFlight":1,
  "routes":{"chat":{"requests":2,"failures":0,"avgMs":21},
            "admin":{"requests":2,"failures":0,"avgMs":1228}},
- "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6}},
- "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18}}}
+ "models":{"deepseek-v4-flash":{"requests":2,"promptTokens":18,"completionTokens":6,"creditsUsed":0.84}},
+ "accounts":{"demo-uid-0001":{"requests":2,"failures":0,"promptTokens":18,"completionTokens":6,"creditsUsed":0.84}}}
 ```
 
 `inFlight` is what is happening right now; the rest only grow. `routes` is per
@@ -1483,8 +1484,12 @@ family (`chat`, `messages`, `responses`, `models`, `admin`, `health`, `other`),
 `models` is per model a client named, and `accounts` is per account that served
 a request — the number to compare against the pool's capacity, because an
 account serves at most two requests at a time. `avgMs` is whole milliseconds.
+`creditsUsed` is the sum of the `credit` values the upstream returned in usage
+blocks for that model or account; it is `null` when no report carried one. The
+panel's runtime overview reads the top account rows by reported credits into its
+**By account** list.
 
-Three things are deliberately true of these numbers:
+Four things are deliberately true of these numbers:
 
 - **They are since-start and in memory.** A restart zeroes them, and nothing is
   written to disk, so a panel cannot ask what happened yesterday. Use
@@ -1496,6 +1501,12 @@ Three things are deliberately true of these numbers:
 - **A `5xx` is a failure and a `4xx` is not.** A refused request is a client
   error the gateway answered correctly; `failures` is for when the gateway
   itself broke.
+- **Credit use is upstream-reported, not estimated.** A missing `credit` field
+  stays `null` rather than becoming a zero, and a reported zero is a genuine
+  free turn. The gateway never multiplies tokens by a model rate to fill the
+  gap. Streaming credits are read from the raw upstream chunk, because the
+  Messages and Responses client conversions do not carry every upstream usage
+  field through.
 
 Both tables are bounded at 256 keys. A client chooses the model id it sends, so
 an unbounded per-model map would be a memory leak with a friendly name; past
