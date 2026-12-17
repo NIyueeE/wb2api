@@ -62,7 +62,7 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
-- **v0.1.1 is the current release state (2026-12-17).** The console now keeps
+- **v0.1.1 is released (2026-12-17).** The console now keeps
   activity tasks inside each account's expanded detail (collapsed-row summary;
   claimed/expired/retired history collapsed) and adds a since-start runtime
   overview card below service settings. The theme control is a styled menu, the
@@ -87,8 +87,8 @@ the scope was later extended for the planned control panel:
   coverage, session-key bounds, credit-summary partial/error handling with
   previous-detailed preservation, partial-snapshot retry, and the shortest
   429 `Retry-After` across attempts. Version is `0.1.1` in `Cargo.toml`,
-  `Cargo.lock` and `web/package.json`; `CHANGELOG.md` has the dated section. No
-  tag has been created until the human asks for the release push.
+  `Cargo.lock` and `web/package.json`; `CHANGELOG.md` has the dated section. The
+  tag and GitHub Release are public.
 - **Growth tasks now track the live campaign list (2026-12-17).** A read-only
   live probe of the single account's `/v2/activity/growth/tasks` returned four
   desktop tasks and no new codes: `RichMeow_Chat` (“桌面端对话1次”, claimed,
@@ -828,10 +828,13 @@ Current state section above is authoritative for the current tree.
   semantics, stats/credit fields, model metadata, release versions and the
   historical/current distinction were corrected. The dated historical records
   retain their original wording.
-- **Release state.** Version `0.1.1` is in `Cargo.toml`, `Cargo.lock` and
+- **Release outcome.** Version `0.1.1` is in `Cargo.toml`, `Cargo.lock` and
   `web/package.json`; `CHANGELOG.md` has the dated `0.1.1` section and an empty
-  `[Unreleased]`; `/admin/config`/docs examples show `0.1.1`. No `v0.1.1` tag has
-  been created; that remains the human-approved release act.
+  `[Unreleased]`; `/admin/config`/docs examples show `0.1.1`. After explicit
+  human approval the tag was pushed at `cc6a0c9`; GitHub release run
+  `50055231225` succeeded on attempt 3 (two macOS arm64 runner-assignment
+  timeouts) and published the five archives, checksums, SBOM, attestations and
+  GHCR image.
 
 ## Verification record (2026-11-09, historical)
 
