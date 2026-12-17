@@ -13,15 +13,15 @@
 
 两个容器部署文件都直接从 GitHub Container Registry 拉取已发布镜像
 （`ghcr.io/niyueee/wb2api`），不会在本地构建镜像。镜像与发布归档由 `v*` tag 生成
-（见[发布](release.zh.md)）；当前发布是 `v0.1.0`。仓库是私有的，所以 GitHub
-Release、下载链接与 SBOM 只对拥有仓库访问权限的用户可见。GHCR 镜像公开，容器主机
-无需登录 GitHub 即可拉取。`:latest` 跟随稳定版发布，预发布只发布自己的
-`vX.Y.Z-rc.N` tag。生产环境请固定版本 tag。
+（见[发布](release.zh.md)）；当前发布是 `v0.1.0`。仓库是公开的，所以 GitHub
+Release、下载链接、SBOM、attestation 与 GHCR 镜像均为公开，无需登录 GitHub 即可
+访问。`:latest` 跟随稳定版发布，预发布只发布自己的 `vX.Y.Z-rc.N` tag。
+生产环境请固定版本 tag。
 
 ## 开始之前
 
-- **镜像仓库访问。** GHCR 镜像公开，容器引擎无需登录镜像仓库即可拉取。发布产物
-  （归档、校验和、SBOM）仍随私有仓库仅对有权限的用户可见；下载前请登录 GitHub。
+- **镜像仓库访问。** GHCR 镜像与发布产物公开，容器引擎无需登录镜像仓库即可拉取，
+  归档也可以不登录 GitHub 直接下载。
 - **状态目录。** 需要跨重启保留的内容全部在 accounts 目录里：OAuth 凭证、
   管理口令摘要、面板设置、托管 API Key 和可选的 `config.json`。请把整个目录
   作为一个单位备份并保持权限 `0700`。全新的空目录会在首次启动时生成新的

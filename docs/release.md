@@ -29,9 +29,8 @@ before the Rust target is compiled. `web/dist` is not committed; the release
 archives and the scratch GHCR image still contain one binary and need no Bun,
 Node or static directory at runtime. Bun is a build prerequisite only.
 
-This repository is private, so its GitHub Release, assets, checksums and SBOM
-are visible only to users with repository access. The GHCR image is public so
-container hosts can pull it without a GitHub login.
+This repository is public, so its GitHub Release, assets, checksums, SBOM,
+attestations and GHCR image are public.
 
 ## Tag review
 

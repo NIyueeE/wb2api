@@ -13,6 +13,28 @@ in Rust: device-code account login, automated daily welfare claiming, and
 OpenAI / Claude Messages compatible endpoints. Use an account you own, not a
 primary account.
 
+## Disclaimer
+
+This is an unofficial, independently developed project. It is not affiliated
+with, sponsored by, or endorsed by Tencent, WorkBuddy, or their affiliates;
+third-party names and marks are used only to identify the services involved.
+
+The software is provided "as is" and "as available" under the MIT License,
+without warranties of any kind, express or implied. You use it at your own
+risk and are responsible for complying with the upstream terms of service,
+applicable laws, and the rules of any account you use. Automating requests,
+welfare claims or other actions may violate upstream terms and may lead to
+rate limits, account restrictions, data loss or service interruption. Do not
+use accounts you do not own or are not authorized to use, and do not use the
+project to abuse, overload or unlawfully access any service.
+
+To the maximum extent permitted by law, the project contributors are not
+liable for any loss, account restriction, data loss, claim or damage arising
+from use of or inability to use the software. Nothing in this disclaimer
+excludes or limits liability that cannot be excluded or limited by applicable
+law. This disclaimer is not legal advice; assess the risks with qualified
+counsel before deploying or redistributing the project.
+
 ## Scope
 
 The gateway serves China WorkBuddy accounts only. Its bilingual browser control
@@ -85,8 +107,8 @@ What the crate does:
   plus panel-managed state (`accounts/panel/settings.json`); runtime state is
   JSON under `accounts/`. There is no database.
 - The license is MIT. Releases are `v*` tags; the manifest is `0.1.0` and
-  `v0.1.0` (2026-12-17) is the first release. The repository and its release
-  assets are private; the GHCR image is public for container deploys.
+  `v0.1.0` (2026-12-17) is the first release. The repository, release assets
+  and GHCR image are public.
 
 ## Features
 

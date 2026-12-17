@@ -28,8 +28,8 @@ macOS arm64 与 x86_64、Windows x86_64。二进制名来自 `Cargo.toml`;releas
 归档和 scratch GHCR 镜像仍只含一个二进制,运行时不依赖 Bun、Node 或静态目录。
 Bun 只是构建期前置条件。
 
-这个仓库是私有的，所以 GitHub Release、发布产物、校验和与 SBOM 只对拥有仓库访问
-权限的用户可见。GHCR 镜像公开，容器主机无需登录 GitHub 即可拉取。
+这个仓库是公开的，所以 GitHub Release、发布产物、校验和、SBOM、attestation 与
+GHCR 镜像均为公开。
 
 ## 标签审查
 

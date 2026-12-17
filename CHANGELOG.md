@@ -48,12 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Private-repository release handling and GHCR visibility.** GitHub does not
+- **Release workflow handles public and private repositories.** GitHub does not
   offer artifact attestations for user-owned private repositories, so the
   release workflow skips only that step there; archives, checksums, SBOM and
-  the GHCR image still publish. The repository and release assets stay
-  private, while the `wb2api` GHCR image is public so container deployments
-  can pull it without GitHub credentials.
+  the GHCR image still publish. This repository is public: its source, GitHub
+  Release assets, SBOM, attestations and GHCR image are public, and the GHCR
+  image can be pulled without credentials.
 - **Growth tasks now follow the live campaign list and its validity window.**
   `GET /v2/activity/growth/tasks` is authoritative for which tasks exist;
   upstream titles, targets and rewards override the static fallbacks, and
