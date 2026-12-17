@@ -16,7 +16,8 @@ something the next session needs to know.
 - Local loop: `just setup` (once) → `just check` (local hooks) → commit/push.
   CI/release use the context-free `just verify`, `just build-release` and
   `just deps`.
-- Tests: `just test` (cargo-nextest when installed, otherwise `cargo test`).
+- Tests: `just test` (cargo-nextest when installed, otherwise `cargo test`);
+  `just web-check` runs strict TypeScript + `bun test` for the console.
 
 ## Working agreements
 
@@ -24,11 +25,19 @@ These were settled during the 2026-12-16 hardening and live-validation work;
 the scope was later extended for the planned control panel:
 
 - The product is a minimal China WorkBuddy reverse proxy. The six feature
-  groups serve it; the browser control panel is planned as the primary
-  configuration entry (backend contract in [docs/panel.md](docs/panel.md),
-  frontend not started yet). Other providers, the international service,
-  scoped multi-key permissions, media generation, a usage ledger and an update
-  checker are out of scope.
+  groups serve it; the embedded bilingual control panel at `/` is the primary
+  configuration entry. Other providers, the international service, scoped
+  multi-key permissions, media generation, a usage ledger and an update checker
+  are out of scope.
+- The frontend lives under `web/` (Bun pinned by `.bun-version`, Vite, React,
+  TypeScript strict, Tailwind) and is built by `build.rs` into the Rust binary.
+  It stays a single page at `/` with no router, sidebar or client-side history;
+  low-frequency flows are dialogs and a bottom diagnostics sheet. Theme
+  (`system`/`light`/`dark`, system by default) and language (`zh`/`en`, browser
+  default) are browser-local preferences, never server state. Logs are a
+  read-only `since=seq` tail; SSE stays for shells. Do not add a UI component
+  library, query library, Playwright suite or multi-page routing without a fresh
+  decision.
 - Live validation uses a model marked `isFree` in `/v1/models`. Paid models are
   never used for tests. A real-account check uses the device-code flow on an
   account the operator owns.
@@ -52,6 +61,26 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **The embedded bilingual control panel is implemented (2026-12-17).** `web/`
+  is a Bun + Vite + React + TypeScript + Tailwind console built by `build.rs`
+  and embedded with `include_dir!`; `/` serves the single page, `/assets/*` the
+  content-hashed assets, and `/theme-init.js` the pre-paint theme/language
+  bootstrap. The static routes are merged after the API stats, CORS and auth
+  layers, so they are public, same-origin and not counted as API traffic; the
+  page's `/admin/*` calls still need the admin session. The console covers
+  sign-in, forced bootstrap password change, later password change, sign-out and
+  session-expiry return; accounts (device-code login with pending recovery,
+  import, toggles, priority, token refresh, removal, credit packages, welfare
+  progress and manual welfare); one-time-revealed API keys and revocation;
+  pool/welfare/model settings; and a bottom **Activity & diagnostics** drawer
+  with a pauseable live log tail, stats, model cooldowns, quotas and read-only
+  deployment info. Theme/UI language are client-side (`localStorage`); the
+  session token is memory + `sessionStorage`. The cat mark is an original
+  yellow adaptation of the official cat silhouette; the favicon matches.
+  `GET /admin/accounts` rows now carry the read-only `welfare` summary. The
+  build requires the pinned Bun and `web/node_modules` in `just setup`/CI; the
+  runtime binary needs neither. See [docs/panel.md](docs/panel.md) for the full
+  contract and boundaries.
 - **Welfare automation is now a Beijing-time due state machine with persisted
   progress.** The scheduler wakes every minute and once at startup; it allows
   attempts from 00:05 to 23:30 Beijing, runs only routines not yet done for the
@@ -82,8 +111,9 @@ the scope was later extended for the planned control panel:
   `GET /admin/login` lists pending device logins, `GET /admin/session` reports
   `mustChange`, `/admin/config` reports version and `apiKeys` state, and admin
   errors use proper `400/401/404/429/500/502` statuses. Tests at the end of
-  that pass: 465 unit + 103 router + 5 CLI. No frontend code has been started;
-  the design and open questions are in [docs/panel.md](docs/panel.md).
+  that pass: 465 unit + 103 router + 5 CLI. The embedded control panel now
+  consumes this contract (see the first bullet); [docs/panel.md](docs/panel.md)
+  records the implemented design and remaining deployment-only boundaries.
 - **The exposed configuration was trimmed to operator policy.** The only
   operator environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
   `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,
@@ -565,11 +595,15 @@ Residual differences are listed under Open threads rather than hidden.
   with model/account prefix/timing, not per-request cost — a per-request
   accounting would need its own bounded store and is the next obvious panel
   feature.
-- **The control panel frontend has not been written.** The backend contract is
-  ready and documented in [docs/panel.md](docs/panel.md); the open product/UI
-  questions (same-origin hosting, an explicit open-API switch, admin-key
-  management, key lifecycle, password recovery) are listed there for the next
-  discussion. Do not start frontend code until those are settled.
+- **The control panel is v1 and single-page by design.** Explicit open-API
+  switching, admin-key management, key rename/expiry/scopes, static-key
+  listing, CORS/global-cap editing and password recovery remain out of the
+  panel and are documented in [docs/panel.md](docs/panel.md); password recovery
+  stays filesystem-level. Frontend checks are `tsc --noEmit` + `bun test` for
+  pure logic plus manual browser verification; there is no Playwright suite.
+  Logs live in the process ring only (no persistence, export or server-side
+  search), and the SSE log endpoint is kept for shells while the panel polls
+  `since=seq`.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
 - **Mini-program growth tasks are not implemented.** The live account exposed
@@ -582,7 +616,9 @@ Residual differences are listed under Open threads rather than hidden.
 ```bash
 just fmt            # auto-fix
 just check          # pre-commit + pre-push locally
-just verify         # the deterministic CI/release subset
+just verify         # the deterministic CI/release subset (incl. just web-check)
+just web-check      # strict TypeScript + Bun tests for the console
+just web-dev        # Vite dev server; proxy target is WB_DEV_PROXY or :8788
 just deps           # machete + audit + deny
 just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 ```
@@ -913,3 +949,63 @@ upstream:
   four other tasks without `black_cat`, so no direct 23:xx count was observed;
   the public rule wording is the basis. If upstream ever rejects a 23:0x report,
   drop only the evening fallback and keep the 00:05–07:55 window.
+
+## Verification record (2026-12-17 embedded control panel)
+
+- **The full local chain is green on the panel tree.** `just setup` installed
+  pinned Bun 1.4.4, ran `bun install --frozen-lockfile`, and left the four
+  Cargo tools and hooks active. `just check` passed pre-commit + pre-push
+  (fmt, secrets, machete, docs, `just web-check`, strict clippy, audit, deny,
+  tests). Counts: **477 unit + 108 router + 5 CLI**, plus **19 frontend tests**
+  (`tsc --noEmit` + `bun test`). `just verify`, `just deps`, `just build-release`
+  (release profile, 7.8 MB binary), `githooks/check-docs`,
+  `tests/check-docs.sh`, `actionlint`, and `shellcheck -x githooks/*
+  tests/check-docs.sh` all passed.
+- **Embedded serving is covered by router tests.** `/` returns HTML with
+  `no-cache`, `nosniff`, `no-referrer` and a self-only CSP; the shell's first
+  `/assets/index-*.js` returns 200 with immutable caching and a JavaScript MIME;
+  `/theme-init.js` returns JavaScript; missing assets and unknown paths are 404;
+  `/admin/accounts` stays 401; static panel traffic does not appear in
+  `/admin/stats`. The welfare-summary tests cover both a populated `welfare`
+  block (`day`, `done`, `attempts`) and the empty shape, without tokens.
+- **The release binary is self-contained.** Copied `target/release/wb2api` into a
+  fresh directory with no `web/`, started it under `env -i` with
+  `PATH=/usr/bin:/bin` (no Bun) and a temporary accounts directory; `/health`
+  came up, `/` returned 200 with CSP, the hashed `/assets/index-*.js` referenced
+  by the shell returned 200 (`text/javascript`,
+  `public, max-age=31536000, immutable`), `/admin/accounts` returned 401, and
+  `/nope` returned 404. The server was stopped and the temp directory removed.
+- **`just image` built and smoke-tested.** The static musl binary and scratch
+  Podman image built; the image ran `--version` as `wb2api 0.1.0`. No tag,
+  release or registry push was made.
+- **Browser checks (Vite dev + debug gateway, then the embedded release server).**
+  Using temporary accounts directories and a synthetic credential (no real
+  operator account, model or welfare call):
+  - first visit showed the sign-in card; the bootstrap password reached the
+    forced password-change screen; changing it returned to sign-in with the
+    "password updated" notice; the new password opened the console;
+  - empty accounts/keys showed the onboarding CTAs and the open-API warning;
+    creating a key showed the complete key once with Base URL and copy actions,
+    and closing cleared the warning/state; importing a synthetic credential
+    worked; tasks toggle, priority save and confirmed removal worked; the
+    synthetic credential's on-demand credit read returned its expected 401 and
+    was shown inline;
+  - pool mode and welfare switches persisted; "Run welfare…" for all accounts
+    opened the dialog and reported no eligible targets without sending a run;
+  - the activity/diagnostics drawer contained the live log lines, stats,
+    cooldown/quota empty states and deployment info (the drawer is driven by the
+    same DOM; this headless screenshot tool composites fixed overlays oddly, so
+    its visual check was limited to light/dark main screens and DOM inspection);
+  - switching language updated headings/`<html lang>`, switching to dark set
+    `data-theme=dark` and persisted it; revoking the session server-side caused
+    the next poll to return to sign-in with the expiry notice;
+  - the embedded release at `http://127.0.0.1:8788/` loaded the built shell and
+    styles with no inline scripts (only `theme-init.js` and the hashed bundle),
+    and completed sign-in → forced change → sign-in → empty console.
+  CSS was adjusted so toasts sit above modal overlays and card menus are not
+  clipped by `overflow: hidden`.
+- **Docs and checks are in sync.** README pair, architecture, usage, checks,
+  structure, release, template-derivation, panel contract pair, CONTRIBUTING,
+  AGENTS, CHANGELOG and this file describe the embedded panel, the pinned Bun
+  toolchain, `just web-check`, the `/` static routes and the `welfare` summary.
+  The docs gate's new Bun/frontend wiring assertions pass.

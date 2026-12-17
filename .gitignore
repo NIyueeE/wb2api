@@ -11,3 +11,7 @@
 
 # Local clones of the upstream reference projects; never committed.
 /reference/
+
+# Frontend build output and dependencies (built by build.rs; never committed).
+/web/node_modules/
+/web/dist/

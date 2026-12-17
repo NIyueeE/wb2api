@@ -1,0 +1,50 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  beijingDayString,
+  formatBeijingShort,
+  formatBeijingTime,
+  formatNumber,
+  formatUptime,
+  shortUid,
+} from "./format";
+
+describe("Beijing time formatting", () => {
+  test("the calendar day is fixed to UTC+8, independent of the host zone", () => {
+    // 16:30 UTC on the 16th is 00:30 on the 17th in Beijing.
+    expect(beijingDayString(new Date("2026-12-16T16:30:00Z"))).toBe("2026-12-17");
+    // 15:59 UTC is still 23:59 on the 16th in Beijing.
+    expect(beijingDayString(new Date("2026-12-16T15:59:00Z"))).toBe("2026-12-16");
+  });
+
+  test("timestamps are rendered in Beijing time with the selected locale", () => {
+    const epoch = Math.floor(Date.parse("2026-12-17T08:24:51Z") / 1000);
+    expect(formatBeijingTime(epoch, "en")).toBe("16:24");
+    expect(formatBeijingShort(epoch, "en")).toContain("Dec 17");
+    expect(formatBeijingShort(epoch, "zh")).toContain("12月17日");
+  });
+
+  test("missing or zero timestamps render as a dash", () => {
+    expect(formatBeijingShort(0, "en")).toBe("—");
+    expect(formatBeijingTime(null, "zh")).toBe("—");
+  });
+});
+
+describe("number, uptime and identifier formatting", () => {
+  test("credits keep two decimal places with locale grouping", () => {
+    expect(formatNumber(1616.36, "en")).toBe("1,616.36");
+    expect(formatNumber(0, "en")).toBe("0.00");
+  });
+
+  test("uptime is broken into human units", () => {
+    expect(formatUptime(4872, "en")).toBe("1h 21m");
+    expect(formatUptime(4872, "zh")).toBe("1 小时 21 分");
+    expect(formatUptime(12, "en")).toBe("12s");
+    expect(formatUptime(-1, "en")).toBe("—");
+  });
+
+  test("uids keep their head and tail when shortened", () => {
+    expect(shortUid("c8a1500f-c370-4353-a6ca-63c1c44d4ef4")).toBe("c8a1500f…4ef4");
+    expect(shortUid("short-id")).toBe("short-id");
+  });
+});

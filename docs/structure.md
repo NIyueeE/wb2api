@@ -42,6 +42,7 @@
 | `src/throttle.rs` | the per-account, per-model cooldowns and their windows |
 | `src/api/throttles.rs` | the throttle routes: read and lift |
 | `src/api/models_config.rs` | the advertised-model list: read, set, clear |
+| `src/web.rs` | the embedded panel routes (`/`, `/theme-init.js`, `/assets/*`) and their cache/security headers |
 | `src/api/translate.rs` | Anthropic ⇄ Chat Completions |
 | `src/api/stream.rs` | the two client-facing SSE converters |
 | `src/api/session.rs` | session-key extraction and the stable opening used for account affinity |
@@ -52,11 +53,14 @@
 | `src/welfare/schedule.rs` | Beijing-day welfare progress, retry backoff, night-window opening and the daily cutoffs |
 | `src/scheduler.rs` | the due-state background loop, dynamic token refresh and auto credit sweep |
 | `tests/cli.rs` | binary smoke tests |
-| `tests/api.rs` | router tests over a stub upstream channel |
+| `tests/api.rs` | router tests over a stub upstream channel, including the embedded panel and welfare summary |
+| `build.rs` | runs `bun run build` when `web/` inputs change; fails clearly when Bun or frontend dependencies are missing |
+| `web/` | control-panel source (Vite, React, TypeScript, Tailwind); `bun.lock` pins dependencies, `public/theme-init.js` sets theme/language before first paint |
+| `.bun-version` | the Bun version installed by `just setup`, shared CI setup and release builds |
 | `Cargo.toml` | manifest: strict `[lints]`, tuned release profile, package metadata |
 | `Cargo.lock` | committed (binary template convention) |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt components |
-| `justfile` | `just setup` (hooks + tools) / `fmt` / `test` / `check` (local hooks) / `verify` (CI/release deterministic gates) / `build-release` / `image` (static musl + GHCR smoke test) / `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
+| `justfile` | `just setup` (hooks + Cargo tools + pinned Bun + frontend deps) / `fmt` / `test` / `check` (local hooks) / `verify` (CI/release deterministic gates incl. `web-check`) / `web-install` / `web-check` / `web-build` / `web-dev` / `build-release` / `image` (static musl + GHCR smoke test) / `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
 | `deny.toml` | cargo-deny policy: licenses / bans / advisories / sources |
 | `githooks/pre-commit` | fast gates: fmt, secrets, machete, docs, clippy; a docs-only change takes the two-gate path |
 | `githooks/pre-push` | heavy gates: audit, deny, test; a docs-only push takes the docs gate; a `v*` tag push runs the release review first |
@@ -64,7 +68,7 @@
 | `githooks/docs-only` | change-set classifier: all docs paths → the two-gate path; CI calls the same script |
 | `githooks/check-docs` | docs ↔ code alignment gate: commands in both directions, lints, recipes, mirrors, CI/release wiring |
 | `githooks/check-secrets` | secret scan on staged changes, or on a commit range in CI |
-| `.github/actions/rust-setup/action.yml` | composite setup: Rust toolchain, cache, cargo tools, optional `just` |
+| `.github/actions/rust-setup/action.yml` | composite setup: Rust toolchain, cache, cargo tools, optional `just`, pinned Bun and frontend dependencies |
 | `.github/actions/rust-gates/action.yml` | composite gates: `just verify` / `build-release` / `deps` / `image` |
 | `.github/targets.json` | release and test-build target matrix: Linux x86_64/arm64, macOS arm64/x86_64, Windows x86_64 |
 | `.github/workflows/ci.yml` | CI: classify; diff secret scan; shared Rust gates; macOS/Windows tests; actionlint/shellcheck/check-docs self-test; always-present `full check chain` gate |

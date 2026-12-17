@@ -20,11 +20,14 @@
 | 7 | `CHANGELOG.md` | 历史重置，项目从 `## [Unreleased]` 起步。 |
 | 8 | `LICENSE` | MIT 许可与版权持有人。 |
 | 9 | `.gitignore` | 增加 `/accounts/`（运行时凭证）与 `/reference/`（上游参考工程的本地 clone）。 |
+| 10 | `web/`、`.bun-version`、`build.rs` | 项目界面：由 Bun 构建并嵌入二进制的 Vite + React + TypeScript + Tailwind 控制面板。`.bun-version` 固定 Bun；`web/dist` 与 `web/node_modules` 不入仓。 |
 
 其余全部是模板原样：`rust-toolchain.toml`、`deny.toml` 中除上面列出之外的
-策略、`Containerfile`、`.editorconfig`、`githooks/*`（除那一处断言）、
-`.github/**`（workflow、composite action、`targets.json`、`dependabot.yml`）与
-`tests/check-docs.sh`。
+策略、`Containerfile`、`.editorconfig`、`githooks/*`（除上面那一处断言）、
+`.github/**`（workflow、composite action、`targets.json`、`dependabot.yml`，
+仅共享 Rust setup 增加安装固定版本 Bun）与 `tests/check-docs.sh`。继续保留
+控制台的派生项目要把 `web/`、`.bun-version` 与 `build.rs` 一起带走，并保持
+`web/dist` 不入仓。
 
 ## 再从本工程派生
 

@@ -205,6 +205,10 @@ fn print_startup_notices(
         settings.accounts_dir.display(),
         settings.bind_address()
     );
+    println!(
+        "wb2api: control panel at http://{}/",
+        settings.bind_address()
+    );
     let panel = wb2api::panel::PanelStore::open(&settings.accounts_dir);
     let api_open = settings.api_keys.is_empty() && !panel.api_keys_managed();
     if api_open {

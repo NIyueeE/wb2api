@@ -52,11 +52,14 @@
 | `src/welfare/schedule.rs` | 北京日福利进度、重试退避、夜间窗口开启时间与每日边界 |
 | `src/scheduler.rs` | 按到期状态运行的后台循环、动态令牌刷新与自动积分扫描 |
 | `tests/cli.rs` | 二进制冒烟测试 |
-| `tests/api.rs` | 基于桩上游通道的路由测试 |
+| `tests/api.rs` | 基于桩上游通道的路由测试，含嵌入面板与福利摘要 |
+| `build.rs` | 当 `web/` 输入变化时运行 `bun run build`；缺 Bun 或前端依赖时给出明确失败 |
+| `web/` | 控制台源码（Vite、React、TypeScript、Tailwind）；`bun.lock` 锁定依赖，`public/theme-init.js` 在首次绘制前设置主题/语言 |
+| `.bun-version` | `just setup`、共享 CI setup 与发布构建安装的 Bun 版本 |
 | `Cargo.toml` | 清单：严格 `[lints]`、调好的 release profile、包元数据 |
 | `Cargo.lock` | 已提交（二进制工程的模板约定） |
 | `rust-toolchain.toml` | `channel = "stable"` + clippy/rustfmt 组件 |
-| `justfile` | `just setup`（hooks + 工具）/ `fmt` / `test` / `check`（本地 hooks）/ `verify`（CI/发布确定性门禁）/ `build-release` / `image`（静态 musl + GHCR 冒烟）/ `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
+| `justfile` | `just setup`（hooks + Cargo 工具 + 固定版本 Bun + 前端依赖）/ `fmt` / `test` / `check`（本地 hooks）/ `verify`（CI/发布确定性门禁，含 `web-check`）/ `web-install` / `web-check` / `web-build` / `web-dev` / `build-release` / `image`（静态 musl + GHCR 冒烟）/ `deps` / `freshness` / `docs-gate-selfcheck` / `tag-check` / `tag` |
 | `deny.toml` | cargo-deny 策略：许可证 / 禁用 / 公告 / 来源 |
 | `githooks/pre-commit` | 快检：fmt、secrets、machete、docs、clippy；docs-only 改动走两门路径 |
 | `githooks/pre-push` | 重检：audit、deny、test；docs-only 推送走 docs 门；推 `v*` tag 先跑发布评审 |
@@ -64,7 +67,7 @@
 | `githooks/docs-only` | 变更集分类器：全是 docs 路径 → 两门路径；CI 调用同一脚本 |
 | `githooks/check-docs` | docs ↔ code 对齐门：双向命令、lint、recipe、镜像、CI/发布接线 |
 | `githooks/check-secrets` | 对暂存变更（或 CI 里的提交区间）做密钥扫描 |
-| `.github/actions/rust-setup/action.yml` | 复合 setup：Rust 工具链、缓存、cargo 工具、可选 `just` |
+| `.github/actions/rust-setup/action.yml` | 复合 setup：Rust 工具链、缓存、cargo 工具、可选 `just`、固定版本 Bun 与前端依赖 |
 | `.github/actions/rust-gates/action.yml` | 复合门禁：`just verify` / `build-release` / `deps` / `image` |
 | `.github/targets.json` | 发布与 test-build 目标矩阵：Linux x86_64/arm64、macOS arm64/x86_64、Windows x86_64 |
 | `.github/workflows/ci.yml` | CI：分类；diff 密钥扫描；共享 Rust 门禁；macOS/Windows 测试；actionlint/shellcheck/check-docs 自测；常驻的 `full check chain` 门 |

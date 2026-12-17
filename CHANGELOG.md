@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Embedded bilingual control panel at `/`.** A single-screen console built
+  with Bun, Vite, React, TypeScript and Tailwind is compiled into the binary
+  and served by the gateway on the same origin. It signs in with the admin
+  password, forces a bootstrap password change, adds accounts by device-code
+  login or credential import (including pending-login recovery), manages
+  accounts and credit packages live, creates one-time-revealed API keys,
+  edits pool mode / welfare automation / advertised models, runs welfare by
+  hand, and provides a bottom **Activity & diagnostics** drawer with a
+  pauseable live log tail, runtime stats, model cooldowns, quota windows and
+  read-only deployment info. Chinese/English and system/light/dark themes are
+  built in, with a three-state theme control and system-follow; preferences
+  stay in browser storage. Logs are polled with `since=seq`; the SSE endpoint
+  remains for shells. The original yellow cat mark and favicon are adapted
+  from the official cat silhouette in the project's palette. The build runs
+  `bun run build` from `build.rs` and embeds `web/dist`; `web/dist` and
+  `node_modules` are never committed, and the compiled binary needs no
+  JavaScript runtime or static directory.
+- **Read-only welfare progress on `GET /admin/accounts`.** Each row now carries
+  `welfare: {day, done, attempts}` from the persisted Beijing-day progress
+  block, so the panel can show today's completed routines and retry backoffs
+  without exposing credentials.
+- **Frontend/Bun build wiring.** Bun is pinned in `.bun-version`; `just setup`,
+  the shared CI/release/test-build setup action and `just verify`/pre-commit
+  install it, run `bun install --frozen-lockfile` and gate on `just web-check`.
+
 ### Changed
 
 - **Welfare automation is now a Beijing-time due scheduler, not a fixed hour
@@ -41,7 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of silently reopening it. Existing pool/model routes persist through
   the same state, welfare can be toggled live, admin errors now use proper
   `400/404/429/500/502` statuses, and the pending-login list plus version in
-  `/health` are available. No frontend code is included.
+  `/health` are available. (The frontend that consumes this contract is the
+  embedded control panel listed above.)
 - **The exposed configuration is now only operator policy.** The operator-facing
   environment variables are `WB_HOST`, `WB_PORT`, `WB_ACCOUNTS_DIR`,
   `WB_API_KEYS`, `WB_ADMIN_KEYS`, `WB_CORS_ORIGINS`, `WB_MODELS`,

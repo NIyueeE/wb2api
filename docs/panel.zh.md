@@ -1,109 +1,117 @@
-# 控制面板契约
+# 控制面板
 
 > [English](panel.md) | 简体中文
 
-这一页是浏览器控制面板的后端契约，说明哪些已经准备好、哪些还需要讨论；本仓库
-目前不包含任何前端代码。
+网关自带一个嵌入浏览器的控制面板。它是挂在 `/` 的中英双语单屏控制台，使用
+Bun + Vite + React + TypeScript 与 Tailwind 构建并编译进二进制。空 `accounts/`
+目录启动 `wb2api serve` 就是首要配置路径：用首次启动打印的一次性口令登录、更换
+它、添加账户、创建 API Key 并修改面板托管偏好。部署配置仍由环境变量/可选的
+`config.json` 负责；界面是单页加浮层，不是多页仪表盘。
 
-计划是面板优先配置：`wb2api serve` 在没有任何配置文件和必需环境变量时也能启动，
-运维用首次启动打印的一次性口令登录，之后面板就是添加账号、创建 API Key、修改
-偏好的首要入口；环境变量/配置文件继续承担部署与引导层。
+## 无配置文件的首次启动
 
-## 不需要配置文件的首次启动
+1. 空 `accounts/` 目录启动 `wb2api serve`。它会创建 `accounts/auth.json`，并
+   打印一次一次性管理员口令。
+2. 打开 `http://<bind>/`（默认 `http://127.0.0.1:8788/`）。登录卡片用
+   `POST /admin/session` 换会话令牌；使用初始口令时会得到 `mustChange: true`。
+3. 强制改密界面用当前口令和新口令调用 `POST /admin/password`。服务端会撤销全部
+   会话；界面清除本地令牌并要求用新口令重新登录。
+4. 用设备码流程（`POST /admin/login`、轮询 `GET /admin/login/{state}`）添加
+   账户，或导入导出的凭证（`POST /admin/accounts`）。
+5. 在 API Key 卡片创建第一把密钥。完整密钥只展示一次，之后 API 就要求密钥。
+6. 服务设置卡片切换池模式、福利自动化和展示模型。不需要也不会写入
+   `config.json`。
 
-1. 在空的 `accounts/` 目录上启动 `wb2api serve`。它会创建 `accounts/auth.json`，
-   并只打印一次一次性管理口令。
-2. 用该口令调用 `POST /admin/session`，拿到会话令牌和 `mustChange: true`。
-3. 用当前口令和新口令调用 `POST /admin/password`，替换口令并作废全部会话；重新
-   登录。
-4. 用设备码流程添加账号（`POST /admin/login`，轮询 `GET /admin/login/{state}`），
-   或导入导出的凭证（`POST /admin/accounts`）。
-5. `POST /admin/api-keys` 创建第一把客户端 Key。完整密钥只展示一次；此后 API 就
-   要求带 Key。
-6. 用 `PATCH /admin/pool` 或 `PATCH /admin/settings` 选择池模式和福利自动化；
-   `GET /admin/models` 查看上游目录此刻提供的模型。
-
-这些步骤都不需要写入或准备 `config.json`。面板管理的状态保存在
-`accounts/panel/settings.json`（权限 `0600`，原子写入），在第一次面板改动时创建。
+面板托管状态保存在 `accounts/panel/settings.json`（权限 `0600`，原子写入），
+在第一次面板修改时创建。
 
 ## 配置归属
 
-| 类别 | 来源 | 例子 |
+| 类型 | 来源 | 示例 |
 |------|------|------|
-| 部署级 | 仅环境变量 / `config.json` | 监听地址、账号目录、管理密钥、CORS 来源、全局对话上限、上游测试接缝 |
-| 面板管理 | 面板状态；新部署由环境变量/`config.json` 做种子 | 对外模型列表、池模式、福利开关、托管 API Key |
-| 静态 API Key | 环境变量 / `config.json` | `WB_API_KEYS` / `api_keys`；与托管 Key 叠加，面板不显示完整值也不撤销 |
+| 部署 | 仅环境变量 / `config.json` | 绑定地址、账户目录、管理密钥、CORS 来源、全局并发上限、上游测试 seam |
+| 面板托管 | 面板状态，全新安装时由环境变量/`config.json` 播种 | 展示模型、池模式、福利开关、托管 API Key |
+| 静态 API Key | 环境变量 / `config.json` | `WB_API_KEYS` / `api_keys`；与托管密钥叠加，不在面板完整展示或撤销 |
 
-面板管理字段的生效顺序是：内置默认，然后 `config.json`，然后环境变量（启动种子），
-最后是面板保存的值。因此面板保存的值跨重启存活并盖过种子；部署级字段不会被面板
-写入。福利调度时间（00:05 重置保护点、23:30 截止、重试退避和 23:00–08:00 夜间
-窗口）是内部的北京时间策略，不是面板字段；面板只暴露 `welfareEnabled` 开关。
+面板托管字段的解析顺序是：内置默认值 → `config.json` → 环境变量（引导种子）→
+保存的面板状态。面板保存的值跨重启生效并压过种子。部署字段永不由面板写入。
+福利调度时间（00:05 重置保护、23:30 截止、重试退避和 23:00–08:00 夜间窗口）
+是内部北京时间策略，不是面板字段；面板只暴露 `welfareEnabled` 开关。
 
-账号目录下的状态布局：
+主题（`system` / `light` / `dark`）和语言（`zh` / `en`）是浏览器本地偏好，
+存在 `localStorage`，永不发送给网关或由网关保存。会话令牌只在内存 +
+`sessionStorage` 中，绝不放进 URL 或 Cookie。
+
+账户目录下的状态布局：
 
 | 路径 | 所有者 | 内容 |
 |------|--------|------|
-| `auth.json` | 网关 | 管理口令摘要 |
-| `<uid>.json` | 网关 / 导入 | 一个账号凭证 |
-| `panel/settings.json` | 网关 | 托管 API Key 和面板保存的偏好 |
-| `config.json` | 运维，可选 | 引导/部署偏好和静态 Key |
+| `auth.json` | 网关 | 管理员口令摘要 |
+| `<uid>.json` | 网关 / 导入 | 一个账户凭证，含内部 `welfare` 进度 |
+| `panel/settings.json` | 网关 | 托管 API Key 与保存的面板偏好 |
+| `config.json` | 运维，可选 | 引导/部署偏好与静态密钥 |
 
-备份账号目录时按整体备份；里面包含凭证、口令摘要、面板设置和托管 Key。
+请把整个账户目录作为备份单位；它包含凭证、口令摘要、面板设置和托管密钥。
 
 ## API Key
 
-- 面板创建的 Key 存在 `panel/settings.json`；完整值只在 `POST /admin/api-keys`
-  的应答里出现。
-- `GET /admin/api-keys` 返回掩码预览（`wb_abc…9f2c`）、id、名称、创建时间，以及
-  静态/托管数量和 `open` 标志。
-- 撤销走 `DELETE /admin/api-keys/{id}`。目前没有重命名或过期时间。
-- `WB_API_KEYS` / `config.json` 的静态 Key 叠加生效，面板不列出完整值，也不能
-  通过面板撤销。
-- 没有静态 Key，且面板从未接管 Key 管理时，API 是开放的，对应裸首启；一旦有托管
-  Key 或面板接管了 Key 管理，API 就要求 Key。撤销最后一个托管 Key 后 API 保持
-  关闭，不会重新开放。
+- 面板创建的密钥保存在 `panel/settings.json`；完整值只在 `POST /admin/api-keys`
+  的响应中返回一次，界面把它连同复制操作和接入信息展示一次。
+- `GET /admin/api-keys` 返回掩码预览（`wb_abc…9f2c`）、id、标签、创建时间，
+  以及静态/托管数量和 `open` 标志。
+- 撤销使用 `DELETE /admin/api-keys/{id}`。暂不支持改名或过期时间。
+- `WB_API_KEYS` / `config.json` 的静态密钥是叠加的，不在面板列出或撤销。
+- 没有静态密钥也没有面板托管密钥范围时 API 是开放的，与裸首启一致。只要存在
+  一个托管密钥，或面板接管过密钥管理，API 就要求密钥。撤销最后一把托管密钥会
+  让 API 保持关闭而不会重新开放；界面在确认前会说明这一点。
 - API 路由接受 `Authorization: Bearer`、`x-api-key`、`api-key` 和
-  `x-auth-token`。管理路由只读 `Authorization`，并且与 API Key 完全分开。
+  `x-auth-token`。管理路由只读 `Authorization`，与 API Key 分离。
 
 ## 认证
 
-- 管理路由接受口令会话令牌或静态 `WB_ADMIN_KEYS` 密钥；`WB_ADMIN_KEYS` 是部署
-  自动化配置，不能从面板管理。
+- 管理路由接受口令会话令牌或 `Authorization` 里的静态 `WB_ADMIN_KEYS`。
+  `WB_ADMIN_KEYS` 是部署自动化配置，不在面板编辑。
 - `POST /admin/session` 返回 `{token, expiresInSecs, mustChange}`。
-  `GET /admin/session` 为出示的会话令牌返回 `{valid, expiresInSecs, mustChange}`
-  （管理密钥不是会话；面板使用口令会话）。
-- 会话只在进程内，寿命 12 小时，最多同时 16 个。
-- `POST /admin/password` 即使带管理密钥也要当前口令，修改后作废全部会话。
-- 所有 `/admin/*` 应答都带 `Cache-Control: no-store`。不要把会话令牌放在 URL
-  或查询串里。
+  `GET /admin/session` 对已出示的会话令牌返回
+  `{valid, expiresInSecs, mustChange}`（管理密钥不是会话；面板用口令会话）。
+- 会话保存在进程内存，存活 12 小时，最多保留 16 个。
+- `POST /admin/password` 即使调用方持有管理密钥也要求当前口令，成功后撤销全部
+  会话。写盘失败时仍返回 `ok: true` 并带 `warning`；界面会在登录页突出该警告。
+- 每个 `/admin/*` 响应都带 `Cache-Control: no-store`。绝不要把会话令牌放进
+  URL 或查询串。
+- 面板把普通管理调用返回的 401 视为会话过期：清除令牌并带提示回到登录页。
+  `POST /admin/password` 的 401 是当前口令错误的字段错误，不清会话；
+  400/403/429/5xx 都保留会话。
 
 ## 约定
 
-- 管理错误是 JSON `{"error": "..."}`，并带匹配的 HTTP 状态：输入非法 `400`；缺少
-  或错误凭证 `401`；未知账号/Key/资源 `404`；风控暂停或登录预算 `429` 加
-  `Retry-After`；持久化失败 `500`；上游登录失败 `502`。单账号刷新和积分扫描等
-  命令本身成功但内部失败时，可以是 `200` 带 `ok: false` 字段。
-- JSON 请求体上限是固定的 16 MiB，且必须是合法 JSON；畸形或超大请求体使用和公共
-  API 相同的按家族错误形状（管理侧是 `{"error": ...}`）。
-- 列表接口用 `data` 放行，需要时带计数（`count`、`managed`、`static`）。
-  `GET /admin/models-config` 另外带 `advertising`、`shown`、`total`。
-- 除字段名以 `Iso` 结尾外，时间戳是 Unix 秒；登录的 `ageSecs` 是已存在秒数。
+- 管理错误是 JSON `{"error": "..."}`，HTTP 状态匹配：`400` 输入非法、`401`
+  缺少/错误凭证、`404` 未知账户/密钥/路径资源、`429` 限制保持或登录预算并带
+  `Retry-After`、`500` 持久化失败、`502` 上游登录失败。逐账户刷新与积分扫描的
+  结果可能是 `200` 加 `ok: false` 字段，因为命令本身成功。
+- JSON 请求体上限固定 16 MiB，且必须是合法 JSON；畸形或超限的请求体与公开 API
+  一样按路由家族返回错误（管理路由的词汇是 `{"error": ...}`）。
+- 列表端点用 `data` 放行，并在有用处带计数（`count`、`managed`、`static`）。
+  `GET /admin/models-config` 另有 `advertising`、`shown`、`total`。
+- 除字段名以 `Iso` 结尾外，时间戳是 Unix 秒；登录 `ageSecs` 是年龄。界面显示
+  时间统一按北京时间（UTC+8）渲染，与调度器和日志一致。
+- 面板保留后端 `error` 原文用于排查，并在外层套本地化说明。它不缓存管理响应。
 
-## 端点总表
+## 端点地图
 
 ### 会话与配置
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| `POST` | `/admin/session` | 用管理口令换会话令牌 |
-| `GET` | `/admin/session` | 检查会话令牌和 `mustChange` |
-| `DELETE` | `/admin/session` | 作废当前会话 |
-| `POST` | `/admin/password` | 修改口令并作废已有会话 |
-| `GET` | `/admin/config` | 已解析部署设置、版本、Key 数量和 open 标志 |
-| `GET` | `/admin/settings` | 当前生效的面板管理偏好 |
-| `PATCH` | `/admin/settings` | 保存 models / pool mode / welfare 开关 |
+| `POST` | `/admin/session` | 用管理员口令换会话令牌 |
+| `GET` | `/admin/session` | 检查已出示会话令牌与 `mustChange` |
+| `DELETE` | `/admin/session` | 撤销已出示会话 |
+| `POST` | `/admin/password` | 更换口令并撤销已有会话 |
+| `GET` | `/admin/config` | 已解析的部署设置、版本、密钥计数与开放标志 |
+| `GET` | `/admin/settings` | 当前生效的面板偏好 |
+| `PATCH` | `/admin/settings` | 保存展示模型 / 池模式 / 福利开关 |
 
-`GET /admin/config` 返回面向运维的契约，而不是内部常量：
+`GET /admin/config` 返回运维契约而非内部常量：
 
 ```json
 {
@@ -120,105 +128,156 @@
 }
 ```
 
-`GET /admin/settings` 和成功的 `PATCH` 返回同一形状；`PATCH` 接受 `models`、
-`poolMode`、`welfareEnabled` 的任意子集，先校验再保存。切换池模式会清空对话绑定。
+`GET /admin/settings` 和成功的 `PATCH` 返回 `{models, poolMode,
+welfareEnabled}`。`PATCH` 接受这些字段的任意非空子集，保存前校验。修改池模式会
+清空会话绑定。
 
 ### API Key
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| `GET` | `/admin/api-keys` | 掩码托管 Key、静态数量和 `open` |
-| `POST` | `/admin/api-keys` | 创建 Key（`{"name": "laptop"}` 可选）；完整 key 只返回一次，`201` |
-| `DELETE` | `/admin/api-keys/{id}` | 撤销托管 Key |
+| `GET` | `/admin/api-keys` | 掩码托管密钥、静态数量与 `open` |
+| `POST` | `/admin/api-keys` | 创建密钥（`{"name": "laptop"}` 可选）；完整密钥只返回一次，`201` |
+| `DELETE` | `/admin/api-keys/{id}` | 撤销一把托管密钥 |
 
-### 账号与登录
+### 账户与登录
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| `GET` | `/admin/accounts` | 完整账号池及其状态、积分和开关 |
-| `POST` | `/admin/accounts` | 导入导出凭证；`201` |
+| `GET` | `/admin/accounts` | 完整账号池：实时状态、积分、开关与福利进度 |
+| `POST` | `/admin/accounts` | 导入导出的凭证；`201` |
 | `PATCH` | `/admin/accounts/{uid}` | `enabled`、`tasksEnabled`、`priority` |
 | `DELETE` | `/admin/accounts/{uid}` | 退役并删除凭证；`204` |
-| `POST` | `/admin/accounts/{uid}/refresh` | 轮换一个账号的令牌 |
-| `POST` | `/admin/accounts/refresh` | 轮换所有需要刷新的账号 |
-| `GET` | `/admin/login` | 重新加载的面板找回待处理设备码登录 |
+| `POST` | `/admin/accounts/{uid}/refresh` | 轮换一个账户的令牌 |
+| `POST` | `/admin/accounts/refresh` | 轮换所有需要刷新的账户 |
+| `GET` | `/admin/login` | 供重载面板恢复的待完成设备码登录 |
 | `POST` | `/admin/login` | 发起设备码登录 |
-| `GET` | `/admin/login/{state}` | 轮询一个登录（`pending`、`completed`、`expired`、`failed`） |
-| `DELETE` | `/admin/login/{state}` | 取消登录 |
-| `POST` | `/admin/welfare` | 立即跑一轮福利或指定例程；返回 `completed`、`deferred`、`failed` |
+| `GET` | `/admin/login/{state}` | 轮询一次登录（`pending`、`completed`、`expired`、`failed`） |
+| `DELETE` | `/admin/login/{state}` | 取消一次登录 |
+| `POST` | `/admin/welfare` | 立即运行一轮或选定例程；报告 `completed`、`deferred`、`failed` |
 
-`GET /admin/login` 列出 `{state, authUrl, realm, platform, ageSecs}`。登录 state
-有效十分钟，且只在内存中。
+`GET /admin/accounts` 每行带一份由内部逐账户进度派生的只读福利摘要（始终存在；
+从未运行过福利时为空）：
+
+```json
+"welfare": {
+  "day": "2026-12-17",
+  "done": ["checkin", "activity"],
+  "attempts": {
+    "growth": {"lastAt": 1766000000, "failures": 1, "nextAt": 1766000600}
+  }
+}
+```
+
+`day` 是该份持久化进度所属的北京日期。界面把不同日期视为“今日尚未开始”，绝不
+把旧的 `done` 当作今日进度。`attempts` 是重试退避；`nextAt` 是 Unix 时刻。登录
+状态只存在内存中，有效期十分钟；凭证只在登录完成后写入。摘要绝不包含凭证或令牌。
 
 ### 池、模型与积分
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| `GET` | `/admin/pool` | 模式、生效顺序、绑定与风控暂停 |
-| `PATCH` | `/admin/pool` | 设模式、`clearAffinity`、`clearRestrictionHold` |
-| `GET` | `/admin/models` | 最新上游目录、来源和倍率 |
-| `GET` | `/admin/models-config` | 对外模型列表和目录预览 |
-| `POST` | `/admin/models-config` | 替换对外模型列表 |
-| `DELETE` | `/admin/models-config` | 恢复显示全部 |
-| `GET` | `/admin/credits` | 池子的积分汇总快照 |
-| `POST` | `/admin/credits` | 刷新快照；已有扫描在跑时 `busy: true` |
-| `GET` | `/admin/credits/{uid}` | 一个账号的资源包；`?refresh=1` 先抓取 |
+| `GET` | `/admin/pool` | 模式、有效账户顺序、绑定与限制保持 |
+| `PATCH` | `/admin/pool` | 设置模式、`clearAffinity`、`clearRestrictionHold` |
+| `GET` | `/admin/models` | 新鲜上游模型目录及来源与倍率 |
+| `GET` | `/admin/models-config` | 展示模型列表与目录预览 |
+| `POST` | `/admin/models-config` | 替换展示模型列表 |
+| `DELETE` | `/admin/models-config` | 重新展示全部模型 |
+| `GET` | `/admin/credits` | 账号池的聚合快照 |
+| `POST` | `/admin/credits` | 刷新快照；已在刷新时带 `busy: true` |
+| `GET` | `/admin/credits/{uid}` | 单个账户的资源包；`?refresh=1` 先抓取 |
 
-### 可观测与诊断
+模型语义：空列表表示“展示全部”；保存非空列表就固定展示集合。面板的模型对话框
+禁止提交空选区，并提供显式的“全部展示”操作（`DELETE`）。已选但不在当前目录里
+的 ID 会保留并提示。隐藏模型只是展示过滤器，不会禁用对该 id 的调用。
+
+### 可观测性与诊断
 
 | 方法 | 路径 | 用途 |
 |------|------|------|
-| `GET` | `/admin/stats` | 自启动计数器、在飞 gauge 和路由耗时 |
+| `GET` | `/admin/stats` | 自启动以来的计数、进行中仪表与按路由耗时 |
 | `GET` | `/admin/logs?since=&limit=` | 尚未看过的日志行，有界环 |
-| `GET` | `/admin/logs/stream` | SSE 实时日志尾流 |
-| `GET` | `/admin/throttles` | 在生的按账号/模型冷却 |
+| `GET` | `/admin/logs/stream` | SSE 实时日志尾（留给 shell；面板用轮询） |
+| `GET` | `/admin/throttles` | 实时的逐账户/逐模型冷却 |
 | `DELETE` | `/admin/throttles` | 解除全部冷却 |
-| `GET` | `/admin/quotas` | 上游回报的配额窗口 |
+| `GET` | `/admin/quotas` | 上游报告的配额窗口 |
 
-### 面板用到的公共路由
+`GET /admin/logs` 返回 `{seq, lines}`；`since` 排他，`limit` 受 500 行环限制。
+面板从控制台加载起按 `since=seq` 轮询，诊断抽屉打开时更频繁；日志尾暂停或标签
+页隐藏时停止。SSE 端点仍留给 shell（`curl -N`）。日志仅存在于进程内且有界；
+没有历史、下载或服务端搜索。
 
-`GET /health`（返回 `{status, version}`）、`GET /v1/models`、聊天与
-Messages/Responses 路由，以及 `GET /v1/balance-summary`（用 API Key 而不是管理
-凭证）。公共模型列表是显示筛选，不是访问控制；把模型藏起来不会禁用按其 id 的请求。
+## 控制面板行为
 
-## 建议的面板形态（供讨论）
+界面是挂在 `/` 的单页，没有客户端路由或侧栏。它由顶栏（品牌、版本、API 状态、
+语言与主题控件、修改密码/退出菜单）、两栏主体（左账户；右 API Key 与服务设置）、
+底部状态条（进行中、失败、冷却、最新日志行、诊断按钮）与浮层组成。浮层组件是
+可访问的模态框（`role="dialog"`、焦点陷阱、Esc/遮罩规则、焦点归还）；诊断视图是
+底部抽屉。
 
-这不是承诺，只是按现有 API 最自然的页面集合：
+- **登录与口令**：首次启动提示、口令错误映射、429 等待、初始口令的强制改密、
+  顶栏菜单里的后续改密、退出登录，以及会话过期回登录页。改密表单在调用服务端前
+  校验长度（≥12）、确认一致和新旧不同；服务端仍是权威。
+- **账户**：空态提供设备码登录/导入入口；待完成登录以便条显示（继续/取消），由
+  `GET /admin/login` 恢复；行内显示状态、福利摘要、积分、启用/任务开关、刷新与
+  溢出菜单。展开行显示 UID（可复制）、区域/客户端/来源、令牌到期、最近签到/活跃、
+  优先级编辑、最近错误、六例程福利明细与额度包（按需加载；单账户资源包支持显式
+  刷新）。删除账户需要确认。
+- **添加账户**：同一对话框含设备码和导入两块。设备登录显式开始，展示授权链接的
+  打开/复制控件，每 1.5 秒轮询，支持取消/重新开始并报告过期/失败。导入支持粘贴
+  JSON 或选择 `.json` 文件；凭证只发给网关，并在表单中清空。
+- **手动福利**：对话框可选择六个例程的任意子集及是否领取奖励；目标可以是单个
+  账户，也可以是所有启用且开启任务的中国区账户。结果按账户列出完成/延后/失败
+  例程、获得积分和错误；429 限制保持会被解释。请求运行期间锁定，避免重复提交。
+- **API Key**：可带可选标签创建；完整密钥只展示一次，含复制、Base URL 与 curl
+  示例，且对话框不能被 Esc/遮罩关闭。开放 API 时显示警告；静态密钥说明为仅计数。
+  撤销需要确认，并在撤销最后一把托管密钥且无静态密钥时警告（API 保持关闭）。
+- **服务设置**：池模式分段控件（附清空绑定说明）、福利自动化开关与模型管理。
+  模型管理加载新鲜目录和当前列表，支持搜索、保留陈旧选择，并保存显式列表或
+  “全部展示”。
+- **活动与诊断**：日志尾的暂停/继续、级别过滤与文本过滤、滚动到底部时自动跟随，
+  环跳过日志时给出溢出提示。右侧显示运行统计（注明包含面板自身轮询）、模型冷却
+  及就地“解除全部”确认、配额窗口与只读部署信息。
+- **主题与语言**：主题是 `localStorage` 保存的三态“跟随系统/浅色/深色”；系统
+  `prefers-color-scheme` 变化实时生效。阻塞式 `theme-init.js` 在首次绘制前设置
+  初始主题和 `<html lang>`。语言为中文/英文，默认跟随浏览器；日期用 `Intl`
+  固定 Asia/Shanghai。标志是原创的圆角方形黄猫，猫形轮廓取自官方猫形基准并改造。
 
-1. **首次启动 / 登录**——口令页；`mustChange` 时进入改密页；刷新后恢复待处理登录。
-2. **总览**——账号就绪度、`open`/Key 状态、池模式、余额快照、计数器与最近日志。
-3. **账号**——设备码登录（展示 `authUrl` 并轮询）、导入、启停/任务/优先级开关、
-   单账号刷新、删除确认、积分明细、手动福利。
-4. **API Key**——带名称创建、一次性展示完整 Key 并提供复制、掩码列表、确认后撤销；
-   `open` 为 true 或将要撤销最后一把 Key 时给出警告。
-5. **设置**——对外模型选择器、池模式（注明切换会清空绑定）、福利开关；没有锁定
-   项：面板保存值盖过环境种子。
-6. **模型**——目录来源、免费/计费数量和倍率。
-7. **日志 / 诊断**——日志尾流（`since` 轮询或 SSE）、可解除的冷却、配额窗口、计数器。
+## 嵌入托管与静态资源
 
-客户端注意：会话令牌放在内存或 `sessionStorage`，不要放 URL；发送
-`Authorization: Bearer`；日志轮询用 `since=seq`；登录 state 每 1–2 秒轮询一次，
-在 `completed`/`expired`/`failed` 时停止；管理调用 `401` 视为重新登录，但不要因为
-`403`/`400` 自动清令牌；不要缓存 `/admin/*` 应答。
+`web/` 由 `bun run build` 构建（严格类型检查，然后 Vite）。`build.rs` 监听前端
+源码，在缺 Bun 或缺 `web/node_modules` 时给出可操作失败信息，运行构建，Rust crate
+用 `include_dir!` 嵌入 `web/dist`。`web/dist` 和 `node_modules` 不提交。因此
+`cargo build`、`cargo test`、`cargo clippy` 与 release/image recipe 在构建期都需要
+Bun 和前端依赖；产出的二进制运行时都不需要。
 
-## 下次讨论的开放问题
+嵌入路由合并在 API 的 stats、CORS 和 auth 层之外：
 
-1. **部署形态**：由网关直接托管构建后的面板（同源、免 CORS、目前还没有静态路由），
-   还是单独部署并把 `WB_CORS_ORIGINS` 继续当部署配置？建议同源。
-2. **开放 API 的开关**：当前规则是撤销最后一个托管 Key 后 API 保持关闭。是否要让
-   面板提供明确的“回环无需 Key”开关，还是保持“只有从未配置 Key 时才开放”？
-3. **管理自动化密钥**：`WB_ADMIN_KEYS` 继续只从环境变量读，还是允许面板创建/撤销
-   带名字的管理自动化 Key？
-4. **更多面板字段**：`maxConcurrentChat` 和 CORS 来源是否也要进面板（热生效或重启
-   生效）？当前建议继续只做部署配置。
-5. **Key 生命周期**：托管 Key 是否需要重命名、过期、权限范围或最后使用时间？
-   当前只有名称、id、预览、创建时间和撤销。
-6. **口令找回**：忘记管理口令目前仍要靠文件系统（删掉 `accounts/auth.json` 重启会
-   生成新口令）。面板要不要提供恢复码，或者只要求手工备份？
-7. **静态 Key 可见性**：静态 Key 目前只显示数量。是否需要提供掩码视图，还是数量
-   就够了？
+- `GET /` 提供 `index.html`，`Cache-Control: no-cache`。
+- `GET /theme-init.js` 提供首次绘制前的引导脚本，`no-cache`。
+- `GET /assets/*` 提供带内容哈希的 Vite 产物，
+  `Cache-Control: public, max-age=31536000, immutable`。
+- 未知路径返回 404；没有 SPA fallback，也没有 `/panel/` 路由。
 
-## 本次准备之外
+静态响应增加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，
+HTML 还带仅 self 的 CSP：`default-src 'self'; script-src 'self'; style-src 'self'
+'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self';
+base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'`。
+没有外部字体、脚本、分析或资源。面板同源，所以不需要为它配置 CORS；
+`WB_CORS_ORIGINS` 仍保留给其他浏览器客户端。
 
-没有前端代码，没有静态资源路由，没有聚合 dashboard 端点，没有管理 Key 管理，也
-没有 Key 过期/权限范围。这些放在上面的讨论之后。
+开发时，在 `wb2api serve`（默认 `127.0.0.1:8788`）旁运行 `just web-dev`
+（Vite 在 `127.0.0.1:5173`）；Vite 把 `/admin`、`/v1`、`/models`、`/chat`、
+`/messages`、`/responses` 与 `/health` 代理到 `WB_DEV_PROXY`（默认
+`http://127.0.0.1:8788`）。生产同源路径就是网关本身。`just web-check` 运行
+`tsc --noEmit` 与 `bun test`；纯逻辑测试覆盖 API 错误/会话语义、消息键一致性、
+北京时间格式化和福利进度；浏览器检查为人工执行。
+
+## v1 不包含
+
+- 不做开放 API 开关：现有规则（只有没有静态和托管密钥范围时才开放；撤销最后一
+  把托管密钥后 API 保持关闭）不变。
+- 面板不做管理密钥管理、密钥改名/过期/范围、静态密钥展示、CORS/全局并发上限
+  编辑或口令找回；这些仍是部署配置或文件系统恢复。
+- 不做服务端主题/语言偏好、多页面路由、日志持久化、导出或服务端搜索。
+- 前端除纯逻辑的 `bun test` 外不引入测试框架；v1 没有 Playwright 套件。

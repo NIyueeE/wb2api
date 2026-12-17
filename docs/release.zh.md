@@ -22,6 +22,12 @@ release。
 macOS arm64 与 x86_64、Windows x86_64。二进制名来自 `Cargo.toml`;release
 与 test-build 工作流都从那里读取。
 
+浏览器控制面板会构建进每个发布二进制。共享的 `rust-setup` action 安装
+`.bun-version` 固定版本的 Bun、执行 `bun install --frozen-lockfile`,并让
+`build.rs` 在编译 Rust 目标前运行 `bun run build`。`web/dist` 不提交;发布
+归档和 scratch GHCR 镜像仍只含一个二进制,运行时不依赖 Bun、Node 或静态目录。
+Bun 只是构建期前置条件。
+
 ## 标签审查
 
 `githooks/pre-tag` 是对发布状态的短审查。它在 `just tag` 创建本地标签之前

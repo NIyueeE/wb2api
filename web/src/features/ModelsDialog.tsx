@@ -1,0 +1,325 @@
+import {
+  AlertCircle,
+  Check,
+  ListChecks,
+  Search,
+  Star,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+
+import type { ModelsConfig, ModelsResponse } from "../api/types";
+import { Dialog } from "../components/Dialog";
+import { Button, Chip, Spinner } from "../components/ui";
+import { useI18n } from "../i18n";
+import { errorMessage } from "../lib/errors";
+
+export interface ModelsDialogProps {
+  open: boolean;
+  onClose: () => void;
+  onLoad: () => Promise<{ config: ModelsConfig; models: ModelsResponse }>;
+  onSave: (models: string[] | null) => Promise<void>;
+}
+
+export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProps) {
+  const { t } = useI18n();
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [config, setConfig] = useState<ModelsConfig | null>(null);
+  const [catalogue, setCatalogue] = useState<ModelsResponse | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [validation, setValidation] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setLoadError(null);
+    setSaveError(null);
+    setValidation(null);
+    try {
+      const result = await onLoad();
+      setConfig(result.config);
+      setCatalogue(result.models);
+      const ids = result.models.models.map((entry) => entry.id);
+      if (
+        result.config.advertising === "all" ||
+        result.config.models.length === 0
+      ) {
+        setSelected(new Set(ids));
+      } else {
+        setSelected(new Set(result.config.models));
+      }
+    } catch (error) {
+      setLoadError(errorMessage(error));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    setQuery("");
+    setConfig(null);
+    setCatalogue(null);
+    setSelected(new Set());
+    setLoading(false);
+    setLoadError(null);
+    setSaving(false);
+    setSaveError(null);
+    setValidation(null);
+    void load();
+    // `load` closes over the callback; the dialog is only opened deliberately.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const entries = catalogue?.models ?? [];
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) {
+      return entries;
+    }
+    return entries.filter(
+      (entry) =>
+        entry.id.toLowerCase().includes(needle) ||
+        (entry.name ?? "").toLowerCase().includes(needle) ||
+        (entry.description ?? "").toLowerCase().includes(needle),
+    );
+  }, [entries, query]);
+
+  const catalogueIds = useMemo(() => new Set(entries.map((entry) => entry.id)), [entries]);
+  const staleIds = useMemo(
+    () => [...selected].filter((id) => !catalogueIds.has(id)),
+    [selected, catalogueIds],
+  );
+  const allSelected =
+    entries.length > 0 && selected.size === entries.length && staleIds.length === 0;
+
+  const toggle = (id: string) => {
+    setValidation(null);
+    setSaveError(null);
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleShowAll = async () => {
+    if (saving) {
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    setValidation(null);
+    try {
+      await onSave(null);
+      onClose();
+    } catch (error) {
+      setSaveError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (saving) {
+      return;
+    }
+    if (selected.size === 0) {
+      setValidation(t("models.emptySelection"));
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    setValidation(null);
+    try {
+      if (allSelected) {
+        await onSave(null);
+      } else {
+        await onSave([...selected]);
+      }
+      onClose();
+    } catch (error) {
+      setSaveError(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const close = () => {
+    if (!saving) {
+      onClose();
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={close}
+      dismissible={!saving}
+      labelledBy="models-dialog-title"
+      className="dialog-wide"
+    >
+      <div className="dialog-body models-dialog">
+        <div className="dialog-head">
+          <div>
+            <h2 id="models-dialog-title">{t("models.title")}</h2>
+            <p className="dialog-note">{t("models.subtitle")}</p>
+          </div>
+          <Button size="sm" variant="secondary" disabled={saving} onClick={close}>
+            {t("common.close")}
+          </Button>
+        </div>
+
+        {loading ? (
+          <div className="dialog-loading">
+            <Spinner />
+            <span>{t("common.loading")}</span>
+          </div>
+        ) : loadError ? (
+          <div className="inline-error" role="alert">
+            <AlertCircle size={14} aria-hidden="true" />
+            <div className="inline-error-body">
+              <span>{t("models.loadFailed")}</span>
+              <code>{loadError}</code>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => void load()}>
+              {t("models.retry")}
+            </Button>
+          </div>
+        ) : (
+          <>
+            <div className="models-toolbar">
+              <label className="search-field">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  value={query}
+                  placeholder={t("models.search")}
+                  aria-label={t("models.search")}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </label>
+              <span className="models-count">
+                {config
+                  ? t("models.selected", {
+                      selected: selected.size,
+                      total: config.total,
+                    })
+                  : null}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={saving || entries.length === 0}
+                onClick={() => void handleShowAll()}
+              >
+                <ListChecks size={13} aria-hidden="true" />
+                {t("models.all")}
+              </Button>
+            </div>
+
+            {catalogue && allSelected ? (
+              <p className="section-note">{t("models.listAllHint")}</p>
+            ) : null}
+            {staleIds.length > 0 ? (
+              <p className="section-note">
+                {t("models.stale", { count: staleIds.length })}
+              </p>
+            ) : null}
+
+            {entries.length === 0 ? (
+              <p className="dialog-empty">{t("models.noCatalogue")}</p>
+            ) : visible.length === 0 ? (
+              <p className="dialog-empty">{t("models.empty")}</p>
+            ) : (
+              <div className="model-list" role="group" aria-label={t("models.title")}>
+                {visible.map((entry) => {
+                  const checked = selected.has(entry.id);
+                  const free = entry.isFree === true;
+                  const priced =
+                    entry.creditMultiplier !== null &&
+                    entry.creditMultiplier !== undefined
+                      ? true
+                      : entry.credits !== undefined;
+                  const rate = entry.credits ?? null;
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      className={`model-row${checked ? " is-selected" : ""}`}
+                      onClick={() => toggle(entry.id)}
+                    >
+                      <span className={`model-check${checked ? " is-on" : ""}`} aria-hidden="true">
+                        {checked ? <Check size={12} /> : null}
+                      </span>
+                      <span className="model-text">
+                        <span className="model-name">
+                          {entry.name || entry.id}
+                          {entry.name && entry.name !== entry.id ? (
+                            <span className="model-id mono">{entry.id}</span>
+                          ) : null}
+                        </span>
+                        {entry.description ? (
+                          <span className="model-desc">{entry.description}</span>
+                        ) : null}
+                      </span>
+                      <span className="model-rate">
+                        {free ? (
+                          <Chip tone="green" icon={<Star size={10} />}>
+                            {t("models.free")}
+                          </Chip>
+                        ) : priced ? (
+                          <>
+                            <Chip tone="neutral">{t("models.paid")}</Chip>
+                            {rate ? <span className="rate-text">{rate}</span> : null}
+                          </>
+                        ) : (
+                          <Chip tone="neutral">{t("models.unpriced")}</Chip>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {validation ? (
+              <div className="form-error" role="alert">
+                <AlertCircle size={14} aria-hidden="true" />
+                <span>{validation}</span>
+              </div>
+            ) : null}
+            {saveError ? (
+              <div className="form-error" role="alert">
+                <AlertCircle size={14} aria-hidden="true" />
+                <span>{saveError}</span>
+              </div>
+            ) : null}
+
+            <div className="dialog-actions">
+              <Button variant="secondary" disabled={saving} onClick={close}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                disabled={saving || selected.size === 0 || entries.length === 0}
+                onClick={() => void handleSave()}
+              >
+                {saving ? t("models.saving") : t("models.save")}
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    </Dialog>
+  );
+}

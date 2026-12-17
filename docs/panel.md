@@ -1,37 +1,36 @@
-# Control panel contract
+# Control panel
 
 > English | [简体中文](panel.zh.md)
 
-This page is the backend contract for the browser control panel. It describes
-what is already prepared and what still needs a decision; no frontend code is
-part of this repository yet.
-
-The plan is panel-first configuration: `wb2api serve` starts with no
-configuration file and no required environment variables, the operator logs in
-with the one-time password printed on first start, and the panel becomes the
-primary place to add accounts, create API keys and change preferences. The
-environment/config remains a deployment and bootstrap layer.
+The gateway ships an embedded browser control panel. It is a bilingual,
+single-screen console served from `/`, built with Bun + Vite + React + TypeScript
+and Tailwind, and compiled into the binary. `wb2api serve` with an empty
+`accounts/` directory is the primary configuration path: sign in with the
+one-time password printed on first start, replace it, add accounts, create API
+keys and change the panel-managed preferences. Deployment configuration remains
+environment / optional `config.json`; the UI is one page with overlays, not a
+multi-page dashboard.
 
 ## First run without a configuration file
 
 1. Start `wb2api serve` with an empty `accounts/` directory. It creates
    `accounts/auth.json` and prints a one-time admin password once.
-2. `POST /admin/session` with that password returns a session token and
-   `mustChange: true`.
-3. `POST /admin/password` with the current and a new password replaces the
-   password and revokes all sessions; sign in again.
-4. Add an account with the device-code flow (`POST /admin/login`, poll
+2. Open `http://<bind>/` (default `http://127.0.0.1:8788/`). The sign-in card
+   exchanges the password with `POST /admin/session` and returns a session token
+   and `mustChange: true` on a bootstrap password.
+3. The forced-change screen calls `POST /admin/password` with the current and a
+   new password. The server revokes every session; the UI clears its token and
+   asks for a fresh sign-in with the new password.
+4. Add an account through the device-code flow (`POST /admin/login`, poll
    `GET /admin/login/{state}`) or import an exported credential
    (`POST /admin/accounts`).
-5. `POST /admin/api-keys` mints the first client key. The complete key is shown
-   once; after that the API requires a key.
-6. `PATCH /admin/pool` or `PATCH /admin/settings` chooses the pool mode and
-   welfare automation; `GET /admin/models` shows what the upstream catalogue
-   currently offers.
+5. Create the first API key in the API-keys card. The complete key is shown once;
+   after that the API requires a key.
+6. The Service settings card switches the pool mode, welfare automation and
+   advertised models. No `config.json` is written or required.
 
-No `config.json` is written or required for any of those steps. Panel-managed
-state lives in `accounts/panel/settings.json` (mode `0600`, written atomically)
-and is created on the first panel change.
+Panel-managed state lives in `accounts/panel/settings.json` (mode `0600`, written
+atomically) and is created on the first panel change.
 
 ## Configuration ownership
 
@@ -43,18 +42,22 @@ and is created on the first panel change.
 
 For the panel-managed fields the resolution order is: built-in default, then
 `config.json`, then environment (the bootstrap seed), then saved panel state.
-A value saved by the panel therefore survives a restart and wins over the seed.
-Deployment fields are never written by the panel. Welfare schedule times (the
-00:05 reset guard, 23:30 cutoff, retry backoff and the 23:00–08:00 night window)
-are internal Beijing-time policy, not panel fields; the panel only exposes the
+A value saved by the panel survives a restart and wins over the seed. Deployment
+fields are never written by the panel. Welfare schedule times (the 00:05 reset
+guard, 23:30 cutoff, retry backoff and the 23:00–08:00 night window) are internal
+Beijing-time policy, not panel fields; the panel only exposes the
 `welfareEnabled` switch.
+
+Theme (`system` / `light` / `dark`) and language (`zh` / `en`) are browser-local
+preferences in `localStorage`; they are never sent to or stored by the gateway.
+The session token is memory + `sessionStorage`, never a URL or cookie.
 
 State layout under the accounts directory:
 
 | Path | Owner | Contents |
 |------|-------|----------|
 | `auth.json` | gateway | admin password digest |
-| `<uid>.json` | gateway / import | one account credential |
+| `<uid>.json` | gateway / import | one account credential, including internal `welfare` progress |
 | `panel/settings.json` | gateway | managed API keys and saved panel preferences |
 | `config.json` | operator, optional | bootstrap/deployment preferences and static keys |
 
@@ -64,7 +67,8 @@ password digest, panel settings and managed keys.
 ## API keys
 
 - A key created through the panel is stored in `panel/settings.json`; its
-  complete value is returned only by `POST /admin/api-keys`.
+  complete value is returned only by `POST /admin/api-keys` and the UI shows it
+  once with copy actions and connection info.
 - `GET /admin/api-keys` returns masked previews (`wb_abc…9f2c`), id, label,
   creation time, and the static/managed counts and `open` flag.
 - Revocation is `DELETE /admin/api-keys/{id}`. There is no rename or expiry yet.
@@ -73,7 +77,7 @@ password digest, panel settings and managed keys.
 - With no static key and no panel-managed key scope the API is open, matching a
   bare first start. Once a managed key exists, or the panel has taken over key
   management, the API requires a key. Revoking the last managed key leaves the
-  API closed rather than reopening it.
+  API closed rather than reopening it; the UI says so before confirming.
 - API routes accept `Authorization: Bearer`, `x-api-key`, `api-key` and
   `x-auth-token`. Admin routes only read `Authorization` and remain separate
   from API keys.
@@ -89,9 +93,14 @@ password digest, panel settings and managed keys.
   password session).
 - Sessions are process-local, live 12 hours, and at most 16 are kept.
 - `POST /admin/password` requires the current password even with an admin key,
-  then revokes every session.
+  then revokes every session. A failed disk write still returns `ok: true` with a
+  `warning`; the UI surfaces that warning on the sign-in screen.
 - Every `/admin/*` response carries `Cache-Control: no-store`. Never put a
   session token in a URL or query string.
+- The panel treats a 401 from an ordinary admin call as an expired session: it
+  clears the token and returns to sign-in with a notice. A 401 from
+  `POST /admin/password` is a wrong-current-password field error and does not
+  clear the session; 400/403/429/5xx keep the session.
 
 ## Conventions
 
@@ -108,7 +117,10 @@ password digest, panel settings and managed keys.
   `managed`, `static`). `GET /admin/models-config` additionally carries
   `advertising`, `shown` and `total`.
 - Timestamps are Unix seconds unless the field name ends in `Iso`; login
-  `ageSecs` is an age.
+  `ageSecs` is an age. Display times are rendered in Beijing time (UTC+8), like
+  the scheduler and logs.
+- The panel keeps raw backend `error` text for troubleshooting and wraps it in
+  localized copy. It does not cache admin responses.
 
 ## Endpoint map
 
@@ -141,9 +153,9 @@ password digest, panel settings and managed keys.
 }
 ```
 
-`GET /admin/settings` and a successful `PATCH` return the same shape; `PATCH`
-accepts any subset of `models`, `poolMode` and `welfareEnabled` and validates
-before saving. A pool-mode change clears conversation bindings.
+`GET /admin/settings` and a successful `PATCH` return `{models, poolMode,
+welfareEnabled}`. `PATCH` accepts any non-empty subset of those fields and
+validates before saving. A pool-mode change clears conversation bindings.
 
 ### API keys
 
@@ -157,7 +169,7 @@ before saving. A pool-mode change clears conversation bindings.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/admin/accounts` | full pool with live state, credits and switches |
+| `GET` | `/admin/accounts` | full pool with live state, credits, switches and welfare progress |
 | `POST` | `/admin/accounts` | import an exported credential; `201` |
 | `PATCH` | `/admin/accounts/{uid}` | `enabled`, `tasksEnabled`, `priority` |
 | `DELETE` | `/admin/accounts/{uid}` | retire and delete the credential; `204` |
@@ -169,8 +181,26 @@ before saving. A pool-mode change clears conversation bindings.
 | `DELETE` | `/admin/login/{state}` | cancel one login |
 | `POST` | `/admin/welfare` | run a welfare cycle or selected routines now; reports `completed`, `deferred` and `failed` |
 
-`GET /admin/login` lists `{state, authUrl, realm, platform, ageSecs}`. A login
-state is valid for ten minutes and is held in memory only.
+`GET /admin/accounts` rows carry a read-only welfare summary derived from the
+internal per-account progress (always present, empty when the account has never
+run welfare):
+
+```json
+"welfare": {
+  "day": "2026-12-17",
+  "done": ["checkin", "activity"],
+  "attempts": {
+    "growth": {"lastAt": 1766000000, "failures": 1, "nextAt": 1766000600}
+  }
+}
+```
+
+`day` is the Beijing date the persisted progress belongs to. The UI treats a
+different day as "not started today" and never presents old `done` entries as
+today's progress. `attempts` are retry backoffs; `nextAt` is a Unix instant.
+Login states are held in memory only, valid for ten minutes; credentials are
+written only after a login completes. No credential or token is ever included in
+the summary.
 
 ### Pool, models and credits
 
@@ -186,75 +216,126 @@ state is valid for ten minutes and is held in memory only.
 | `POST` | `/admin/credits` | refresh snapshots; `busy: true` when one is running |
 | `GET` | `/admin/credits/{uid}` | one account's packages; `?refresh=1` fetches first |
 
+Models semantics: an empty list means "advertise everything"; saving a non-empty
+list fixes the advertised set. The panel's model dialog prevents submitting an
+empty selection and offers an explicit "Show all" action (`DELETE`). IDs already
+selected but absent from the current catalogue are preserved and called out.
+Hiding a model is a display filter only; it does not disable calls to that id.
+
 ### Observability and diagnostics
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET` | `/admin/stats` | since-start counters, in-flight gauge and route timings |
 | `GET` | `/admin/logs?since=&limit=` | log lines not yet seen, bounded ring |
-| `GET` | `/admin/logs/stream` | SSE live log tail |
+| `GET` | `/admin/logs/stream` | SSE live log tail (kept for shells; the panel polls) |
 | `GET` | `/admin/throttles` | live per-account/per-model cooldowns |
 | `DELETE` | `/admin/throttles` | lift all cooldowns |
 | `GET` | `/admin/quotas` | quota windows reported by the upstream |
 
-### Public routes used by the panel
+`GET /admin/logs` returns `{seq, lines}`; `since` is exclusive and `limit` is
+bounded by the 500-line ring. The panel polls `since=seq` from console load,
+faster while the diagnostics drawer is open, and stops while the tail is paused
+or the tab is hidden. The SSE endpoint remains available for a shell (`curl -N`).
+Logs are process-local and bounded; there is no history, download or server-side
+search.
 
-`GET /health` (returns `{status, version}`), `GET /v1/models`, the chat and
-Messages/Responses routes, and `GET /v1/balance-summary` (API key rather than
-admin credential). The public model list is a display filter, not an access
-control; hiding a model from it does not disable requests for that id.
+## Control panel behaviour
 
-## Suggested panel shape (for discussion)
+The UI is a single page at `/` with no client-side router or sidebar. It has a
+top bar (brand, version, API state, language and theme controls, change-password
+and sign-out menu), a two-column main area (accounts on the left; API keys and
+service settings on the right), a bottom status strip (in-flight, failures,
+cooldowns, latest log line, diagnostics button) and overlays. Overlay components
+are accessible modals (`role="dialog"`, focus trap, Esc/backdrop rules, restored
+focus); the diagnostics view is a bottom sheet.
 
-Not a commitment; this is the natural screen set given the API:
+- **Sign-in and passwords**: first-run hint, password error mapping, 429 wait,
+  forced password change for a bootstrap password, later password change from the
+  top-bar menu, sign-out, and session-expiry return to sign-in. The password
+  change form validates length (≥12), confirmation and difference before calling
+  the server; the server remains authoritative.
+- **Accounts**: empty state with device-login/import actions; pending logins
+  shown as a strip (continue/cancel) recovered from `GET /admin/login`; rows with
+  state, welfare summary, credits, enabled/tasks switches, refresh and overflow
+  menu. Expanding a row shows UID (copy), realm/client/source, token expiry, last
+  check-in/activity, priority editor, last error, the six-routine welfare
+  breakdown and credit packages (loaded on demand; per-account packages support
+  an explicit refresh). Removing an account asks for confirmation.
+- **Add account**: one dialog with device-code and import panes. Device login
+  starts explicitly, shows the authorization URL with open/copy controls, polls
+  every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts
+  pasted JSON or a `.json` file; the credential is sent only to the gateway and
+  cleared from the form.
+- **Manual welfare**: a dialog selects any subset of the six routines and whether
+  to claim rewards; it can target one account or every enabled, task-enabled
+  China account. Results list completed/deferred/failed routines, earned credit
+  and errors per account; a restriction hold (429) is explained. The request
+  locks while running so it cannot be submitted twice.
+- **API keys**: create with an optional label; the complete key is revealed once
+  with copy, Base URL and a curl example, and the dialog cannot be dismissed by
+  Esc/backdrop. An open API shows a warning; static keys are stated as count-only.
+  Revoking asks for confirmation and warns when the last managed key with no
+  static key is being revoked (the API stays closed).
+- **Service settings**: pool-mode segmented control (with the binding-clearing
+  note), welfare automation switch and model manager. The model manager loads
+  the fresh catalogue and the current list, supports search, preserves stale
+  selections, and saves an explicit list or "Show all".
+- **Activity & diagnostics**: pause/resume for the log tail, level filter and
+  text filter, auto-follow while scrolled to the bottom, overflow notice when the
+  ring skipped lines. The right side shows runtime stats (with the note that the
+  panel's own polling is included), model cooldowns with an inline "lift all"
+  confirmation, quota windows, and read-only deployment info.
+- **Theme and language**: the theme control is a three-state system/light/dark
+  selector stored in `localStorage`; `prefers-color-scheme` changes apply live.
+  A blocking `theme-init.js` sets the initial theme and `<html lang>` before
+  first paint. Language is Chinese/English, defaulting to the browser language;
+  dates use `Intl` fixed to Asia/Shanghai. The mark is an original rounded-square
+  yellow cat adapted from the official cat silhouette.
 
-1. **First run / sign in** — password screen; if `mustChange`, change-password
-   screen; pending-login recovery after reload.
-2. **Overview** — account readiness, `open`/key status, pool mode, balance
-   snapshot, since-start counters and recent logs.
-3. **Accounts** — device-code login (show `authUrl` and poll), import, enable /
-   tasks / priority switches, per-account refresh, delete confirmation, credits
-   detail, welfare selected run.
-4. **API keys** — create with label, show the key once with copy affordance,
-   masked list, revoke with confirmation, warning when `open` is true or the
-   last key would be revoked.
-5. **Settings** — advertised model picker, pool mode (with a note that changing
-   it clears bindings), welfare switch; even when locked? no locks: panel wins
-   over env seeds.
-6. **Models** — catalogue provenance, free/priced counts and rates.
-7. **Logs / Diagnostics** — log tail (`since` polling or SSE), throttles with
-   lift, quota windows, stats.
+## Embedded serving and assets
 
-Client notes: keep the session token in memory or `sessionStorage` rather than a
-URL; send `Authorization: Bearer`; refresh log polling with `since=seq`; poll a
-login state every 1–2 seconds and stop on `completed`/`expired`/`failed`; treat
-`401` on an admin call as "sign in again" but do not auto-clear the token on a
-`403`/`400`; never cache `/admin/*` responses.
+`web/` is built by `bun run build` (strict typecheck, then Vite). `build.rs`
+watches the frontend sources, fails with an actionable message when Bun or
+`web/node_modules` is missing, runs the build, and the Rust crate embeds
+`web/dist` via `include_dir!`. `web/dist` and `node_modules` are not committed.
+`cargo build`, `cargo test`, `cargo clippy` and the release/image recipes
+therefore require Bun and frontend dependencies at build time; the resulting
+binary needs neither at runtime.
 
-## Open questions for the next discussion
+The embedded routes are merged outside the API's stats, CORS and auth layers:
 
-1. **Hosting**: serve the built panel from the gateway itself (same origin, no
-   CORS, no static route yet) or host it separately and keep
-   `WB_CORS_ORIGINS` as deployment config? Recommendation: same origin.
-2. **Open API toggle**: current rule closes the API after revoking the last
-   managed key. Should the panel also offer an explicit "no key required"
-   switch for loopback use, or is the seed/open-only-from-empty-state rule the
-   right one?
-3. **Admin automation keys**: keep `WB_ADMIN_KEYS` env-only, or let the panel
-   mint/revoke labelled admin automation keys too?
-4. **More panel fields**: should `maxConcurrentChat` and CORS origins become
-   panel settings (with a restart or live apply)? Current recommendation is to
-   keep them deployment-only.
-5. **Key lifecycle**: do managed keys need rename, expiry, scopes or last-used
-   timestamps? Current: label + id + preview + create time + revoke.
-6. **Password recovery**: forgotten admin password still means filesystem access
-   (delete `accounts/auth.json` and restart mints a new one). Should the panel
-   expose recovery words or require a manual backup?
-7. **Static vs managed visibility**: static keys are count-only. Is a masked
-   view of static keys needed, or is count enough?
+- `GET /` serves `index.html` with `Cache-Control: no-cache`.
+- `GET /theme-init.js` serves the pre-paint bootstrap with `no-cache`.
+- `GET /assets/*` serves content-hashed Vite output with
+  `Cache-Control: public, max-age=31536000, immutable`.
+- Unknown paths are 404; there is no SPA fallback and no `/panel/` route.
 
-## Not in this preparation
+Static responses add `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, and HTML carries a self-only CSP:
+`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none';
+form-action 'self'; frame-ancestors 'none'; object-src 'none'`. There are no
+external fonts, scripts, analytics or assets. The panel is same-origin, so no
+CORS configuration is required for it; `WB_CORS_ORIGINS` remains for other
+browser clients.
 
-No frontend code, no static-asset route, no dashboard summary endpoint, no
-admin-key management, and no key expiry/scopes. Those are for after the
-discussion above.
+For development, run `just web-dev` (Vite on `127.0.0.1:5173`) beside
+`wb2api serve` (default `127.0.0.1:8788`); Vite proxies `/admin`, `/v1`,
+`/models`, `/chat`, `/messages`, `/responses` and `/health` to `WB_DEV_PROXY`
+(default `http://127.0.0.1:8788`). The same-origin production path is the
+gateway itself. `just web-check` runs `tsc --noEmit` and `bun test`; the pure
+tests cover API error/session semantics, message-key parity, Beijing formatting
+and welfare progress; browser checks are manual.
+
+## Not in v1
+
+- No open-API toggle: the existing rule (open only with no static and no managed
+  key scope; revoking the last managed key keeps the API closed) is unchanged.
+- No admin-key management, key rename/expiry/scopes, static-key listing,
+  CORS/global-cap editing or password recovery in the panel; those remain
+  deployment configuration or filesystem recovery.
+- No server-side theme/language preferences, no multi-page routes, no log
+  persistence, export or server-side search.
+- No frontend test framework beyond `bun test` for pure logic; no Playwright
+  suite in v1.

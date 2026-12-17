@@ -19,22 +19,32 @@ Before touching anything, verify three things:
    git config core.hooksPath githooks
    ```
 
-2. **check tools are installed** — four external tools must be on PATH
+2. **check tools are installed** — four cargo tools and Bun must be on PATH
    (`cargo-outdated` is for the advisory `just freshness` recipe and the
-   scheduled security workflow):
+   scheduled security workflow; Bun is pinned by `.bun-version`):
 
    ```bash
-   command -v cargo-machete cargo-audit cargo-outdated cargo-deny
+   command -v cargo-machete cargo-audit cargo-outdated cargo-deny bun
+   [ "$(bun --version)" = "$(cat .bun-version)" ]
    ```
 
-   Install whatever is missing (with `--locked`):
+   Install whatever is missing; `just setup` installs Cargo tools, the pinned
+   Bun and the frontend dependencies (`web/node_modules`) in one pass:
 
    ```bash
    cargo install cargo-machete cargo-audit cargo-outdated cargo-deny --locked
+   export BUN_INSTALL="$HOME/.local"
+   curl -fsSL https://bun.sh/install | bash -s "bun-v$(cat .bun-version)"
+   export PATH="$HOME/.local/bin:$PATH"
+   (cd web && bun install --frozen-lockfile)
    ```
 
    Note: `cargo fmt` and `cargo clippy` are guaranteed by the components
    declared in `rust-toolchain.toml`; rustup installs them with the toolchain.
+   `build.rs` runs `bun run build` when the panel sources change, so
+   `cargo build`, `cargo test`, `cargo clippy` and `just web-check` all need
+   Bun and the installed frontend dependencies at build time. The compiled
+   binary embeds the console and needs neither at runtime.
 
 3. **toolchain** — `rust-toolchain.toml` declares `channel = "stable"`; rustup
    resolves the latest stable automatically. Never hardcode a version number
@@ -70,7 +80,7 @@ code-level.**
   fixable; waive only as above when truly unfixable. Never delete, comment
   out, or bypass a check.
 - The chain has three local moments: **fast gates** (`githooks/pre-commit`:
-  fmt / secrets / machete / docs / clippy) run on commit, **heavy gates**
+  fmt / secrets / machete / docs / frontend / clippy) run on commit, **heavy gates**
   (`githooks/pre-push`: audit / deny / test) run on push, and the **release
   review** (`githooks/pre-tag`: tag↔version, changelog shape, clean tree,
   advisory checklist) runs on a `v*` tag. CI runs the context-free gates
@@ -232,13 +242,20 @@ code-level.**
   `main` requires that check, forbids force-pushes, and auto-deletes merged
   branches. A weekly security workflow re-checks advisories without a push.
 - Formatting: `just fmt` auto-fixes; `just check` rehearses the local hooks
-  before committing; `just verify` runs the deterministic CI/release subset.
-- Dependencies: add or remove them only through cargo — `cargo add` (add
-  `--dev` for dev-dependencies, `--package` in workspaces) and
+  before committing; `just verify` runs the deterministic CI/release subset
+  (including `just web-check`). `just web-dev` runs the Vite dev server beside
+  the gateway; `just web-build` builds once; `just web-install` refreshes the
+  frontend dependencies.
+- Dependencies: add or remove Rust crates only through cargo — `cargo add`
+  (add `--dev` for dev-dependencies, `--package` in workspaces) and
   `cargo remove`. Never hand-edit the `[dependencies]` / `[dev-dependencies]`
   tables in `Cargo.toml`: `cargo add` resolves a compatible version
   requirement and updates `Cargo.lock` in the same step, avoiding
   hand-written specs that drift from the lock or trip the dependency gates.
+  Add or remove frontend packages only with `bun add` / `bun remove` under
+  `web/` and commit `web/bun.lock` in the same change; never hand-edit its
+  dependency ranges. Do not commit `web/dist` or `web/node_modules`: `build.rs`
+  rebuilds and embeds the console from `web/`.
 - Maintenance: Dependabot opens grouped weekly updates for GitHub Actions and
   cargo dependencies; they merge only with CI green. `cargo outdated` is
   advisory in the scheduled security workflow, not a blocking gate.
@@ -286,6 +303,7 @@ code-level.**
 | Lint levels and waiver rules | docs/lint-policy.md |
 | Release mechanics, test builds | docs/release.md |
 | Module layout, request flow, extension points, configuration | docs/architecture.md |
+| Control panel: screens, API contract, embedded build, development | docs/panel.md |
 | What every file in this repo is for | docs/structure.md |
 | Current working state, decisions, open threads | HANDOFF.md |
 

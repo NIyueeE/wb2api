@@ -23,6 +23,13 @@ Release targets live in `.github/targets.json`: Linux x86_64 and arm64 (static
 musl), macOS arm64 and x86_64, and Windows x86_64. The binary name comes from
 `Cargo.toml`; the release and test-build workflows read it there.
 
+The browser control panel is built and embedded into every release binary. The
+shared `rust-setup` action installs the Bun version pinned by `.bun-version`,
+runs `bun install --frozen-lockfile`, and lets `build.rs` run `bun run build`
+before the Rust target is compiled. `web/dist` is not committed; the release
+archives and the scratch GHCR image still contain one binary and need no Bun,
+Node or static directory at runtime. Bun is a build prerequisite only.
+
 ## Tag review
 
 `githooks/pre-tag` is a short review of the release state. It runs before

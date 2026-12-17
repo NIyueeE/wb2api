@@ -19,11 +19,55 @@ setup:
             cargo install "$tool" --locked
         fi
     done
+    export PATH="$HOME/.local/bin:$PATH"
+    bun_version="$(cat .bun-version)"
+    if ! command -v bun >/dev/null 2>&1 || [ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]; then
+        if [ -x "$HOME/.bun/bin/bun" ] && [ "$("$HOME/.bun/bin/bun" --version 2>/dev/null || true)" = "$bun_version" ]; then
+            # The official installer may have put the matching version in ~/.bun
+            # while PATH here (a non-login hook shell) does not include it yet.
+            mkdir -p "$HOME/.local/bin"
+            ln -sf "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun"
+            if [ -e "$HOME/.bun/bin/bunx" ]; then
+                ln -sf "$HOME/.bun/bin/bunx" "$HOME/.local/bin/bunx"
+            fi
+        else
+            echo "install: bun $bun_version"
+            export BUN_INSTALL="$HOME/.local"
+            curl -fsSL https://bun.sh/install | bash -s "bun-v${bun_version}"
+        fi
+    fi
+    if ! command -v bun >/dev/null 2>&1; then
+        echo "bun is not on PATH after the install; add $HOME/.local/bin to PATH" >&2
+        exit 1
+    fi
+    actual_bun="$(bun --version)"
+    if [ "$actual_bun" != "$bun_version" ]; then
+        echo "bun $actual_bun is first on PATH, but .bun-version requires $bun_version" >&2
+        exit 1
+    fi
+    echo "ok:      bun $actual_bun"
+    (cd web && bun install --frozen-lockfile)
     echo "setup complete"
 
 # Auto-fix formatting across the workspace.
 fmt:
     cargo fmt --all
+
+# Install/refresh the frontend dependencies with the pinned Bun version.
+web-install:
+    cd web && bun install --frozen-lockfile
+
+# Typecheck and test the browser console.
+web-check:
+    cd web && bun run check
+
+# Build the browser console once; Cargo also does this through build.rs.
+web-build:
+    cd web && bun run build
+
+# Run the Vite dev server (API calls proxy to WB_DEV_PROXY or :8788).
+web-dev:
+    cd web && bun run dev
 
 # Run tests (cargo-nextest when installed, otherwise cargo test).
 test:
@@ -56,6 +100,7 @@ tag:
 verify:
     cargo fmt --all -- --check
     githooks/check-docs
+    just web-check
     cargo clippy --all-targets --all-features -- -D warnings
     cargo test --locked
 

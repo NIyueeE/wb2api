@@ -478,7 +478,11 @@ pub fn router(state: AppState) -> Router {
             state.settings.max_payload_bytes.max(1),
         ))
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard));
-    stats::layer(cors::layer(router, &state.settings), &state).with_state(state)
+    // The embedded panel is merged after the API layers: its page and hero
+    // assets need no admin session, and their loads must not inflate the API
+    // counters the diagnostics view reads.
+    let api = stats::layer(cors::layer(router, &state.settings), &state);
+    api.merge(crate::web::router()).with_state(state)
 }
 
 /// The API family a path belongs to, when it is an API path.

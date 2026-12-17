@@ -62,6 +62,7 @@ client ──HTTP──▶ api::router ──▶ upstream::ChatChannel ──▶
 | `api::models_config` | 公共路由读的对外模型列表 |
 | `api::throttles` | 在生的模型冷却与配额窗口，以及解除它的办法 |
 | `api::cors` | 浏览器来源策略，套在每条路由上 |
+| `web` | 嵌入的浏览器控制台：`/`、`/theme-init.js`、`/assets/*` 与缓存/安全响应头 |
 | `observe` | 装日志的环，由一个 `tracing` layer 喂 |
 | `stats` | 自启动以来的请求、令牌与账号计数器 |
 | `throttle` | 限流造成的按账号、按模型冷却 |
@@ -474,12 +475,28 @@ Responses 上的全局信号量：名额都被占着时新来的请求立刻得�
 为什么。限流不是账号失败；权限、账号风控和令牌过期才是。两种长期事实——上游账号
 限制和运维自己的开关——落在凭证文件里；短冷却、拒绝窗口和在飞名额只活在进程里。
 
+## 嵌入的控制面板
+
+浏览器控制台位于 `web/`（Vite + React + TypeScript + Tailwind）；界面、API 用法
+与运维说明见 [控制面板](panel.zh.md)。`build.rs` 在前端源码变化时运行
+`bun run build`，[`web`] 用 `include_dir!` 嵌入产物，所以发布二进制自带 UI，
+既不需要静态目录也不需要 JavaScript 运行时。`web::router` 在 stats、CORS 与
+admin 鉴权层之后合入 API 路由：`/`、`/theme-init.js` 与 `/assets/*` 不要求管理
+会话、不计入 API 流量，也不受 CORS 约束；页面发出的每个 `/admin/*` 调用仍经过
+正常的管理门。没有客户端路由，因此未知路径仍是 404。静态响应设置缓存、nosniff、
+referrer 以及（HTML 的）仅 self 的 CSP。
+
+面板复用现有管理契约：`/admin/accounts` 每行带内部进度块的只读 `welfare` 摘要
+（完整形状见 [控制面板](panel.zh.md)）；UI 对 `/admin/logs` 按 `since=seq` 轮询，
+`/admin/logs/stream` 留给 shell。`just web-check` 对纯逻辑运行 TypeScript 与 Bun
+测试；浏览器验证为人工执行。
+
 ## 刻意没做的部分
 
-浏览器控制面板前端及其静态资源路由还没有实现；后端契约和待讨论问题见
-[面板契约](panel.zh.md)。参考实现里的多 Key 权限分发、媒体生成、用量流水与更新
-检查都没有实现。其他 provider 和国际版也不在范围内：这个项目只服务国内版
-WorkBuddy 账号。
+参考实现里的多 Key 权限分发、媒体生成、用量流水与更新检查都没有实现。控制
+面板刻意只有单页、不引入客户端路由；管理密钥管理、密钥生命周期、CORS/全局并发
+上限编辑和口令找回仍是部署配置或文件系统层面的操作。其他 provider 和国际版也
+不在范围内：这个项目只服务国内版 WorkBuddy 账号。
 
 参考实现的*运维*界面则被刻意改成了另一种形状。它给的是一次性命令（`login`、
 `accounts`、`refresh`、`welfare`），得对着一个已经在内存里握着账号的进程敲。

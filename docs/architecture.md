@@ -64,6 +64,7 @@ into what the client asked for.
 | `api::models_config` | the advertised-model list the public route reads |
 | `api::throttles` | the live model cooldowns and quota windows, and the way to lift them |
 | `api::cors` | the browser origin policy, applied to every route |
+| `web` | the embedded browser console: `/`, `/theme-init.js`, `/assets/*`, cache/security headers |
 | `observe` | the ring the log is kept in, fed by a `tracing` layer |
 | `stats` | the since-start request, token and account counters |
 | `throttle` | the per-account, per-model cooldowns a rate limit creates |
@@ -585,14 +586,33 @@ long-lived facts — an upstream account restriction and the operator's own
 switches — live in the credential file; short cooldowns, refusal windows and
 in-flight slots are process-local.
 
+## Embedded control panel
+
+The browser console lives in `web/` (Vite + React + TypeScript + Tailwind); its
+screens, API usage and operating notes are in [Control panel](panel.md).
+`build.rs` runs `bun run build` when the panel sources change, and [`web`] embeds
+the output with `include_dir!`, so the release binary carries the UI without a
+static directory or JavaScript runtime. `web::router` is merged into the API
+router after the stats, CORS and admin-auth layers: `/`, `/theme-init.js` and
+`/assets/*` need no admin session, do not count as API traffic and are not
+subject to CORS; every `/admin/*` call the page makes still passes the normal
+admin gate. Unknown paths remain 404 because there is no client-side router.
+Static responses set cache, nosniff, referrer and (for HTML) a self-only CSP.
+
+The panel uses the existing admin contract: `/admin/accounts` rows carry a
+read-only `welfare` summary of the internal progress block (the full shape is in
+[Control panel](panel.md)); the UI polls `since=seq` on `/admin/logs` and keeps
+`/admin/logs/stream` for shells. `just web-check` runs TypeScript and Bun tests
+for the pure logic; browser verification is manual.
+
 ## What is deliberately absent
 
-A browser control panel frontend and its static route are not implemented yet;
-the backend contract and open questions are in [Panel contract](panel.md).
 Scoped multi-key permissions, media generation, a usage ledger and an update
-checker of the reference implementation are not implemented. Other providers and
-the international region are out of scope: this project serves China WorkBuddy
-accounts.
+checker of the reference implementation are not implemented. The control panel
+is deliberately a single page with no client-side router; admin-key management,
+key lifecycle, CORS/global-cap editing and password recovery remain deployment
+or filesystem concerns. Other providers and the international region are out of
+scope: this project serves China WorkBuddy accounts.
 
 The reference implementation's *operator* surface is deliberately different,
 though. It ships one-shot commands (`login`, `accounts`, `refresh`, `welfare`)

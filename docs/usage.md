@@ -21,6 +21,7 @@ wb2api serve --host 0.0.0.0 --port 9000
 
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
+wb2api: control panel at http://127.0.0.1:8788/
 wb2api: API is open — no API key is configured; create one in the control panel or set WB_API_KEYS
 wb2api: no admin key configured — the panel signs in with the admin password; set WB_ADMIN_KEYS for automation keys
 ```
@@ -59,11 +60,11 @@ cancelled, and the process prints `wb2api: stopped`.
 
 ## Let a browser page call the gateway
 
-The planned control panel is meant to be served by the gateway on the same
-origin, but a panel hosted elsewhere — a dev server, a static host, sometimes a
-`file://` page — is a different origin from the gateway, and a browser refuses
-to let such a page read a cross-origin answer unless the gateway says it may.
-The list of pages that may is configured:
+The embedded control panel is served by the gateway on its own origin, so it
+needs no CORS policy. A separate browser client hosted elsewhere — a dev server,
+a static host, sometimes a `file://` page — is a different origin from the
+gateway, and a browser refuses to let such a page read a cross-origin answer
+unless the gateway says it may. The list of pages that may is configured:
 
 ```bash
 WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
@@ -94,6 +95,37 @@ only, so a fresh install is not quietly turned into a cross-origin API. The
 session token travels in the `Authorization` header rather than a cookie, so
 allowing an origin lets a page *send* a token it already holds — the same power
 a `curl` from that machine has. There is deliberately no `Allow-Credentials`.
+
+## Use the embedded control panel
+
+Open `http://127.0.0.1:8788/` (or the configured bind) after `wb2api serve`
+starts. The console is one page compiled into the binary: no static directory,
+Bun or Node is needed at runtime. It is bilingual (Chinese/English, defaulting to
+the browser language) and has system/light/dark themes (system by default).
+
+- Sign in with the password printed on first start; the first sign-in forces a
+  password change, after which the UI returns to sign-in with the new password.
+- The Accounts card adds accounts by device-code login or credential import,
+  shows pending logins after a reload, and exposes enabled/tasks switches,
+  priority, token refresh, removal, credit packages, welfare progress and a
+  manual welfare run (selected routines, claim on/off, per account or all
+  eligible accounts).
+- The API keys card creates one-time-revealed keys, warns while the API is open
+  and handles the last-managed-key rule. Service settings change pool mode,
+  welfare automation and the advertised-model list.
+- The bottom status strip summarizes live counters and the latest log. Its
+  **Activity & diagnostics** drawer polls the last 500 log lines (`since=seq`),
+  with level/text filters and pause/resume, alongside runtime stats, model
+  cooldowns (with lift-all), quota windows and read-only deployment info. The SSE
+  endpoint remains for shells.
+- Preferences (theme and language) stay in `localStorage`; the session token is
+  memory + `sessionStorage` and is never put in a URL.
+
+The panel is built from `web/` with Bun and Vite; `cargo build` and `cargo test`
+therefore need the pinned Bun and installed frontend dependencies (`just setup`
+handles both), while the compiled binary does not. See [Control panel](panel.md)
+for the full contract, design decisions and development workflow
+(`just web-dev`, `just web-check`, `just web-build`).
 
 ## Sign in
 
@@ -304,11 +336,24 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```json
 {"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
-          "ready":true,"state":"ready","expiresAt":4102444800}]}
+          "ready":true,"state":"ready","expiresAt":4102444800,
+          "welfare":{"day":"2026-12-17","done":["checkin"],
+                     "attempts":{"growth":{"lastAt":1766000000,
+                                           "failures":1,"nextAt":1766000600}}}},
+         {"uid":"demo-uid-0002","nickname":"备用账号","realm":"cn",
+          "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "ready":false,"state":"login expired — sign in again with POST /admin/login",
+          "expiresAt":4102444800,
+          "welfare":{"day":"","done":[],"attempts":{}}}]}
 ```
 
 The listing never carries a token: it has to be safe to log and to hand to a
-browser. `state` is the account's own explanation of why it cannot serve —
+browser. `welfare` is a read-only summary of the account's persisted Beijing-day
+progress (the internal block also stored on its credential file): `day` is the
+date it belongs to, `done` lists finished routine names, and `attempts` maps a
+routine to its last attempt, consecutive failures and next retry instant. An
+account that has never run welfare carries the empty shape. `state` is the
+account's own explanation of why it cannot serve —
 `ready`, `disabled`, `access token expired`, `login expired — sign in again
 with POST /admin/login`, `cooling down for Ns`, `restricted by upstream for Ns`,
 or the explicit rejection of a static `ck_`/`pt_` key.
@@ -1227,7 +1272,10 @@ only what is new. The ring holds the last 500 lines, so a reader that was away
 for an hour sees the most recent 500 and misses the middle — a panel that polls
 every few seconds never notices.
 
-A live tail, for a shell or for an activity feed that does not want to poll:
+The embedded control panel polls `GET /admin/logs?since=seq` from console load
+(faster while its diagnostics drawer is open) and shows the tail with
+level/text filters and pause/resume. A live tail, for a shell or for an activity
+feed that does not want to poll:
 
 ```bash
 curl -N -H 'Authorization: Bearer <token>' \

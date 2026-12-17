@@ -18,6 +18,7 @@ wb2api serve --host 0.0.0.0 --port 9000
 
 ```
 wb2api: serving 0 account(s) from ./accounts on 127.0.0.1:8788
+wb2api: control panel at http://127.0.0.1:8788/
 wb2api: API is open — no API key is configured; create one in the control panel or set WB_API_KEYS
 wb2api: no admin key configured — the panel signs in with the admin password; set WB_ADMIN_KEYS for automation keys
 ```
@@ -49,9 +50,9 @@ API 密钥永远开不了管理路由，管理密钥也永远开不了聊天：�
 
 ## 让浏览器页面调得动网关
 
-计划中的控制面板由网关同源托管，但如果把它放在别处——开发服务器、静态托管，
-有时候还是一个 `file://` 页面——它和网关就是不同源，浏览器不会让这样的页面读取
-跨源响应，除非网关明确说可以。允许哪些页面，是一项配置：
+内置控制面板由网关同源托管，不需要 CORS 策略。如果另有一个浏览器客户端放在
+别处——开发服务器、静态托管，有时候还是一个 `file://` 页面——它和网关就是不同源，
+浏览器不会让这样的页面读取跨源响应，除非网关明确说可以。允许哪些页面，是一项配置：
 
 ```bash
 WB_CORS_ORIGINS=http://localhost:5173,https://panel.example wb2api serve
@@ -80,6 +81,29 @@ vary: Origin
 一个跨源 API。会话令牌走 `Authorization` 头而不是 cookie，所以放开一个来源只是
 让那个来源的页面**发送**它已经持有的令牌——和从那台机器上 `curl` 一遍的权力
 相同。这里刻意没有 `Allow-Credentials`。
+
+## 使用内置控制面板
+
+`wb2api serve` 启动后，打开 `http://127.0.0.1:8788/`（或实际绑定地址）。控制台是
+编译进二进制的单页应用：运行时不需要静态目录、Bun 或 Node。界面中英双语（默认跟随
+浏览器语言），主题有跟随系统/浅色/深色（默认跟随系统）。
+
+- 用首次启动打印的口令登录；首次登录会强制改密，之后界面回到登录页，用新口令登录。
+- “账户”卡片可通过设备码登录或导入凭证添加账户，刷新后恢复待完成登录，并提供启用/
+  任务开关、优先级、刷新令牌、删除、额度包、福利进度和手动运行福利（可勾选例程、
+  是否领奖，可针对单账户或所有合格账户）。
+- “API 密钥”卡片创建只展示一次的密钥，在 API 开放时警告，并处理最后一把托管密钥
+  的规则。“服务设置”修改池模式、福利自动化和展示模型。
+- 底部状态条汇总实时计数与最新日志；“活动与诊断”抽屉按 `since=seq` 轮询最近 500 行
+  日志，带级别/文本过滤和暂停/继续，旁边是运行统计、模型冷却（可一键解除）、配额
+  窗口与只读部署信息。SSE 端点仍留给 shell。
+- 主题与语言偏好存在 `localStorage`；会话令牌只在内存 + `sessionStorage`，绝不放进
+  URL。
+
+面板由 `web/` 用 Bun 与 Vite 构建，所以 `cargo build` 和 `cargo test` 需要固定版本
+的 Bun 与已安装的前端依赖（`just setup` 一并处理），产出的二进制运行时不需要。完整
+契约、设计决策与开发流程（`just web-dev`、`just web-check`、`just web-build`）见
+[控制面板](panel.zh.md)。
 
 ## 登录
 
@@ -272,11 +296,21 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 ```json
 {"data":[{"uid":"demo-uid-0001","nickname":"演示账号","realm":"cn",
           "product":"workbuddy","enabled":true,"tasksEnabled":true,
-          "ready":true,"state":"ready","expiresAt":4102444800}]}
+          "ready":true,"state":"ready","expiresAt":4102444800,
+          "welfare":{"day":"2026-12-17","done":["checkin"],
+                     "attempts":{"growth":{"lastAt":1766000000,
+                                           "failures":1,"nextAt":1766000600}}}},
+         {"uid":"demo-uid-0002","nickname":"备用账号","realm":"cn",
+          "product":"workbuddy","enabled":true,"tasksEnabled":true,
+          "ready":false,"state":"login expired — sign in again with POST /admin/login",
+          "expiresAt":4102444800,
+          "welfare":{"day":"","done":[],"attempts":{}}}]}
 ```
 
-列表永远不带令牌：它必须能安全地进日志、进浏览器。`state` 是账号自己对"为什么
-不能服务"的解释——`ready`、`disabled`、`access token expired`、
+列表永远不带令牌：它必须能安全地进日志、进浏览器。`welfare` 是该账号持久化的
+北京日福利进度的只读摘要（凭证文件里还存有内部块）：`day` 是所属日期，`done`
+是已完成例程名，`attempts` 把例程映射到最近尝试、连续失败次数和下次重试时刻。从未
+运行过福利的账号给空形状。`state` 是账号自己对"为什么不能服务"的解释——`ready`、`disabled`、`access token expired`、
 `login expired — sign in again with POST /admin/login`、`cooling down for Ns`、
 `restricted by upstream for Ns`，或者对静态 `ck_`/`pt_` Key 的明确拒绝。
 
@@ -1068,7 +1102,9 @@ curl -s -H 'Authorization: Bearer <token>' \
 只留最近 500 行，所以离开一小时的读者会看到最近 500 行、漏掉中间那段——每隔几秒
 轮询的面板永远察觉不到。
 
-实时尾行，给 shell 用，或者给一个不想轮询的活动流用：
+内置控制面板从控制台加载起轮询 `GET /admin/logs?since=seq`（诊断抽屉打开时更
+频繁），把日志尾连同级别/文本过滤和暂停/继续一起展示。实时尾行给 shell 用，或者
+给一个不想轮询的活动流用：
 
 ```bash
 curl -N -H 'Authorization: Bearer <token>' \

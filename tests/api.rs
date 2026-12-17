@@ -2903,3 +2903,200 @@ async fn a_static_api_key_import_is_refused_with_a_reason() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("static API keys"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// Embedded control panel: the single page, its hashed assets and the welfare
+// summary the page displays.
+// ---------------------------------------------------------------------------
+
+/// Gets a path and keeps the response headers, for the static-route checks.
+async fn get_full(app: axum::Router, path: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .body(Body::empty())
+        .unwrap_or_else(|_| panic!("request"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| panic!("response"));
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// Extracts the first `/assets/...` URL the HTML shell references.
+fn first_asset_path(html: &str) -> Option<String> {
+    let start = html.find("/assets/")?;
+    let rest = &html[start..];
+    let end = rest.find(['"', '\'', '<', '>', ' ']).unwrap_or(rest.len());
+    Some(rest[..end].to_owned())
+}
+
+#[tokio::test]
+async fn the_embedded_panel_is_served_at_root_with_safe_headers() {
+    let (status, headers, html) = get_full(admin_app("panel-root"), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get("referrer-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(csp.contains("default-src 'self'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(html.contains("id=\"root\""), "{html}");
+    assert!(
+        html.contains("/theme-init.js"),
+        "the pre-paint bootstrap must be part of the shell"
+    );
+
+    let (bootstrap_status, bootstrap_headers, bootstrap) =
+        get_full(admin_app("panel-bootstrap"), "/theme-init.js").await;
+    assert_eq!(bootstrap_status, StatusCode::OK);
+    assert!(
+        bootstrap_headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/javascript"),
+        "theme-init.js must be a JavaScript response"
+    );
+    assert_ne!(bootstrap, "");
+
+    // The panel is not a client-side router: unknown paths stay 404s, and the
+    // API/admin surface keeps its own auth gate.
+    let (missing, _, _) = get_full(admin_app("panel-404"), "/foo").await;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+    let (asset_missing, _, _) = get_full(admin_app("panel-asset-404"), "/assets/missing.js").await;
+    assert_eq!(asset_missing, StatusCode::NOT_FOUND);
+    let (admin_denied, _, _) = get_full(admin_app("panel-admin-denied"), "/admin/accounts").await;
+    assert_eq!(admin_denied, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_panel_shell_references_an_embedded_immutable_asset() {
+    let (status, _, html) = get_full(admin_app("panel-assets"), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let asset = first_asset_path(&html).unwrap_or_else(|| panic!("no asset referenced in {html}"));
+    assert!(asset.starts_with("/assets/"), "{asset}");
+    let (status, headers, body) = get_full(admin_app("panel-assets-2"), &asset).await;
+    assert_eq!(status, StatusCode::OK, "missing {asset}");
+    assert!(!body.is_empty(), "{asset} was empty");
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/javascript") || content_type.starts_with("text/css"),
+        "unexpected content type for {asset}: {content_type}"
+    );
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+}
+
+#[tokio::test]
+async fn static_panel_traffic_is_not_counted_as_api_traffic() {
+    let app = admin_app("panel-stats");
+    let (status, _, html) = get_full(app.clone(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let asset = first_asset_path(&html).unwrap_or_else(|| panic!("no asset referenced"));
+    let (asset_status, _, _) = get_full(app.clone(), &asset).await;
+    assert_eq!(asset_status, StatusCode::OK);
+    let (status, body) = get(app, "/admin/stats", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        parsed["routes"].get("other").is_none(),
+        "static panel requests leaked into stats: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn accounts_expose_read_only_welfare_progress() {
+    let dir = std::env::temp_dir().join(format!("wb2api-welfare-summary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(
+        dir.join("welfare-1.json"),
+        r#"{"uid":"welfare-1","nickname":"welfare","realm":"cn","product":"workbuddy",
+            "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800,
+            "welfare":{"day":"2026-12-17","done":["checkin","activity"],
+            "attempts":{"growth":{"lastAt":1766000000,"failures":2,"nextAt":1766001000}}}}"#,
+    )
+    .unwrap_or_else(|e| panic!("write: {e}"));
+    let app = router(AppState::new(
+        Arc::new(Settings {
+            accounts_dir: dir.clone(),
+            admin_keys: vec![ADMIN_KEY.to_owned()],
+            ..Settings::default()
+        }),
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    ));
+    let (status, body) = get(app, "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let row = &parsed["data"][0];
+    assert_eq!(row["welfare"]["day"], "2026-12-17");
+    assert_eq!(
+        row["welfare"]["done"],
+        serde_json::json!(["checkin", "activity"])
+    );
+    assert_eq!(row["welfare"]["attempts"]["growth"]["failures"], 2);
+    assert_eq!(
+        row["welfare"]["attempts"]["growth"]["nextAt"],
+        1_766_001_000i64
+    );
+    assert!(!body.contains("accessToken"), "{body}");
+    assert!(!body.contains("refreshToken"), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn accounts_without_progress_still_carry_an_empty_welfare_block() {
+    let (status, body) = get(
+        admin_app("welfare-empty"),
+        "/admin/accounts",
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let row = &parsed["data"][0];
+    assert_eq!(row["welfare"]["day"], "");
+    assert_eq!(row["welfare"]["done"], serde_json::json!([]));
+    assert_eq!(row["welfare"]["attempts"], serde_json::json!({}));
+}

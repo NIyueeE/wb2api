@@ -1,5 +1,5 @@
 name: Rust setup
-description: Install the Rust toolchain, cache, dependency tools and just.
+description: Install the Rust toolchain, cache, dependency tools, just, pinned Bun and frontend dependencies.
 
 inputs:
   targets:
@@ -42,3 +42,12 @@ runs:
 
     - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       if: inputs.install-just == 'true'
+
+    - name: Install Bun (pinned by .bun-version)
+      uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2.2.0
+      with:
+        bun-version-file: .bun-version
+
+    - name: Install frontend dependencies
+      shell: bash
+      run: cd web && bun install --frozen-lockfile

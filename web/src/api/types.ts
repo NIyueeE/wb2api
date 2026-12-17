@@ -1,0 +1,337 @@
+// Types mirroring the admin API's JSON shapes. Only fields the panel reads are
+// declared; the server remains the source of truth for anything absent here.
+
+export type PoolMode = "auto" | "manual";
+
+export type RoutineName =
+  | "checkin"
+  | "activity"
+  | "growth"
+  | "travel"
+  | "box"
+  | "butler";
+
+export interface WelfareAttempt {
+  lastAt: number;
+  failures: number;
+  nextAt: number;
+}
+
+export interface WelfareProgress {
+  day: string;
+  done: string[];
+  attempts: Record<string, WelfareAttempt>;
+}
+
+export interface AccountSummary {
+  uid: string;
+  nickname: string;
+  realm: string;
+  product: string;
+  enabled: boolean;
+  tasksEnabled: boolean;
+  priority: number;
+  ready: boolean;
+  state: string;
+  expiresAt: number;
+  lastCheckin: string;
+  lastActivityReport: string;
+  lastError: string;
+  source: string;
+  welfare: WelfareProgress;
+}
+
+export interface EarliestExpiring {
+  name: string;
+  packageCode: string;
+  remain: number;
+  cycleEndTime: string;
+  expireTime: string;
+  daysLeft: number;
+}
+
+export interface CreditPackage {
+  name: string;
+  packageCode: string;
+  productName: string;
+  subProductName: string;
+  grantReason: string;
+  resourceId: string;
+  dealName: string;
+  createTime: string;
+  remain: number;
+  used: number;
+  size: number;
+  unit: string;
+  inUsage: boolean;
+  autoRenew: boolean;
+  cycleStartTime: string;
+  cycleEndTime: string;
+  expireTime: string;
+  daysLeft: number | null;
+  isExpired: boolean;
+  status: number;
+  state: string;
+}
+
+export interface CreditRow {
+  uid: string;
+  nickname: string;
+  realm: string;
+  enabled: boolean;
+  remain: number;
+  used: number;
+  size: number;
+  isPaidUser: boolean;
+  enterprise: boolean;
+  packages: number;
+  earliestExpiring: EarliestExpiring | null;
+  updatedAt: number;
+  updatedIso: string;
+}
+
+export interface CreditsSummary {
+  balance: number | null;
+  unit: string;
+  accounts: number;
+  accountsWithCreditData: number;
+  updatedAt: number | null;
+  updatedIso: string | null;
+  data: CreditRow[];
+}
+
+export interface CreditsDetail {
+  ok: boolean;
+  uid: string;
+  nickname?: string;
+  realm?: string;
+  product?: string;
+  error?: string;
+  credits?: {
+    remain: number;
+    used: number;
+    size: number;
+    usedPercent: number;
+    remainPercent: number;
+    isPaidUser: boolean;
+    enterprise: boolean;
+    earliestExpiring: EarliestExpiring | null;
+    packages: CreditPackage[];
+    updatedAt: number;
+    updatedIso: string;
+  };
+}
+
+export interface ApiKeyView {
+  id: string;
+  name: string;
+  preview: string;
+  createdAt: number;
+}
+
+export interface ApiKeysResponse {
+  data: ApiKeyView[];
+  managed: number;
+  static: number;
+  open: boolean;
+}
+
+export interface ApiKeyCreated {
+  id: string;
+  name: string;
+  key: string;
+  preview: string;
+  createdAt: number;
+}
+
+export interface Settings {
+  models: string[];
+  poolMode: PoolMode;
+  welfareEnabled: boolean;
+}
+
+export interface Config {
+  version: string;
+  bind: string;
+  accountsDir: string;
+  accounts: number;
+  apiKeys: { open: boolean; static: number; managed: number };
+  adminKeys: number;
+  corsOrigins: string[];
+  maxConcurrentChat: number;
+  poolMode: PoolMode;
+  welfareEnabled: boolean;
+}
+
+export interface PendingLogin {
+  state: string;
+  authUrl: string;
+  realm: string;
+  platform: string;
+  ageSecs: number;
+}
+
+export interface LoginStarted {
+  state: string;
+  authUrl: string;
+  realm: string;
+  platform: string;
+}
+
+export interface LogLine {
+  seq: number;
+  at: number;
+  iso: string;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface LogsResponse {
+  seq: number;
+  lines: LogLine[];
+}
+
+export interface RouteTally {
+  requests: number;
+  failures: number;
+  avgMs: number;
+}
+
+export interface Stats {
+  uptimeSecs: number;
+  requests: number;
+  failures: number;
+  inFlight: number;
+  routes: Record<string, RouteTally>;
+  models: Record<
+    string,
+    { requests: number; promptTokens: number; completionTokens: number }
+  >;
+  accounts: Record<
+    string,
+    {
+      requests: number;
+      failures: number;
+      promptTokens: number;
+      completionTokens: number;
+    }
+  >;
+}
+
+export interface ThrottleRow {
+  uid: string;
+  model: string;
+  secondsLeft: number;
+}
+
+export interface ThrottlesResponse {
+  data: ThrottleRow[];
+  count: number;
+}
+
+export interface QuotaRow {
+  uid: string;
+  model: string;
+  percent: number;
+  resetAt: number;
+  resetIso: string;
+  secondsLeft: number;
+  full: boolean;
+}
+
+export interface QuotasResponse {
+  data: QuotaRow[];
+  count: number;
+  full: number;
+}
+
+export interface ModelEntry {
+  id: string;
+  name?: string;
+  description?: string;
+  isFree?: boolean;
+  credits?: string;
+  creditMultiplier?: number | null;
+}
+
+export interface ModelsResponse {
+  realm: string;
+  source: string;
+  fetchedAt: number;
+  models: ModelEntry[];
+  counts: { models: number; priced: number; free: number };
+}
+
+export interface ModelsConfig {
+  models: string[];
+  advertising: "all" | "listed";
+  shown: number;
+  total: number;
+}
+
+export interface WelfareOutcome {
+  uid: string;
+  ok: boolean;
+  completed: string[];
+  deferred: string[];
+  failed: string[];
+  earnedCredit?: number;
+  logs?: string[];
+  error?: string;
+}
+
+export interface WelfareResponse {
+  data: WelfareOutcome[];
+  routines?: string[];
+  note?: string;
+}
+
+export interface LoginPollResponse {
+  status: "pending" | "completed" | "expired" | "failed";
+  account?: AccountSummary;
+  reason?: string;
+}
+
+export type AccountStateLabel =
+  | "ready"
+  | "disabled"
+  | "loginExpired"
+  | "tokenExpired"
+  | "restricted"
+  | "cooling"
+  | "unknown";
+
+export interface SessionStartResponse {
+  token: string;
+  expiresInSecs: number;
+  mustChange: boolean;
+}
+
+export interface SessionStatusResponse {
+  valid: boolean;
+  expiresInSecs: number;
+  mustChange: boolean;
+}
+
+export interface PasswordChangeResponse {
+  ok: boolean;
+  warning?: string;
+}
+
+export interface PendingLoginsResponse {
+  count: number;
+  data: PendingLogin[];
+}
+
+export interface CancelLoginResponse {
+  cancelled: boolean;
+}
+
+export interface RefreshAccountsResponse {
+  data: Array<{ uid: string; ok: boolean }>;
+}
+
+export interface ClearThrottlesResponse {
+  lifted: number;
+}

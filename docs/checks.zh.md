@@ -6,7 +6,7 @@
 
 | 时机 | 检查门 | 重量 | 守护什么 |
 |------|--------|------|----------|
-| 每次提交 | `githooks/pre-commit` | 快 | 代码质量:fmt、secrets、machete、docs 同步、clippy |
+| 每次提交 | `githooks/pre-commit` | 快 | 代码质量:fmt、secrets、machete、docs 同步、前端检查、clippy |
 | 每次分支推送 | `githooks/pre-push` | 重 | 安全、依赖策略、测试 |
 | 每个发布标签 | `githooks/pre-tag` | 轻 | 发布状态:标签↔版本、changelog 形态、干净树、人工清单 |
 | 每次 PR / main 推送 | `ci.yml` | 全 | 确定性门、release 构建、三平台测试、镜像 smoke test、workflow/hook lint |
@@ -22,15 +22,26 @@ pre-commit 是每次提交的快循环;pre-push 运行重检查;pre-tag 是简�
 
 ## 工具
 
-检查门依赖四个外部工具;`just setup` 会自动安装缺失的(并激活 git hook):
+检查门依赖四个 cargo 工具外加 Bun;`just setup` 会自动安装缺失的(并激活
+git hook)、按 `.bun-version` 安装固定版本的 Bun,并在 `web/` 执行
+`bun install --frozen-lockfile`:
 
 ```bash
 cargo install cargo-machete cargo-audit cargo-outdated cargo-deny --locked
+export BUN_INSTALL="$HOME/.local"
+curl -fsSL https://bun.sh/install | bash -s "bun-v$(cat .bun-version)"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 `cargo fmt` 和 `cargo clippy` 由 `rust-toolchain.toml` 声明的工具链自带。CI
 安装 `cargo-machete`、`cargo-audit` 和 `cargo-deny`;定时安全流程还会安装
-`cargo-outdated`,用于提示依赖新鲜度。
+`cargo-outdated`,用于提示依赖新鲜度。每个使用共享
+`.github/actions/rust-setup` action 的 job 还会经 `setup-bun` 安装固定版本的
+Bun、读取 `.bun-version` 并执行 `bun install --frozen-lockfile`。
+`build.rs` 在前端源码变化时运行 `bun run build`,所以 `cargo build`、
+`cargo test`、`just verify`、`just build-release`、`just image` 和
+`just web-check` 都需要同一套 setup。编译后的二进制内嵌构建好的控制台;
+生产环境不需要 Bun、Node 或静态目录。
 
 镜像 recipe(`just image`)额外需要 `musl-gcc`(Debian/Ubuntu 上的
 `musl-tools` 包)、`rustup`,以及 `docker` 或 `podman`;它只能在 Linux 上运行。
@@ -44,7 +55,7 @@ CI 与 release 的镜像 job 会安装 `musl-tools`。
 
 | 位置 | 运行 | 跳过 |
 |------|------|------|
-| `githooks/pre-commit` | `githooks/check-secrets`、`githooks/check-docs` | `cargo fmt`、`cargo machete`、`cargo clippy` |
+| `githooks/pre-commit` | `githooks/check-secrets`、`githooks/check-docs` | `cargo fmt`、`cargo machete`、`just web-check`、`cargo clippy` |
 | `githooks/pre-push` | `githooks/check-docs` | `cargo audit`、`cargo deny`、`cargo test` |
 | CI docs job | `githooks/check-secrets`(diff range)、`githooks/check-docs` | Rust 工具链与测试 |
 | CI lint job | `actionlint`、`shellcheck`、`tests/check-docs.sh` | 无 |
@@ -66,6 +77,7 @@ workflow/hook lint。
 | 2 | secrets | `githooks/check-secrets` | 暂存区密钥扫描 |
 | 3 | machete | `cargo machete` | 未使用的依赖 |
 | 4 | docs | `githooks/check-docs` | 文档与代码对齐 |
+| 4b | 前端 | `just web-check` | 严格 TypeScript + Bun 测试 |
 | 5 | clippy | `cargo clippy --all-targets --all-features -- -D warnings` | 严格 lint |
 
 某一行必须出现密钥形态的字符串时(如密钥格式说明文档),在该行加
@@ -110,7 +122,7 @@ commit 在 `main` 上,重跑确定性门与依赖策略,然后才构建产物。
 
 - `rust gates` 扫描 range 里的密钥,然后运行 `.github/actions/rust-gates`:
   `just verify`、`just build-release`、`just deps`,并用 `just image` 构建
-  静态 musl GHCR 镜像;
+  静态 musl GHCR 镜像;共享 setup 同时安装固定版本 Bun 与前端依赖;
 - `platform tests` 在 `macos-26` 和 `windows-2022` 上运行
   `cargo test --locked`;
 - `lint` 运行 `actionlint`、`shellcheck -x githooks/* tests/check-docs.sh` 和
@@ -127,8 +139,8 @@ PR 不会因为等一个永远不会出现的检查而卡住。同样出于这�
 workflow 级 `paths-ignore`:必需的 context 必须在每个 PR 上存在。
 
 `just check` 是本地 hook 入口(pre-commit + pre-push)。`just verify` 是 CI 与
-release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、带锁文件的
-测试。它不包含依赖网络的审计与新鲜度门。
+release preflight 使用的、无 Git 上下文的子集:fmt、docs、`just web-check`、
+clippy、带锁文件的测试。它不包含依赖网络的审计与新鲜度门。
 
 ## 定时安全
 
@@ -142,6 +154,7 @@ release preflight 使用的、无 Git 上下文的子集:fmt、docs、clippy、�
 ```bash
 just check              # 本地 hook:pre-commit + pre-push
 just verify             # CI/release 确定性门(不含网络审计)
+just web-check          # 嵌入控制台的严格 TypeScript + Bun 测试
 just build-release      # release profile(LTO/panic=abort/strip)
 just image              # 静态 musl 二进制 + scratch GHCR 镜像(smoke test)
 just deps               # machete + audit + deny

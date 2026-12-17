@@ -335,6 +335,36 @@ else
   errors=$((errors + 1))
 fi
 
+# 16) frontend/Bun build wiring: the pinned runtime, shared setup, and the
+#     web-check gate both the local hooks and CI run.
+if [ -s .bun-version ]; then
+  echo "  ok    .bun-version pins the frontend toolchain"
+else
+  fail ".bun-version is missing or empty"
+fi
+expect "shared setup installs Bun" .github/actions/rust-setup/action.yml 'oven-sh/setup-bun'
+expect "shared setup reads .bun-version" .github/actions/rust-setup/action.yml 'bun-version-file: .bun-version'
+expect "shared setup installs frontend deps" .github/actions/rust-setup/action.yml 'bun install --frozen-lockfile'
+expect "just setup installs frontend deps" justfile 'bun install --frozen-lockfile'
+expect "justfile defines web-check" justfile 'web-check:'
+expect "just verify runs web-check" justfile 'just web-check'
+expect "pre-commit runs web-check" githooks/pre-commit 'just web-check'
+if [ -f web/bun.lock ] && [ -f web/package.json ]; then
+  echo "  ok    web/bun.lock and web/package.json are present"
+else
+  fail "web/bun.lock or web/package.json is missing"
+fi
+for page in docs/checks.md docs/checks.zh.md; do
+  expect "Bun documented ($page)" "$page" 'Bun'
+  expect ".bun-version documented ($page)" "$page" '.bun-version'
+  expect "web-check documented ($page)" "$page" 'just web-check'
+done
+for page in docs/structure.md docs/structure.zh.md; do
+  expect "build.rs documented ($page)" "$page" 'build.rs'
+  expect "web/ documented ($page)" "$page" 'web/'
+  expect "bun.lock documented ($page)" "$page" 'bun.lock'
+done
+
 # soft notice: placeholders are expected in the template repo itself
 if grep -qF '{{' README.md README.zh.md; then
   echo "  note: {{...}} placeholders still present (normal for this template repo)"

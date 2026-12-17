@@ -14,9 +14,9 @@
 
 ## 范围
 
-网关只服务国内版 WorkBuddy 账号。浏览器控制面板计划作为首要配置入口，后端契约见
-[面板契约](docs/panel.zh.md)，前端代码尚未开始。多 API Key 权限分发、媒体生成、
-用量流水、更新检查、其他 provider 和国际版仍不在范围内。
+网关只服务国内版 WorkBuddy 账号。它的中英双语控制台嵌入单二进制，直接挂在 `/`；
+设计、构建和运维说明见 [控制面板](docs/panel.zh.md)。多 API Key 权限分发、媒体
+生成、用量流水、更新检查、其他 provider 和国际版仍不在范围内。
 
 本工程做的事：
 
@@ -37,6 +37,10 @@
   的积分快照；`manual` 按运维设置的每个账号优先级排序。两种模式都保持会话粘滞，
   让上游提示缓存继续命中；`GET`/`PATCH /admin/pool` 可以查看或切换持久化的模式、
   清空旧绑定。
+- **控制面板**：嵌入单二进制的单屏中英双语控制台，挂在 `/`。支持管理员口令登录、
+  首次强制改密、设备码登录或导入凭证、实时账号池管理、创建/撤销 API Key、池模式、
+  福利开关和展示模型设置、手动运行福利，以及带实时日志尾、统计、模型冷却、配额窗口
+  与只读部署信息的底部抽屉。内置中英切换与浅色/深色（默认跟随系统）主题。
 - **运维路由**：`/admin/*` 是首要配置入口，首启不需要配置文件。它实时管理池子
   （导入、列表、启停、退役、刷新），创建和撤销 API Key，并把模型列表、池模式、
   福利开关等面板偏好持久化；口令在第一次启动时生成并只打印一次。刷新令牌或重新
@@ -49,9 +53,8 @@
 
 ## 项目约束
 
-- 六个功能组都服务于这个国区 WorkBuddy 反代。浏览器控制面板已列入计划（后端契约见
-  [docs/panel.zh.md](docs/panel.zh.md)，前端代码尚未开始）。其他 provider、国际版、
-  多 API Key 权限、媒体生成、用量流水和更新检查仍不在范围内。
+- 六个功能组都服务于这个国区 WorkBuddy 反代，控制面板是首要配置入口。其他
+  provider、国际版、多 API Key 权限、媒体生成、用量流水和更新检查仍不在范围内。
 - 真实账号验证只使用 `/v1/models` 标记为 `isFree` 的模型，不使用付费模型做测试。
 - 真实账号验证走自己账号的设备码流程。静态 `ck_` / `pt_` API Key 会被明确
   拒绝，只支持 OAuth 凭证。凭证、token 和管理会话不进入仓库、文档和聊天。
@@ -75,6 +78,8 @@
   Windows x86_64）、SHA-256 文件、CycloneDX SBOM、构建证明与 GHCR 镜像
   （见 [Release](docs/release.zh.md)）。
 - Rust 2024 edition。
+- 前端工具链：Bun 的版本固定在 `.bun-version`，由 `just setup` 安装；Vite 在
+  编译期构建控制台，发布二进制运行时不依赖 JavaScript 运行时或静态目录。
 
 ## 快速开始
 
@@ -82,10 +87,11 @@
 git clone https://github.com/ardeyouxipianyi/wb2api.git
 cd wb2api
 
-# 每个 clone 一次性 setup：激活 hooks + 安装缺失的检查工具
+# 每个 clone 一次性 setup：激活 hooks + 安装 Rust 工具和固定版本 Bun
 just setup   # （或手动：git config core.hooksPath githooks）
 
 cargo run -- serve
+# 在浏览器打开控制台：http://127.0.0.1:8788/
 
 # 随时跑一遍完整的本地检查链（pre-commit + pre-push）
 just check
@@ -121,8 +127,8 @@ curl -s -X POST localhost:8788/admin/accounts \
 [使用](docs/usage.zh.md) 走完整条运维路径：初始口令和它签发的会话、管理路由、
 守着两半界面的静态与面板托管 API Key 及管理密钥、`/v1/models` 怎么在上游各
 agent 的模型列表之间挑、每种路由家族一个可跑的例子，以及凭证失败时账号队列会
-怎么做。[面板契约](docs/panel.zh.md)
-是浏览器控制面板的后端契约和待讨论设计问题；控制面板计划作为首要配置入口。
+怎么做。[控制面板](docs/panel.zh.md) 说明嵌入控制台的界面、API 用法、构建流程与
+开发方式。
 
 ## 文档
 
@@ -130,7 +136,7 @@ agent 的模型列表之间挑、每种路由家族一个可跑的例子，以�
 |------|------|
 | [docs/architecture.zh.md](docs/architecture.zh.md) | 模块布局、请求流转、扩展点、配置 |
 | [docs/usage.zh.md](docs/usage.zh.md) | 运维路径：账号、模型、端点、排查 |
-| [docs/panel.zh.md](docs/panel.zh.md) | 控制面板后端契约、首启流程和待讨论的设计问题 |
+| [docs/panel.zh.md](docs/panel.zh.md) | 嵌入控制台：界面、API 契约、构建与开发 |
 | [docs/using-this-template.zh.md](docs/using-this-template.zh.md) | 本工程的来源，以及如何继续派生 |
 | [docs/checks.zh.md](docs/checks.zh.md) | 门禁、docs-only 路径、分层 hook、CI |
 | [docs/lint-policy.zh.md](docs/lint-policy.zh.md) | 每条 lint 及其级别、豁免规则 |

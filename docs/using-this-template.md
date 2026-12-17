@@ -22,11 +22,15 @@ applied again.
 | 7 | `CHANGELOG.md` | history reset; the project starts under `## [Unreleased]`. |
 | 8 | `LICENSE` | MIT license and copyright holder. |
 | 9 | `.gitignore` | added `/accounts/` (runtime credentials) and `/reference/` (local clone of the upstream reference project). |
+| 10 | `web/`, `.bun-version`, `build.rs` | project UI: an embedded Vite + React + TypeScript + Tailwind control panel built by Bun and embedded into the binary. `.bun-version` pins Bun; `web/dist` and `web/node_modules` stay untracked. |
 
 Everything else is the template as shipped: `rust-toolchain.toml`, the
 `deny.toml` policy beyond the changes listed above, `Containerfile`,
-`.editorconfig`, `githooks/*` beyond the one assertion, `.github/**` (workflows,
-composite actions, `targets.json`, `dependabot.yml`) and `tests/check-docs.sh`.
+`.editorconfig`, `githooks/*` beyond the assertion above, `.github/**` (workflows,
+composite actions, `targets.json`, `dependabot.yml`, beyond installing pinned
+Bun in the shared Rust setup) and `tests/check-docs.sh`. A derived project that
+keeps the console keeps `web/`, `.bun-version` and `build.rs` together and
+leaves `web/dist` untracked.
 
 ## Deriving another project from this one
 

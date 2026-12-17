@@ -6,7 +6,7 @@ Checks run at five points:
 
 | Moment | Gate | Weight | What it guards |
 |--------|------|--------|----------------|
-| every commit | `githooks/pre-commit` | fast | code quality: fmt, secrets, machete, docs sync, clippy |
+| every commit | `githooks/pre-commit` | fast | code quality: fmt, secrets, machete, docs sync, frontend check, clippy |
 | every branch push | `githooks/pre-push` | heavy | security, dependency policy, tests |
 | every release tag | `githooks/pre-tag` | light | release state: tag↔version, changelog shape, clean tree, advisory checklist |
 | every PR / main push | `ci.yml` | full | deterministic gates, release build, three-platform tests, image smoke test, workflow/hook lint |
@@ -26,17 +26,28 @@ ordinary development commit.
 
 ## Tools
 
-The gates use four external tools; `just setup` installs any that are missing
-(and activates the git hooks):
+The gates use four cargo tools plus Bun; `just setup` installs any that are
+missing (and activates the git hooks), installs the Bun version pinned by
+`.bun-version`, and runs `bun install --frozen-lockfile` in `web/`:
 
 ```bash
 cargo install cargo-machete cargo-audit cargo-outdated cargo-deny --locked
+export BUN_INSTALL="$HOME/.local"
+curl -fsSL https://bun.sh/install | bash -s "bun-v$(cat .bun-version)"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 `cargo fmt` and `cargo clippy` come with the toolchain declared in
 `rust-toolchain.toml`. CI installs `cargo-machete`, `cargo-audit` and
-`cargo-deny`; the scheduled security workflow also installs
-`cargo-outdated` for its advisory freshness line.
+`cargo-deny`; the scheduled security workflow also installs `cargo-outdated`
+for its advisory freshness line. Every job that uses the shared
+`.github/actions/rust-setup` action additionally installs the pinned Bun via
+`setup-bun`, reads `.bun-version`, and runs `bun install --frozen-lockfile`.
+`build.rs` runs `bun run build` when the frontend sources change, so the same
+setup is required by `cargo build`, `cargo test`, `just verify`,
+`just build-release`, `just image` and `just web-check`. The compiled binary
+embeds the built console; production needs neither Bun nor Node nor a static
+directory.
 
 The image recipe (`just image`) additionally needs `musl-gcc` (the
 `musl-tools` package on Debian/Ubuntu), `rustup`, and `docker` or `podman`;
@@ -50,7 +61,7 @@ anything and take a two-gate path instead:
 
 | Where | Runs | Skips |
 |-------|------|-------|
-| `githooks/pre-commit` | `githooks/check-secrets`, `githooks/check-docs` | `cargo fmt`, `cargo machete`, `cargo clippy` |
+| `githooks/pre-commit` | `githooks/check-secrets`, `githooks/check-docs` | `cargo fmt`, `cargo machete`, `just web-check`, `cargo clippy` |
 | `githooks/pre-push` | `githooks/check-docs` | `cargo audit`, `cargo deny`, `cargo test` |
 | CI docs job | `githooks/check-secrets` (diff range), `githooks/check-docs` | Rust toolchain and tests |
 | CI lint job | `actionlint`, `shellcheck`, `tests/check-docs.sh` | nothing |
@@ -75,6 +86,7 @@ code.
 | 2 | secrets | `githooks/check-secrets` | secret scan on staged changes |
 | 3 | machete | `cargo machete` | unused dependencies |
 | 4 | docs | `githooks/check-docs` | docs ↔ code alignment |
+| 4b | frontend | `just web-check` | strict TypeScript + Bun tests |
 | 5 | clippy | `cargo clippy --all-targets --all-features -- -D warnings` | strict lints |
 
 Lines that must carry a secret-shaped string (e.g. key-format documentation)
@@ -124,7 +136,8 @@ changes:
 
 - `rust gates` scans the range for secrets, then runs `.github/actions/rust-gates`:
   `just verify`, `just build-release`, `just deps`, and a static musl GHCR
-  image build with `just image`;
+  image build with `just image`; the shared setup also installs pinned Bun and
+  the frontend dependencies;
 - `platform tests` runs `cargo test --locked` on `macos-26` and `windows-2022`;
 - `lint` runs `actionlint`, `shellcheck -x githooks/* tests/check-docs.sh`, and
   the `check-docs` self-test.
@@ -142,8 +155,8 @@ appears. For the same reason the workflow does not use workflow-level
 
 `just check` is the local hook entry point (pre-commit + pre-push).
 `just verify` is the context-free subset CI and release preflight use: fmt,
-docs, clippy, and tests with the lockfile. It leaves out the network-dependent
-audit and freshness gates.
+docs, `just web-check`, clippy, and tests with the lockfile. It leaves out the
+network-dependent audit and freshness gates.
 
 ## Scheduled security
 
@@ -158,6 +171,7 @@ dispatch. It re-checks the unchanged tree with `cargo audit` and
 ```bash
 just check              # local hooks: pre-commit + pre-push
 just verify             # deterministic CI/release gates (no network audit)
+just web-check          # strict TypeScript + Bun tests for the embedded panel
 just build-release      # release profile (LTO/panic=abort/strip)
 just image              # static musl binary + scratch GHCR image (smoke-tested)
 just deps               # machete + audit + deny

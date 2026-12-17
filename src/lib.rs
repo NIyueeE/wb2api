@@ -28,6 +28,7 @@
 //! | [`catalog`] | the upstream model catalogue and `/v1/models` entries |
 //! | [`upstream`] | the chat channel: body building, failover, SSE folding |
 //! | [`api`] | the HTTP router: `OpenAI` / Claude endpoints plus `/admin` |
+//! | [`web`] | the browser control panel embedded at `/` and its static routes |
 //! | [`welfare`] | the daily welfare cycle, routines and Beijing-day due state |
 //! | [`scheduler`] | the background due loop, token refresh and auto credit sweep |
 //!
@@ -67,6 +68,7 @@ mod storage;
 pub mod store;
 pub mod throttle;
 pub mod upstream;
+pub mod web;
 pub mod welfare;
 
 pub use account::Account;

@@ -32,6 +32,9 @@ cargo machete
 echo "==> docs alignment (githooks/check-docs)"
 githooks/check-docs
 
+echo "==> frontend check (just web-check)"
+just web-check
+
 echo "==> cargo clippy (strict lints from Cargo.toml)"
 cargo clippy --all-targets --all-features -- -D warnings
 

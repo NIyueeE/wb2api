@@ -5,10 +5,16 @@ This repository runs a layered check pipeline. Keep it green.
 ## Setup
 
 ```bash
-just setup        # activate git hooks + install missing check tools
+just setup        # activate hooks, install check tools, pinned Bun and web deps
 just check        # run the local hooks (pre-commit + pre-push)
 just verify       # run the deterministic CI/release gates (no network audit)
 ```
+
+The embedded control panel lives under `web/`. `just web-dev` runs Vite beside
+`wb2api serve`; `just web-check` runs strict TypeScript and Bun tests;
+`just web-build` builds it once. Cargo builds run `bun run build` through
+`build.rs` when the frontend sources change, so Bun and the installed
+`web/node_modules` are needed for `cargo build`, `cargo test` and `cargo clippy`.
 
 ## Check gates
 
@@ -16,8 +22,9 @@ Details and the full gate tables: [docs/checks.md](docs/checks.md) (简体中文
 [docs/checks.zh.md](docs/checks.zh.md)).
 
 - pre-commit (fast): `cargo fmt --check`, `cargo machete`, docs↔code
-  alignment (`githooks/check-docs`), strict clippy; a docs-only change runs
-  the secret scan and the docs gate only
+  alignment (`githooks/check-docs`), frontend typecheck/tests
+  (`just web-check`), strict clippy; a docs-only change runs the secret scan
+  and the docs gate only
 - pre-push (heavy): `cargo audit`, `cargo deny check`, `cargo test`; a
   docs-only push runs the docs gate only; `cargo outdated` is advisory in the
   scheduled security workflow

@@ -15,11 +15,11 @@ primary account.
 
 ## Scope
 
-The gateway serves China WorkBuddy accounts only. The browser control panel is
-planned as the primary configuration entry; its backend contract is in
-[docs/panel.md](docs/panel.md), and no frontend code is written yet. Scoped
-multi-key permissions, media generation, a usage ledger, an update checker,
-other providers and the international region stay out of scope.
+The gateway serves China WorkBuddy accounts only. Its bilingual browser control
+panel is embedded in the single binary and served at `/`; the design, build and
+operator guide is [docs/panel.md](docs/panel.md). Scoped multi-key permissions,
+media generation, a usage ledger, an update checker, other providers and the
+international region stay out of scope.
 
 What the crate does:
 
@@ -45,6 +45,13 @@ What the crate does:
   `manual` follows the operator's per-account priority. Both keep conversation
   stickiness so the upstream prompt cache stays warm; `GET`/`PATCH /admin/pool`
   inspect or switch the persisted mode and clear stale bindings.
+- **Control panel**: a single-screen bilingual console embedded in the binary
+  at `/`. It signs in with the admin password, changes the bootstrap password,
+  adds accounts by device-code login or import, manages the pool live, creates
+  and revokes API keys, edits pool mode, welfare automation and advertised
+  models, runs welfare by hand, and exposes a live log tail with stats, model
+  cooldowns, quota windows and read-only deployment info. Chinese/English and
+  light/dark (system-following by default) are built in.
 - **Operator routes**: `/admin/*` is the primary configuration entry and needs
   no config file for a first start. It manages the pool live (import, list,
   enable/disable, retire, refresh), creates and revokes API keys, and persists
@@ -60,11 +67,10 @@ What the crate does:
 
 ## Project constraints
 
-- All six feature groups serve this China WorkBuddy reverse proxy. The browser
-  control panel is planned (backend contract in [docs/panel.md](docs/panel.md),
-  no frontend code yet). Other providers, the international service, scoped
-  multi-key permissions, media generation, a usage ledger and an update checker
-  stay out of scope.
+- All six feature groups serve this China WorkBuddy reverse proxy, with its
+  embedded control panel as the primary configuration entry. Other providers,
+  the international service, scoped multi-key permissions, media generation, a
+  usage ledger and an update checker stay out of scope.
 - Live validation uses a model that `/v1/models` marks `isFree`. Paid models
   are not used for tests.
 - A real-account check uses the device-code flow on an account you own.
@@ -93,6 +99,9 @@ What the crate does:
   a CycloneDX SBOM, build attestations and a GHCR image
   (see [Release](docs/release.md)).
 - Rust 2024 edition.
+- Frontend toolchain: Bun is pinned in `.bun-version` and installed by
+  `just setup`; Vite builds the console at compile time so the release binary
+  needs no JavaScript runtime or static directory.
 
 ## Quick start
 
@@ -100,10 +109,11 @@ What the crate does:
 git clone https://github.com/ardeyouxipianyi/wb2api.git
 cd wb2api
 
-# one-time setup per clone: activate hooks + install missing tools
+# one-time setup per clone: activate hooks + install Rust tools and pinned Bun
 just setup   # (or manually: git config core.hooksPath githooks)
 
 cargo run -- serve
+# open the control panel at http://127.0.0.1:8788/
 
 # run the full local check chain (pre-commit + pre-push) any time
 just check
@@ -143,9 +153,9 @@ curl -s -X POST localhost:8788/admin/accounts \
 the sessions it mints, the admin routes, the static and panel-managed API keys
 and admin keys that guard the two halves of the surface, how `/v1/models` picks
 between the upstream's per-agent model lists, a worked example per route family,
-and what the account queue does when a credential fails. [Panel contract](docs/panel.md) is the backend contract
-and open design questions for the browser control panel, which is planned as
-the primary configuration entry.
+and what the account queue does when a credential fails. [Control panel](docs/panel.md)
+describes the embedded console, its API usage, build pipeline and development
+workflow.
 
 ## Documentation
 
@@ -153,7 +163,7 @@ the primary configuration entry.
 |----------|---------|
 | [docs/architecture.md](docs/architecture.md) | module layout, request flow, extension points, configuration |
 | [docs/usage.md](docs/usage.md) | the operator path: accounts, models, endpoints, troubleshooting |
-| [docs/panel.md](docs/panel.md) | control-panel backend contract, first-run flow and open design questions |
+| [docs/panel.md](docs/panel.md) | embedded control panel: screens, API contract, build and development |
 | [docs/using-this-template.md](docs/using-this-template.md) | where this project came from, and how to derive further |
 | [docs/checks.md](docs/checks.md) | the gates, docs-only path, layered hooks, CI |
 | [docs/lint-policy.md](docs/lint-policy.md) | every lint and its level, waiver rules |

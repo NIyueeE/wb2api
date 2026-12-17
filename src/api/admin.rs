@@ -1098,5 +1098,10 @@ fn summary(account: &Account) -> serde_json::Value {
         "lastActivityReport": account.last_activity_report,
         "lastError": account.last_error,
         "source": account.source,
+        "welfare": {
+            "day": &account.welfare.day,
+            "done": &account.welfare.done,
+            "attempts": &account.welfare.attempts,
+        },
     })
 }
