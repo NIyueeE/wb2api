@@ -250,6 +250,40 @@ impl UpstreamChunk {
     }
 }
 
+/// A comparable token total for one usage block.
+///
+/// The trailing usage frame is normally the largest, but a stream that omits
+/// `total_tokens` still carries prompt/completion counts. Falling back to their
+/// sum keeps a summary-only frame from looking like zero usage.
+#[must_use]
+pub fn usage_total(usage: &serde_json::Value) -> i64 {
+    if let Some(total) = usage
+        .get("total_tokens")
+        .and_then(serde_json::Value::as_i64)
+    {
+        return total;
+    }
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| usage.get(*key).and_then(serde_json::Value::as_i64))
+            .unwrap_or(0)
+    };
+    pick(&["prompt_tokens", "input_tokens", "input_tokens_total"]).saturating_add(pick(&[
+        "completion_tokens",
+        "output_tokens",
+        "output_tokens_total",
+    ]))
+}
+
+/// Whether an incoming usage block supersedes the one already held.
+#[must_use]
+pub(crate) fn supersedes_usage(
+    current: Option<&serde_json::Value>,
+    incoming: &serde_json::Value,
+) -> bool {
+    current.is_none_or(|current| usage_total(incoming) >= usage_total(current))
+}
+
 /// Renames the upstream's older `reasoning` delta field onto the name the
 /// client protocols use.
 fn normalize_reasoning_alias(value: &mut serde_json::Value) {
@@ -373,16 +407,7 @@ impl ChunkFolder {
         if let Some(block) = chunk.usage() {
             // The trailing frame carries the largest total, so an in-band block
             // never overwrites a better one.
-            let incoming = block
-                .get("total_tokens")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            let current = self
-                .usage
-                .as_ref()
-                .and_then(|u| u.get("total_tokens").and_then(serde_json::Value::as_i64))
-                .unwrap_or(0);
-            if incoming >= current {
+            if supersedes_usage(self.usage.as_ref(), block) {
                 self.usage = Some(block.clone());
             }
         }

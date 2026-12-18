@@ -105,13 +105,11 @@ pub fn funding_tier(account: &Account, now: i64) -> (FundingTier, Option<i64>) {
         return (FundingTier::Unknown, None);
     };
     if credits.partial {
-        return if credits.has_spendable_at(now) {
-            (FundingTier::Unknown, None)
-        } else if credits.updated_at > 0 {
-            (FundingTier::Empty, None)
-        } else {
-            (FundingTier::Unknown, None)
-        };
+        // A snapshot assembled from summary totals while a package list was
+        // unavailable has no reliable expiry or package detail. It is unknown,
+        // never "known empty", so auto mode keeps the account eligible while
+        // the snapshot is refreshed.
+        return (FundingTier::Unknown, None);
     }
     if credits.packages.is_empty() {
         if credits.remain > 0.0 {

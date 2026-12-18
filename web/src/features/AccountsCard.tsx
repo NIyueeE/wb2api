@@ -574,7 +574,7 @@ export function AccountsCard(props: AccountsCardProps) {
                     <ActionMenu label={`${t("common.more")} · ${name}`}>
                       <MenuItem
                         icon={<Play size={14} aria-hidden="true" />}
-                        disabled={isPending}
+                        disabled={isPending || !account.personalWelfare || !account.tasksEnabled}
                         onSelect={() => props.onRunWelfare(account)}
                       >
                         {t("accounts.runWelfare")}
@@ -648,7 +648,9 @@ export function AccountsCard(props: AccountsCardProps) {
                           <Button
                             size="sm"
                             variant="ghost"
-                            disabled={isPending}
+                            disabled={
+                              isPending || !account.personalWelfare || !account.tasksEnabled
+                            }
                             onClick={() => props.onRunWelfare(account)}
                           >
                             <Play size={12} aria-hidden="true" />

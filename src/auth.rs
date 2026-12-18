@@ -31,6 +31,8 @@ const REFRESH_PATH: &str = "/v2/plugin/auth/token/refresh";
 const LOGIN_PENDING: i64 = 11217;
 /// How long a login `state` stays valid.
 const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// How many login states may be pending at once.
+const MAX_PENDING_LOGINS: usize = 64;
 
 /// One in-flight login.
 #[derive(Debug, Clone)]
@@ -106,6 +108,15 @@ impl AuthFlow {
                 detail: format!("auth/state returned no state or authUrl: {payload}"),
             });
         }
+        let lower_url = auth_url.trim_start().to_ascii_lowercase();
+        if !(lower_url.starts_with("http://") || lower_url.starts_with("https://"))
+            || auth_url.chars().any(char::is_control)
+        {
+            return Err(Error::Upstream {
+                status: 200,
+                detail: "auth/state returned an unsupported authUrl scheme".to_owned(),
+            });
+        }
         let login = PendingLogin {
             state,
             auth_url,
@@ -114,6 +125,15 @@ impl AuthFlow {
             started_at: Instant::now(),
         };
         if let Ok(mut pending) = self.pending.lock() {
+            pending.retain(|_, entry| entry.started_at.elapsed() < LOGIN_TTL);
+            while pending.len() >= MAX_PENDING_LOGINS
+                && let Some(oldest) = pending
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.started_at)
+                    .map(|(state, _)| state.clone())
+            {
+                pending.remove(&oldest);
+            }
             pending.insert(login.state.clone(), login.clone());
         }
         Ok(login)
@@ -390,9 +410,10 @@ impl AuthFlow {
     /// The logins currently in flight.
     #[must_use]
     pub fn pending(&self) -> Vec<PendingLogin> {
-        self.pending
-            .lock()
-            .map_or_default(|pending| pending.values().cloned().collect())
+        self.pending.lock().map_or_default(|mut pending| {
+            pending.retain(|_, entry| entry.started_at.elapsed() < LOGIN_TTL);
+            pending.values().cloned().collect()
+        })
     }
 }
 

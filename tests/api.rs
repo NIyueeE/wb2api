@@ -2267,6 +2267,30 @@ async fn a_body_without_a_routine_runs_the_whole_cycle() {
     );
 }
 
+#[tokio::test]
+async fn manual_welfare_refuses_a_task_disabled_account() {
+    let app = admin_app("welfare-task-disabled");
+    let (status, body) = send(
+        app.clone(),
+        "PATCH",
+        "/admin/accounts/seeded-1",
+        Some(serde_json::json!({"tasksEnabled": false})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        app,
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "seeded-1", "routine": "checkin"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("tasksEnabled"), "{body}");
+}
+
 // ---------------------------------------------------------------------------
 // The stats route: since-start counters, counted where they are known.
 // ---------------------------------------------------------------------------

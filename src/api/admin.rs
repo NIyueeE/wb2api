@@ -447,7 +447,10 @@ pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap)
         .filter(Account::needs_refresh)
         .collect();
     let mut results = Vec::with_capacity(targets.len());
-    for account in targets {
+    for (index, account) in targets.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(state.settings.welfare_gap).await;
+        }
         let uid = account.uid.clone();
         let ok = state
             .auth
@@ -581,6 +584,16 @@ pub async fn welfare(
     }
     let targets: Vec<Account> = match body.uid.as_deref() {
         Some(uid) => match find(&state.pool, uid) {
+            Some(account) if !account.has_personal_welfare() => {
+                return bad_request(format!(
+                    "account {uid} has no personal welfare system (enterprise accounts and static API keys are skipped)"
+                ));
+            }
+            Some(account) if !account.tasks_enabled => {
+                return bad_request(format!(
+                    "welfare tasks are disabled for account {uid}; enable tasksEnabled first"
+                ));
+            }
             Some(account) => vec![account],
             None => return not_found(format!("no account with uid {uid}")),
         },
@@ -603,6 +616,7 @@ pub async fn welfare(
         if index > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        let account = refresh_before_welfare(&state, account).await;
         results.push(run_one(&state.pool, &state.welfare, account, &plan).await);
     }
     Json(serde_json::json!({
@@ -614,6 +628,41 @@ pub async fn welfare(
             .collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+/// Refreshes a near-expiry token before a manual welfare cycle.
+///
+/// The scheduler does the same before every due pass; a manual run bypasses
+/// the scheduler, so without this an account whose token is already near or
+/// past expiry would fail every routine with 401 instead of refreshing first.
+async fn refresh_before_welfare(state: &AppState, mut account: Account) -> Account {
+    if account.token_expired
+        || !account.needs_refresh()
+        || account.refresh_token.is_empty()
+        || crate::credits::is_api_key(&account.access_token)
+    {
+        return account;
+    }
+    match state
+        .auth
+        .refresh_for(&state.pool, &account.uid, &account.access_token)
+        .await
+    {
+        Ok(updated) => {
+            tracing::info!(
+                "refreshed the token of {} before manual welfare",
+                account.uid
+            );
+            account = updated;
+        }
+        Err(err) => {
+            tracing::warn!(
+                "the token refresh before manual welfare failed for {}: {err}",
+                account.uid
+            );
+        }
+    }
+    account
 }
 
 /// Runs one account's cycle through the shared path and shapes the answer.

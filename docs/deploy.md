@@ -14,7 +14,7 @@ three supported deployment paths:
 Both container manifests pull the published image directly from GitHub
 Container Registry (`ghcr.io/niyueee/wb2api`); they never build a local image. Images and
 release archives are created by `v*` releases ([Release](release.md)); the
-current release is `v0.1.1`. The repository is public, so its GitHub Release,
+current release is `v0.1.2`. The repository is public, so its GitHub Release,
 download links, SBOM, attestations and GHCR image are public and need no
 GitHub login. `:latest` follows stable releases, while prereleases publish only
 their `vX.Y.Z-rc.N` tag. Pin a version tag for production.
@@ -118,11 +118,11 @@ matching checksum named `<name>.sha256` (for example
 | macOS x86_64 | `wb2api-x86_64-apple-darwin.tar.gz` |
 | Windows x86_64 | `wb2api-x86_64-pc-windows-msvc.zip` |
 
-Download, verify and install the Linux x86_64 archive (replace `v0.1.1` with
+Download, verify and install the Linux x86_64 archive (replace `v0.1.2` with
 the release tag you are deploying):
 
 ```bash
-tag=v0.1.1
+tag=v0.1.2
 release=wb2api-x86_64-unknown-linux-musl
 base="https://github.com/NIyueeE/wb2api/releases/download/${tag}"
 curl -fsSLO "${base}/${release}.tar.gz"

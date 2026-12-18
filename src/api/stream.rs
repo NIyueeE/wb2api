@@ -87,16 +87,7 @@ impl ChatStreamConverter {
             // Usage belongs on a trailing choices-less frame, not on a chunk that
             // also carries choices: strict clients reject the in-band block and
             // then never see the billable numbers.
-            let incoming = usage
-                .get("total_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let current = self
-                .usage
-                .as_ref()
-                .and_then(|u| u.get("total_tokens").and_then(Value::as_i64))
-                .unwrap_or(0);
-            if incoming >= current {
+            if crate::upstream::sse::supersedes_usage(self.usage.as_ref(), usage) {
                 self.usage = Some(usage.clone());
             }
         }
@@ -253,7 +244,9 @@ impl AnthropicStreamConverter {
                 }),
             ));
         }
-        if let Some(usage) = chunk.usage() {
+        if let Some(usage) = chunk.usage()
+            && crate::upstream::sse::supersedes_usage(self.usage.as_ref(), usage)
+        {
             self.usage = Some(usage.clone());
         }
         if let Some(reason) = chunk.finish_reason() {
@@ -411,6 +404,7 @@ impl AnthropicStreamConverter {
             } else {
                 slot_id
             };
+            self.tools[upstream_index].id.clone_from(&id);
             frames.push(frame(
                 "content_block_start",
                 serde_json::json!({
@@ -424,10 +418,11 @@ impl AnthropicStreamConverter {
                 }),
             ));
         }
-        let arguments = std::mem::take(&mut self.tools[upstream_index].arguments);
-        if !arguments.is_empty()
-            && let Some(block) = self.tools[upstream_index].block
-        {
+        if let Some(block) = self.tools[upstream_index].block {
+            let arguments = std::mem::take(&mut self.tools[upstream_index].arguments);
+            if arguments.is_empty() {
+                return frames;
+            }
             frames.push(frame(
                 "content_block_delta",
                 serde_json::json!({
@@ -592,8 +587,10 @@ struct ToolCallItem {
     custom: bool,
     /// The accumulated arguments.
     arguments: String,
-    /// The output index this item occupies.
-    output_index: usize,
+    /// The output index this item occupies once announced.
+    output_index: Option<usize>,
+    /// Whether the added event has been emitted.
+    announced: bool,
 }
 
 /// The state machine behind a Responses API streaming response.
@@ -689,8 +686,13 @@ impl ResponsesStreamConverter {
     /// Feeds one upstream chunk, returning the frames to write.
     pub fn feed(&mut self, chunk: &UpstreamChunk) -> Vec<Frame> {
         let mut frames = self.start();
-        if let Some(usage) = chunk.usage() {
+        if let Some(usage) = chunk.usage()
+            && crate::upstream::sse::supersedes_usage(self.usage.as_ref(), usage)
+        {
             self.usage = Some(usage.clone());
+        }
+        if let Some(reason) = chunk.finish_reason() {
+            self.finish = Some(reason.to_owned());
         }
         let Some(delta) = chunk.delta() else {
             return frames;
@@ -699,9 +701,6 @@ impl ResponsesStreamConverter {
         frames.extend(self.feed_reasoning(&delta));
         frames.extend(self.feed_content(&delta));
         frames.extend(self.feed_tool_calls(&delta));
-        if let Some(reason) = chunk.finish_reason() {
-            self.finish = Some(reason.to_owned());
-        }
         frames
     }
 
@@ -792,142 +791,196 @@ impl ResponsesStreamConverter {
             return frames;
         };
         for call in calls {
-            let index = usize::try_from(call.get("index").and_then(Value::as_u64).unwrap_or(0))
-                .unwrap_or(0);
+            let id_hint = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
             let raw_name = call
                 .get("function")
                 .and_then(|function| function.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !self.tool_calls.iter().any(|item| item.index == index) {
-                let (item, frame) = self.start_tool_call(index, call, raw_name);
-                frames.push(frame);
-                self.tool_calls.push(item);
-            }
-            // The entry exists now; index into the vector rather than holding a
-            // borrow across the `event` calls below.
-            let position = self
-                .tool_calls
-                .iter()
-                .position(|item| item.index == index)
-                .unwrap_or(0);
-            if let Some(frame) = self.apply_tool_delta(position, call, raw_name) {
-                frames.push(frame);
-            }
+            let arguments_chunk = call
+                .get("function")
+                .and_then(|function| function.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let index = self.resolve_tool_index(call, raw_name, id_hint);
+            let position = self.ensure_tool_slot(index, id_hint);
+            frames.extend(self.update_tool_delta(position, raw_name, arguments_chunk, id_hint));
         }
         frames
     }
 
-    /// Announces one new tool call and returns the item and its added frame.
-    fn start_tool_call(
-        &mut self,
-        index: usize,
-        call: &Value,
-        raw_name: &str,
-    ) -> (ToolCallItem, Frame) {
-        let output_index = self.take_output_index();
-        let custom =
-            !raw_name.is_empty() && self.meta.custom_names.iter().any(|known| known == raw_name);
-        let item = ToolCallItem {
+    /// Picks the upstream index for one tool delta, tolerating a missing one.
+    fn resolve_tool_index(&self, call: &Value, raw_name: &str, id_hint: Option<&str>) -> usize {
+        if let Some(index) = call
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+        {
+            return index;
+        }
+        if let Some(id) = id_hint
+            && let Some(item) = self.tool_calls.iter().find(|item| item.call_id == id)
+        {
+            return item.index;
+        }
+        let next_index = self
+            .tool_calls
+            .iter()
+            .map(|item| item.index)
+            .max()
+            .map_or(0, |index| index.saturating_add(1));
+        if !raw_name.is_empty() || self.tool_calls.is_empty() {
+            next_index
+        } else {
+            self.tool_calls.last().map_or(0, |item| item.index)
+        }
+    }
+
+    /// Finds or appends the accumulator for one upstream tool index.
+    fn ensure_tool_slot(&mut self, index: usize, id_hint: Option<&str>) -> usize {
+        if let Some(position) = self.tool_calls.iter().position(|item| item.index == index) {
+            return position;
+        }
+        self.tool_calls.push(ToolCallItem {
             index,
-            item_id: format!(
+            item_id: String::new(),
+            call_id: id_hint.unwrap_or_default().to_owned(),
+            raw_name: String::new(),
+            name: String::new(),
+            namespace: None,
+            custom: false,
+            arguments: String::new(),
+            output_index: None,
+            announced: false,
+        });
+        self.tool_calls.len() - 1
+    }
+
+    /// Applies one tool delta and emits its frames once the call is announced.
+    fn update_tool_delta(
+        &mut self,
+        position: usize,
+        raw_name: &str,
+        arguments_chunk: &str,
+        id_hint: Option<&str>,
+    ) -> Vec<Frame> {
+        let announce = {
+            let slot = &mut self.tool_calls[position];
+            if !slot.announced {
+                if slot.call_id.is_empty()
+                    && let Some(id) = id_hint
+                {
+                    id.clone_into(&mut slot.call_id);
+                }
+                slot.raw_name.push_str(raw_name);
+            }
+            slot.arguments.push_str(arguments_chunk);
+            !slot.announced && !slot.raw_name.is_empty()
+        };
+        if announce {
+            return self.announce_tool_call(position);
+        }
+        if self.tool_calls[position].announced
+            && !self.tool_calls[position].custom
+            && !arguments_chunk.is_empty()
+        {
+            let entry = self.tool_calls[position].clone();
+            return vec![self.event(
+                "response.function_call_arguments.delta",
+                serde_json::json!({
+                    "item_id": entry.item_id,
+                    "output_index": entry.output_index.unwrap_or_default(),
+                    "call_id": entry.call_id,
+                    "delta": arguments_chunk,
+                }),
+            )];
+        }
+        Vec::new()
+    }
+
+    /// Announces one buffered tool call and releases its buffered arguments.
+    fn announce_tool_call(&mut self, position: usize) -> Vec<Frame> {
+        let reserved_index = self.take_output_index();
+        let (item_id, call_id, name, namespace, custom, output_index) = {
+            let slot = &mut self.tool_calls[position];
+            let raw = slot.raw_name.clone();
+            let custom = self.meta.custom_names.iter().any(|known| known == &raw);
+            let name = namespace_of(&raw, &self.meta.namespace_map).unwrap_or_else(|| raw.clone());
+            let namespace = namespace_attribute(&raw, &self.meta.namespace_map);
+            if slot.call_id.is_empty() {
+                slot.call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+            }
+            slot.item_id = format!(
                 "{}_{}",
                 if custom { "ctc" } else { "fc" },
                 uuid::Uuid::new_v4().simple()
-            ),
-            call_id: call
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map_or_else(
-                    || format!("call_{}", uuid::Uuid::new_v4().simple()),
-                    str::to_owned,
-                ),
-            raw_name: raw_name.to_owned(),
-            name: namespace_of(raw_name, &self.meta.namespace_map)
-                .unwrap_or_else(|| raw_name.to_owned()),
-            namespace: namespace_attribute(raw_name, &self.meta.namespace_map),
-            custom,
-            arguments: String::new(),
-            output_index,
+            );
+            slot.custom = custom;
+            slot.name.clone_from(&name);
+            slot.namespace.clone_from(&namespace);
+            slot.output_index = Some(reserved_index);
+            slot.announced = true;
+            (
+                slot.item_id.clone(),
+                slot.call_id.clone(),
+                name,
+                namespace,
+                custom,
+                reserved_index,
+            )
         };
-        let mut added = if item.custom {
+        let mut added = if custom {
             serde_json::json!({
-                "id": item.item_id,
+                "id": item_id,
                 "type": "custom_tool_call",
                 "status": "in_progress",
-                "call_id": item.call_id,
-                "name": item.name,
+                "call_id": call_id,
+                "name": name,
                 "input": "",
             })
         } else {
             serde_json::json!({
-                "id": item.item_id,
+                "id": item_id,
                 "type": "function_call",
                 "status": "in_progress",
-                "call_id": item.call_id,
-                "name": item.name,
+                "call_id": call_id,
+                "name": name,
                 "arguments": "",
             })
         };
-        if let Some(namespace) = &item.namespace {
+        if let Some(namespace) = &namespace {
             added["namespace"] = Value::String(namespace.clone());
         }
-        let frame = self.event(
+        let mut frames = vec![self.event(
             "response.output_item.added",
             serde_json::json!({
                 "output_index": output_index,
                 "item": added,
             }),
-        );
-        (item, frame)
-    }
-
-    /// Applies one delta to an already announced tool call.
-    fn apply_tool_delta(&mut self, position: usize, call: &Value, raw_name: &str) -> Option<Frame> {
-        if !raw_name.is_empty() && self.tool_calls[position].name.is_empty() {
-            raw_name.clone_into(&mut self.tool_calls[position].raw_name);
-            self.tool_calls[position].custom =
-                self.meta.custom_names.iter().any(|known| known == raw_name);
-            self.tool_calls[position].name = namespace_of(raw_name, &self.meta.namespace_map)
-                .unwrap_or_else(|| raw_name.to_owned());
-            self.tool_calls[position].namespace =
-                namespace_attribute(raw_name, &self.meta.namespace_map);
+        )];
+        let arguments = self.tool_calls[position].arguments.clone();
+        if !custom && !arguments.is_empty() {
+            frames.push(self.event(
+                "response.function_call_arguments.delta",
+                serde_json::json!({
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "call_id": call_id,
+                    "delta": arguments,
+                }),
+            ));
         }
-        if let Some(id) = call.get("id").and_then(Value::as_str)
-            && !id.is_empty()
-            && self.tool_calls[position].call_id.starts_with("call_")
-        {
-            id.clone_into(&mut self.tool_calls[position].call_id);
-        }
-        let arguments = call
-            .get("function")
-            .and_then(|function| function.get("arguments"))
-            .and_then(Value::as_str)
-            .filter(|arguments| !arguments.is_empty())?;
-        self.tool_calls[position].arguments.push_str(arguments);
-        let entry = self.tool_calls[position].clone();
-        let event = if entry.custom {
-            "response.custom_tool_call_input.delta"
-        } else {
-            "response.function_call_arguments.delta"
-        };
-        Some(self.event(
-            event,
-            serde_json::json!({
-                "item_id": entry.item_id,
-                "output_index": entry.output_index,
-                "call_id": entry.call_id,
-                "delta": arguments,
-            }),
-        ))
+        frames
     }
 
     /// Emits the closing frames once the upstream stream ends.
     pub fn finish(&mut self) -> Vec<Frame> {
         let mut frames = self.start();
         self.close_reasoning(&mut frames);
-        self.close_tool_calls(&mut frames);
+        let dropped_truncated = self.close_tool_calls(&mut frames);
 
         let reason = self.finish.take().unwrap_or_else(|| "stop".to_owned());
         // A model that spent the whole turn on reasoning and produced no text or
@@ -949,11 +1002,13 @@ impl ResponsesStreamConverter {
         }
         self.close_message(&mut frames);
 
-        let incomplete = reason == "length";
+        let incomplete = reason == "length" || dropped_truncated;
         let mut response = self.response("completed");
         if incomplete {
             response["status"] = Value::String("incomplete".to_owned());
-            response["incomplete_details"] = serde_json::json!({"reason": "max_output_tokens"});
+            if reason == "length" {
+                response["incomplete_details"] = serde_json::json!({"reason": "max_output_tokens"});
+            }
         }
         let event = if incomplete {
             "response.incomplete"
@@ -995,19 +1050,38 @@ impl ResponsesStreamConverter {
     }
 
     /// Closes every complete tool call; half-written arguments are dropped.
-    fn close_tool_calls(&mut self, frames: &mut Vec<Frame>) {
-        self.tool_calls
-            .retain(|entry| !crate::upstream::sse::is_truncated_arguments(&entry.arguments));
+    fn close_tool_calls(&mut self, frames: &mut Vec<Frame>) -> bool {
+        let dropped_truncated = self.tool_calls.iter().any(|entry| {
+            entry.announced && crate::upstream::sse::is_truncated_arguments(&entry.arguments)
+        });
+        self.tool_calls.retain(|entry| {
+            entry.announced && !crate::upstream::sse::is_truncated_arguments(&entry.arguments)
+        });
         let completed_calls = self.tool_calls.clone();
         for entry in completed_calls {
+            let Some(output_index) = entry.output_index else {
+                continue;
+            };
             if entry.custom {
+                let input = unwrap_custom_input(&entry.arguments);
+                if !input.is_empty() {
+                    frames.push(self.event(
+                        "response.custom_tool_call_input.delta",
+                        serde_json::json!({
+                            "item_id": entry.item_id,
+                            "output_index": output_index,
+                            "call_id": entry.call_id,
+                            "delta": input,
+                        }),
+                    ));
+                }
                 frames.push(self.event(
                     "response.custom_tool_call_input.done",
                     serde_json::json!({
                         "item_id": entry.item_id,
-                        "output_index": entry.output_index,
+                        "output_index": output_index,
                         "call_id": entry.call_id,
-                        "input": unwrap_custom_input(&entry.arguments),
+                        "input": input,
                     }),
                 ));
             } else {
@@ -1015,7 +1089,7 @@ impl ResponsesStreamConverter {
                     "response.function_call_arguments.done",
                     serde_json::json!({
                         "item_id": entry.item_id,
-                        "output_index": entry.output_index,
+                        "output_index": output_index,
                         "call_id": entry.call_id,
                         "arguments": entry.arguments,
                     }),
@@ -1024,11 +1098,12 @@ impl ResponsesStreamConverter {
             frames.push(self.event(
                 "response.output_item.done",
                 serde_json::json!({
-                    "output_index": entry.output_index,
+                    "output_index": output_index,
                     "item": tool_call_item(&entry),
                 }),
             ));
         }
+        dropped_truncated
     }
 
     /// Closes the message item, opening an empty one when nothing was produced.
@@ -1113,7 +1188,9 @@ impl ResponsesStreamConverter {
             items.push((index, self.message_item("completed")));
         }
         for call in &self.tool_calls {
-            items.push((call.output_index, tool_call_item(call)));
+            if let Some(index) = call.output_index {
+                items.push((index, tool_call_item(call)));
+            }
         }
         items.sort_by_key(|(index, _)| *index);
         items.into_iter().map(|(_, item)| item).collect()
@@ -1484,6 +1561,72 @@ mod tests {
         assert_eq!(item["type"], "custom_tool_call");
         assert_eq!(item["input"], "ls");
         assert_eq!(item["name"], "exec");
+        let deltas: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame.event.as_deref() == Some("response.custom_tool_call_input.delta"))
+            .map(|frame| frame.data.as_str())
+            .collect();
+        assert_eq!(deltas.len(), 1, "{frames:?}");
+        assert!(
+            deltas[0].contains("\"delta\":\"ls\""),
+            "custom deltas carry the unwrapped input, not the wrapper JSON: {}",
+            deltas[0]
+        );
+    }
+
+    #[test]
+    fn a_tool_call_announced_after_arguments_keeps_its_name_and_arguments() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let item = &completed["response"]["output"][0];
+        assert_eq!(item["name"], "f");
+        assert_eq!(item["call_id"], "c1");
+        assert_eq!(item["arguments"], "{\"a\":1}");
+    }
+
+    #[test]
+    fn a_finish_reason_without_a_delta_still_marks_the_response_incomplete() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#,
+                r#"data: {"choices":[{"finish_reason":"length"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.event.as_deref() == Some("response.incomplete")),
+            "{frames:?}"
+        );
+    }
+
+    #[test]
+    fn an_anthropic_tool_call_keeps_arguments_that_arrive_before_the_name() {
+        let frames = anthropic_frames(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"1}"}}]}}]}"#,
+        ]);
+        let joined = frames
+            .iter()
+            .map(|frame| frame.data.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("\"name\":\"f\""), "{joined}");
+        assert!(
+            joined.contains("\"partial_json\":\"{\\\"a\\\":1}\""),
+            "the buffered arguments are emitted once the block is open: {joined}"
+        );
     }
 
     #[test]

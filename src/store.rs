@@ -39,10 +39,14 @@ impl AccountStore {
                 }
                 // `config.json` holds preferences and `auth.json` the admin
                 // password digest; neither is a credential file.
-                if matches!(
-                    path.file_name().and_then(|n| n.to_str()),
-                    Some("config.json" | "auth.json")
-                ) {
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case("config.json")
+                            || name.eq_ignore_ascii_case("auth.json")
+                    })
+                {
                     continue;
                 }
                 match std::fs::read_to_string(&path) {
@@ -82,6 +86,21 @@ impl AccountStore {
         accounts.sort_by(|a, b| a.uid.cmp(&b.uid));
         accounts.dedup_by(|later, earlier| {
             if later.uid == earlier.uid {
+                // Two files claiming the same uid are ambiguous. Keep the one
+                // with the newer file mtime so a freshly exported credential
+                // is not shadowed by an older file in readdir order.
+                let modified = |account: &Account| {
+                    account
+                        .path
+                        .as_ref()
+                        .and_then(|path| std::fs::metadata(path).ok())
+                        .and_then(|metadata| metadata.modified().ok())
+                };
+                if let (Some(newer), Some(older)) = (modified(later), modified(earlier))
+                    && newer > older
+                {
+                    std::mem::swap(later, earlier);
+                }
                 tracing::warn!(
                     "ignoring duplicate credential {} for {}; keeping {}",
                     later

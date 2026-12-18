@@ -25,13 +25,6 @@ interface I18nValue {
 const I18nContext = createContext<I18nValue | null>(null);
 
 function detectLang(): Lang {
-  const fromRoot = document.documentElement.lang;
-  if (fromRoot.startsWith("zh")) {
-    return "zh";
-  }
-  if (fromRoot.startsWith("en")) {
-    return "en";
-  }
   try {
     const stored = localStorage.getItem(LANG_KEY);
     if (stored === "zh" || stored === "en") {

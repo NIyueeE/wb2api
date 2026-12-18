@@ -177,8 +177,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       `HTTP ${response.status}`;
     const retryAfterSecs = parseRetryAfter(response.headers, payload);
     if (response.status === 401 && useAuth && options.unauthorized !== "none") {
-      clearSessionToken();
-      sessionExpiredHandler?.();
+      // Only the session that produced this request may be expired. A late
+      // 401 from an old request must not clear a token minted since then (for
+      // example after signing out and back in while the call was in flight).
+      if (token !== null && sessionToken() === token) {
+        clearSessionToken();
+        sessionExpiredHandler?.();
+      }
     }
     throw new ApiError(response.status, detail, retryAfterSecs);
   }

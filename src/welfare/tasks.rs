@@ -754,7 +754,11 @@ fn parse_task_list(payload: &Value) -> Result<Vec<GrowthTask>> {
             detail: "growth tasks: response has no data.tasks array".to_owned(),
         });
     };
-    Ok(raw.iter().map(parse_task).collect())
+    Ok(raw
+        .iter()
+        .map(parse_task)
+        .filter(|task| !task.code.is_empty())
+        .collect())
 }
 
 /// The outcome of an accept call.

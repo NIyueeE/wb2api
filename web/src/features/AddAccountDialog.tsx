@@ -24,6 +24,12 @@ export interface AddAccountDialogProps {
 
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
 
+function safeAuthUrl(value: string): boolean {
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith("https://") || lower.startsWith("http://");
+}
+
 export function AddAccountDialog({
   open,
   initialTab,
@@ -326,15 +332,17 @@ export function AddAccountDialog({
                   <CopyButton value={login.authUrl} label={t("addAccount.copyUrl")} showLabel />
                 </div>
                 <div className="login-actions">
-                  <a
-                    className="btn btn-secondary btn-sm"
-                    href={login.authUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <ExternalLink size={13} aria-hidden="true" />
-                    {t("addAccount.openUrl")}
-                  </a>
+                  {safeAuthUrl(login.authUrl) ? (
+                    <a
+                      className="btn btn-secondary btn-sm"
+                      href={login.authUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <ExternalLink size={13} aria-hidden="true" />
+                      {t("addAccount.openUrl")}
+                    </a>
+                  ) : null}
                   {status?.status === "pending" ? (
                     <span className="login-status">
                       <Spinner size={12} />

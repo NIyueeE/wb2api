@@ -334,6 +334,9 @@ password or configuration file or collide with another account.
 A credential with no `uid` and no readable access token is refused rather than
 stored as an empty account. Static `ck_` / `pt_` API keys are refused with a
 clear `400`: only device-code or exported OAuth credentials are supported.
+On load, a wrong-typed scalar field is coerced when possible instead of
+discarding the credential, and duplicate files for one uid keep the newer file
+by mtime.
 
 Re-importing or signing in again for an existing uid keeps the operator's
 `enabled`, `tasksEnabled`, `priority`, restriction window, credit snapshot,
@@ -613,7 +616,7 @@ the snapshot is a floor, not a ceiling.
 with keys shown as counts rather than values:
 
 ```json
-{"version":"0.1.1","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.2","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}
@@ -1233,7 +1236,8 @@ dispatch only, so a dispatch-disabled account can still run its daily welfare
 when its task switch is on. Enterprise accounts and static API keys have no
 personal welfare system and are skipped. The background loop and a manual
 `POST /admin/welfare` share one process-local run lock; manual runs also stagger
-their accounts.
+their accounts, refresh near-expiry tokens before running, and refuse an
+explicit `uid` that is not a personal task-enabled account with `400`.
 
 The live `GET /v2/activity/growth/tasks` list is the authority on which
 campaigns run; `welfare::tasks` keeps the event-building and manual-action

@@ -167,7 +167,10 @@ async fn answer_compaction(
 ) -> Response {
     let folded = match stream.aggregate().await {
         Ok(folded) => folded,
-        Err(err) => return ApiError::openai(err).into_response(),
+        Err(err) => {
+            state.stats.note_account_failure(uid);
+            return ApiError::openai(err).into_response();
+        }
     };
     crate::stats::note_response_usage(&state.stats, model, uid, &folded);
     super::stats::note_quota_value(&state.quotas, uid, model, &folded);
@@ -182,6 +185,7 @@ async fn answer_compaction(
         .trim()
         .to_owned();
     if summary.is_empty() {
+        state.stats.note_account_failure(uid);
         return ApiError::openai(Error::UpstreamStream(
             "compaction produced no summary (the model returned no text); retry".to_owned(),
         ))
@@ -203,6 +207,7 @@ async fn answer_nonstream(
             crate::stats::note_response_usage(&state.stats, model, uid, &folded);
             super::stats::note_quota_value(&state.quotas, uid, model, &folded);
             if super::translate::is_reasoning_only(&folded) {
+                state.stats.note_account_failure(uid);
                 return ApiError::openai(Error::UpstreamStream(
                     "upstream returned reasoning without output text; retry".to_owned(),
                 ))
@@ -210,7 +215,10 @@ async fn answer_nonstream(
             }
             Json(chat_to_responses(&folded, model, &meta)).into_response()
         }
-        Err(err) => ApiError::openai(err).into_response(),
+        Err(err) => {
+            state.stats.note_account_failure(uid);
+            ApiError::openai(err).into_response()
+        }
     }
 }
 
@@ -281,6 +289,17 @@ fn compaction_reply(
             data: payload.to_string(),
         });
     }
+    sequence += 1;
+    frames.push(Frame {
+        event: Some("response.output_item.added".to_owned()),
+        data: serde_json::json!({
+            "type": "response.output_item.added",
+            "sequence_number": sequence,
+            "output_index": 0,
+            "item": item.clone(),
+        })
+        .to_string(),
+    });
     sequence += 1;
     frames.push(Frame {
         event: Some("response.output_item.done".to_owned()),

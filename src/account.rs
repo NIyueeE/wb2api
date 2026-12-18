@@ -127,34 +127,36 @@ impl Account {
     #[must_use]
     pub fn from_json(value: &serde_json::Value) -> Self {
         let has_tasks_switch = value.get("tasksEnabled").is_some();
-        let mut account: Self = serde_json::from_value(value.clone()).unwrap_or_else(|_| Self {
-            uid: String::new(),
-            nickname: String::new(),
-            realm: String::new(),
-            product: String::new(),
-            domain: String::new(),
-            access_token: String::new(),
-            refresh_token: String::new(),
-            device_token: String::new(),
-            expires_at: 0,
-            enterprise_id: String::new(),
-            source: String::new(),
-            enabled: true,
-            tasks_enabled: true,
-            priority: 0,
-            added_at: 0.0,
-            last_checkin: String::new(),
-            last_activity_report: String::new(),
-            welfare: WelfareProgress::default(),
-            last_error: String::new(),
-            cooldown_until: 0.0,
-            cooldown_set_at: 0.0,
-            restricted_until: 0.0,
-            restricted_set_at: 0.0,
-            token_expired: false,
-            credits: None,
-            path: None,
-        });
+        let mut account: Self = serde_json::from_value(value.clone())
+            .or_else(|_| serde_json::from_value(coerce_account_value(value)))
+            .unwrap_or_else(|_| Self {
+                uid: String::new(),
+                nickname: String::new(),
+                realm: String::new(),
+                product: String::new(),
+                domain: String::new(),
+                access_token: String::new(),
+                refresh_token: String::new(),
+                device_token: String::new(),
+                expires_at: 0,
+                enterprise_id: String::new(),
+                source: String::new(),
+                enabled: true,
+                tasks_enabled: true,
+                priority: 0,
+                added_at: 0.0,
+                last_checkin: String::new(),
+                last_activity_report: String::new(),
+                welfare: WelfareProgress::default(),
+                last_error: String::new(),
+                cooldown_until: 0.0,
+                cooldown_set_at: 0.0,
+                restricted_until: 0.0,
+                restricted_set_at: 0.0,
+                token_expired: false,
+                credits: None,
+                path: None,
+            });
         if !has_tasks_switch {
             account.tasks_enabled = account.enabled;
         }
@@ -523,6 +525,175 @@ impl Account {
     }
 }
 
+/// Coerces scalar fields that a hand-edited or legacy credential spelled with
+/// the wrong JSON type, so one bad field cannot discard the whole credential.
+///
+/// Non-scalar blocks that still cannot deserialize (`welfare`, `credits`) are
+/// dropped independently instead of costing the account its uid and token.
+fn coerce_account_value(value: &serde_json::Value) -> serde_json::Value {
+    let Some(source) = value.as_object() else {
+        return serde_json::Value::Object(serde_json::Map::new());
+    };
+    let mut map = source.clone();
+    coerce_string_fields(&mut map);
+    coerce_bool_fields(&mut map);
+    coerce_numeric_fields(&mut map);
+    coerce_complex_fields(&mut map);
+    serde_json::Value::Object(map)
+}
+
+/// Coerces scalar string fields onto their string spelling.
+fn coerce_string_fields(map: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in [
+        "uid",
+        "nickname",
+        "realm",
+        "product",
+        "domain",
+        "accessToken",
+        "refreshToken",
+        "deviceToken",
+        "enterpriseId",
+        "source",
+        "lastCheckin",
+        "lastActivityReport",
+        "lastError",
+    ] {
+        let Some(field) = map.get(key) else {
+            continue;
+        };
+        let coerced = match field {
+            serde_json::Value::String(_) => None,
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            serde_json::Value::Bool(flag) => Some(flag.to_string()),
+            _ => {
+                map.remove(key);
+                continue;
+            }
+        };
+        if let Some(text) = coerced {
+            map.insert(key.to_owned(), serde_json::Value::String(text));
+        }
+    }
+}
+
+/// Coerces boolean switches from booleans, words or 0/1.
+fn coerce_bool_fields(map: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["enabled", "tasksEnabled", "tokenExpired"] {
+        let Some(field) = map.get(key) else {
+            continue;
+        };
+        let coerced = match field {
+            serde_json::Value::Bool(_) => continue,
+            serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            },
+            serde_json::Value::Number(number) => match number.as_i64() {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            },
+            _ => None,
+        };
+        match coerced {
+            Some(flag) => {
+                map.insert(key.to_owned(), serde_json::Value::Bool(flag));
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+}
+
+/// Coerces numeric fields that may have arrived as strings or floats.
+fn coerce_numeric_fields(map: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(field) = map.get("priority")
+        && !field.is_i64()
+        && !field.is_u64()
+    {
+        let parsed = field
+            .as_str()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .or_else(|| {
+                field
+                    .as_f64()
+                    .filter(|v| v.is_finite() && v.fract() == 0.0)
+                    .and_then(|v| format!("{v:.0}").parse::<i32>().ok())
+            });
+        if let Some(priority) = parsed {
+            map.insert("priority".to_owned(), serde_json::Value::from(priority));
+        } else if !field.is_null() {
+            map.remove("priority");
+        }
+    }
+    if let Some(field) = map.get("expiresAt")
+        && !field.is_i64()
+        && !field.is_u64()
+    {
+        let parsed = field
+            .as_str()
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .or_else(|| {
+                field
+                    .as_f64()
+                    .filter(|v| v.is_finite() && v.fract() == 0.0)
+                    .and_then(|v| format!("{v:.0}").parse::<i64>().ok())
+            });
+        match parsed {
+            Some(expires) => {
+                map.insert("expiresAt".to_owned(), serde_json::Value::from(expires));
+            }
+            None => {
+                map.remove("expiresAt");
+            }
+        }
+    }
+    for key in [
+        "addedAt",
+        "cooldownUntil",
+        "cooldownSetAt",
+        "restrictedUntil",
+        "restrictedSetAt",
+    ] {
+        let Some(field) = map.get(key) else {
+            continue;
+        };
+        let parsed = field.as_f64().or_else(|| {
+            field
+                .as_str()
+                .and_then(|text| text.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+        });
+        match parsed {
+            Some(number) => {
+                map.insert(key.to_owned(), serde_json::Value::from(number));
+            }
+            None if !field.is_null() => {
+                map.remove(key);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Drops malformed non-scalar blocks without discarding the credential.
+fn coerce_complex_fields(map: &mut serde_json::Map<String, serde_json::Value>) {
+    if map
+        .get("welfare")
+        .is_some_and(|value| serde_json::from_value::<WelfareProgress>(value.clone()).is_err())
+    {
+        map.remove("welfare");
+    }
+    if map.get("credits").is_some_and(|value| {
+        serde_json::from_value::<crate::credits::Credits>(value.clone()).is_err()
+    }) {
+        map.remove("credits");
+    }
+}
+
 /// Normalises an upstream expiry onto Unix seconds.
 ///
 /// The login and refresh answers carry `expiresAt` in milliseconds, while a
@@ -857,6 +1028,25 @@ mod tests {
         assert!(!fresh.is_expired());
         assert!(!fresh.needs_refresh());
         assert!(fresh.is_ready());
+    }
+
+    #[test]
+    fn one_wrong_scalar_type_does_not_discard_the_credential() {
+        let account = Account::from_json(&serde_json::json!({
+            "uid": "u1",
+            "realm": "cn",
+            "accessToken": "tok",
+            "expiresAt": "1800000000000",
+            "enabled": "false",
+            "priority": "7",
+            "welfare": {"day": 5},
+        }));
+        assert_eq!(account.uid, "u1");
+        assert_eq!(account.access_token, "tok");
+        assert_eq!(account.expires_at, 1_800_000_000);
+        assert!(!account.enabled);
+        assert_eq!(account.priority, 7);
+        assert!(account.welfare.is_empty(), "bad nested block is dropped");
     }
 
     #[test]

@@ -200,6 +200,9 @@ pub async fn detail(
     };
     let never_refreshed = account.credits.is_none();
     if query.wants_refresh() || never_refreshed {
+        // Share the sweep lock so an on-demand refresh cannot spend a second
+        // billing request or race the snapshot a sweep is writing.
+        let _sweep = crate::credits::sweep_lock().lock().await;
         match credits::fetch(
             &mut account,
             state.welfare.client(),

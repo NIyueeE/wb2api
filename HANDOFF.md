@@ -48,8 +48,8 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest and current release
-  are `0.1.1` (`v0.1.1`, 2026-12-17), and `v0.1.0` was the first release. The
-  repository, release assets and GHCR image are public.
+  are `0.1.2` (`v0.1.2`, 2026-12-18); `v0.1.1` and `v0.1.0` were earlier public
+  releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
   database. One process owns an accounts directory.
@@ -62,6 +62,28 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-17)
 
+- **v0.1.2 is the current release (2026-12-18).** The audit pass fixed welfare
+  routines treating upstream business errors as success (check-in's strict
+  `active`/`today_checked_in` pair, travel/box/butler envelopes and retried
+  butler transport failures), manual `/admin/welfare` refusing non-personal or
+  `tasksEnabled: false` explicit uids and refreshing near-expiry tokens first,
+  and bulk token refresh staggering by the upstream gap. Streaming protocol
+  fixes cover usage-block selection by token total with prompt/completion
+  fallback, Responses `finish_reason` without a delta, buffered tool-call
+  names/arguments and ids, unwrapped custom-tool input deltas, truncated-tool
+  incomplete status, compaction `response.output_item.added`, and per-account
+  failure counters. Credit/account hardening covers partial snapshots always
+  ranking unknown, millisecond/bounded (30-day) quota reset stamps, on-demand
+  credit detail sharing the sweep lock, lenient scalar coercion on credential
+  load, case-insensitive reserved state-file names, newer-mtime duplicate
+  selection, bounded pending logins and `http(s)` authorization URLs. The
+  console no longer clears a newer session on a late 401 from an old token,
+  recovers its log tail when the gateway restarts at seq 0, detects language
+  from the browser when storage is disabled, disables welfare actions for
+  ineligible accounts, and only renders `http(s)` authorization links. SIGTERM
+  now triggers the same graceful shutdown as Ctrl+C. Version is `0.1.2` in
+  `Cargo.toml`, `Cargo.lock` and `web/package.json`; `CHANGELOG.md` has the
+  dated section.
 - **v0.1.1 is released (2026-12-17).** The console now keeps
   activity tasks inside each account's expanded detail (collapsed-row summary;
   claimed/expired/retired history collapsed) and adds a since-start runtime
@@ -803,6 +825,34 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2026-12-18 v0.1.2 preparation)
+
+- **Gates.** `just check` passed the pre-commit and pre-push chain (fmt,
+  secret scan, docs alignment, machete, strict clippy, `just web-check`, cargo
+  audit with only the allowed `chrono` notice, cargo deny and tests). Tests:
+  **537 unit + 112 router + 5 CLI + 42 Bun**. `just verify` passed on the same
+  tree, `just build-release` built the optimized release binary, and
+  `just image` built and smoke-tested the static musl scratch image as
+  **`wb2api 0.1.2`**.
+- **Audit pass.** Reviewed the backend protocol/streaming, accounts, pool,
+  credits, welfare, scheduler, auth/admin security, web embedding and the
+  whole console. Fixed welfare routines marking business errors as success,
+  manual welfare eligibility/token refresh, quota reset normalization,
+  partial-snapshot ranking, credential loading/duplicate selection, stream
+  tool/usage/finish-reason handling, account failure counters, request pacing,
+  session/log recovery and authorization-link safety; source-level checks
+  found no live-network test needed. No real upstream account or model call
+  was made in this pass.
+- **Docs audit.** Updated bilingual architecture/usage prose for manual welfare
+  eligibility/token refresh and credential coercion, the release/deploy/panel/
+  usage examples to `0.1.2`, README/CHANGELOG/HANDOFF current-release state and
+  the dated changelog section; `[Unreleased]` is empty.
+- **Release outcome.** Version `0.1.2` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has exactly one dated `0.1.2` section.
+  The release tag is `v0.1.2` on this state, pushed after the explicit human
+  request; the tag review runs before the release workflow publishes the five
+  archives, checksums, SBOM, attestations and GHCR image.
 
 ## Verification record (2026-12-17 v0.1.1 preparation)
 

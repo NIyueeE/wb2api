@@ -183,16 +183,37 @@ async fn serve(
             .await
     });
 
-    let server = axum::serve(listener, router).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    });
+    let server = axum::serve(listener, router).with_graceful_shutdown(shutdown_signal());
     let outcome = server.await;
     shutdown.cancel();
     let _ = scheduler.await;
     outcome.map_err(|err| wb2api::error::Error::Io(std::io::Error::other(err.to_string())))?;
     println!("wb2api: stopped");
     Ok(())
+}
+
+/// Resolves when the process is asked to stop: Ctrl+C on every platform and
+/// SIGTERM on Unix, which is what a service manager or container runtime sends.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("shutdown signal received");
 }
 
 /// Prints the one-time start notices: address, open API, missing admin key and

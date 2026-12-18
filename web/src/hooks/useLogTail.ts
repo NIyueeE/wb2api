@@ -70,6 +70,16 @@ export function useLogTail(enabled: boolean, intervalMs: number): LogTail {
             seqRef.current = result.seq;
             setLines(result.lines.slice(-LIMIT));
             setOverflow(false);
+          } else if (result.seq < since) {
+            // The gateway restarted and its sequence counter reset. Re-read the
+            // current ring instead of waiting for the new sequence to overtake
+            // the old high-water mark.
+            const fresh = await api.logs(undefined, controller.signal);
+            if (!cancelled) {
+              seqRef.current = fresh.seq;
+              setLines(fresh.lines.slice(-LIMIT));
+              setOverflow(false);
+            }
           } else {
             const incoming = result.lines.filter((line) => line.seq > since);
             if (result.seq > since && result.seq - since > incoming.length) {

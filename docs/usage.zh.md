@@ -290,6 +290,8 @@ uid 和过长的 uid 会改用确定性的 `acct-<hash>.json`，因此导入的�
 
 既没有 `uid`、访问令牌也读不出 uid 的凭证会被拒绝，不会被存成一个空账号。静态
 `ck_` / `pt_` API Key 会被明确拒绝（`400`）：只支持设备码或导出的 OAuth 凭证。
+加载时，字段类型写错的标量会尽量转换，而不是丢掉整份凭证；同一 uid 的重复文件按
+mtime 保留较新的那份。
 
 同一个 uid 重新导入或重新登录，会保留运维的 `enabled`、`tasksEnabled`、
 `priority`、风控窗口、积分快照、福利时间戳和内部每日 `welfare` 进度，只替换凭证和
@@ -541,7 +543,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 `GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 
 ```json
-{"version":"0.1.1","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.2","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}
@@ -1063,7 +1065,8 @@ deferred 不算失败。官方的
 `tasksEnabled` 决定哪些账号参与福利，`enabled` 只管 API 派发；所以被移出派发的
 账号只要任务开关还开着，照样会跑每日福利。企业号和静态 API Key 没有个人福利体
 系，会被跳过。后台循环和手动的 `POST /admin/welfare` 共用一把进程内运行锁；手动
-跑也会在账号之间错开。
+跑也会在账号之间错开、在执行前刷新临近过期的令牌，并对显式 `uid` 指向的非个人或
+关闭了 `tasksEnabled` 的账号回 `400`。
 
 实时 `GET /v2/activity/growth/tasks` 列表才是当前活动是否运行的权威；`welfare::tasks`
 只保留已知 code 的事件构造与人工动作知识，目录里的名称和奖励只作为上游缺字段时的

@@ -106,7 +106,10 @@ pub async fn chat_completions(
             super::stats::note_quota_value(&state.quotas, &uid, &model, &folded);
             Json(folded).into_response()
         }
-        Err(err) => ApiError::openai(err).into_response(),
+        Err(err) => {
+            state.stats.note_account_failure(&uid);
+            ApiError::openai(err).into_response()
+        }
     }
 }
 

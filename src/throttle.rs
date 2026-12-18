@@ -45,6 +45,12 @@ pub const DEFAULT_WINDOW_SECS: u64 = 60;
 /// for the rest of the operator's patience.
 const MAX_WINDOW: Duration = Duration::from_hours(6);
 
+/// The longest quota reset the usage block may park a model for.
+///
+/// A normal quota window resets within hours or a day; a stamp years out is a
+/// conversion error or a malformed answer rather than a useful deadline.
+const MAX_QUOTA_RESET_SECS: i64 = 30 * 24 * 60 * 60;
+
 /// The shortest window that is worth recording at all.
 const MIN_WINDOW: Duration = Duration::from_secs(1);
 
@@ -178,6 +184,20 @@ impl Quotas {
             return;
         }
         let now = now_secs();
+        // The upstream normally sends seconds; tolerate a millisecond stamp and
+        // bound an absurd deadline the same way a rate-limit header is bounded,
+        // so one bad answer cannot park a model forever.
+        let reset_at = if reset_at > 100_000_000_000 {
+            reset_at / 1000
+        } else {
+            reset_at
+        };
+        let max_reset = now.saturating_add(MAX_QUOTA_RESET_SECS);
+        let reset_at = if reset_at > max_reset {
+            max_reset
+        } else {
+            reset_at
+        };
         if reset_at > 0 && reset_at <= now {
             return;
         }
@@ -716,6 +736,24 @@ mod tests {
         quotas.note("u1", "model", 100.0, now_secs() - 1);
         assert_eq!(quotas.snapshot().len(), 0);
         assert_eq!(quotas.lock().len(), 0);
+    }
+
+    #[test]
+    fn a_millisecond_or_far_future_quota_reset_is_normalised_and_bounded() {
+        let quotas = Quotas::default();
+        let now = now_secs();
+        quotas.note("u1", "model", 100.0, (now + 300) * 1000);
+        let wait = quotas
+            .exhausted("u1", "model")
+            .unwrap_or_else(|| panic!("the full window blocks"));
+        assert!(wait.as_secs() <= 300, "{wait:?}");
+        assert!(wait.as_secs() >= 298, "{wait:?}");
+
+        quotas.note("u2", "model", 100.0, now + 10 * 365 * 86_400);
+        let wait = quotas
+            .exhausted("u2", "model")
+            .unwrap_or_else(|| panic!("the bounded window blocks"));
+        assert!(wait.as_secs() <= u64::try_from(MAX_QUOTA_RESET_SECS).unwrap_or(0));
     }
 
     #[test]

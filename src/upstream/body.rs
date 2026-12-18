@@ -870,8 +870,8 @@ fn strip_noise_fields(body: &mut Map<String, Value>) {
     // The upstream's reasoning flag is `reasoning_effort`; the aliases a client
     // may send are folded onto it rather than forwarded as unknown fields.
     let effort = body
-        .remove("reasoningEffort")
-        .or_else(|| body.remove("reasoning_effort"));
+        .remove("reasoning_effort")
+        .or_else(|| body.remove("reasoningEffort"));
     if let Some(effort) = effort {
         body.insert("reasoning_effort".to_owned(), effort);
     }
@@ -1010,10 +1010,9 @@ fn normalize_tool_choice(body: &mut Map<String, Value>) {
 /// every variation of that, including flat declarations, legacy `functions`
 /// lists, server tools, `parameters: {}` and malformed JSON Schema aliases.
 fn normalize_tools(body: &mut Map<String, Value>, model: &str) {
-    if body.contains_key("functions")
-        && !body.contains_key("tools")
-        && let Some(functions) = body.remove("functions")
-        && let Value::Array(items) = functions
+    let legacy_functions = body.remove("functions");
+    if !body.contains_key("tools")
+        && let Some(Value::Array(items)) = legacy_functions
     {
         let wrapped: Vec<Value> = items
             .into_iter()

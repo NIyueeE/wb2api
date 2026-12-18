@@ -247,6 +247,21 @@ impl Stats {
         }
     }
 
+    /// Records one failed answer for an account that already has a row.
+    ///
+    /// The account's request count was taken when the request was accepted;
+    /// this adds only the failure so a later stream error cannot double-count
+    /// the request.
+    pub fn note_account_failure(&self, uid: &str) {
+        if uid.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(tally) = inner.accounts.get_mut(uid) {
+            tally.failures += 1;
+        }
+    }
+
     /// The counters as JSON.
     #[must_use]
     pub fn snapshot(&self) -> serde_json::Value {
@@ -438,10 +453,7 @@ impl CreditTracker {
         let Some(credit) = credit_amount(usage) else {
             return;
         };
-        let total = usage
-            .get("total_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        let total = u64::try_from(crate::upstream::sse::usage_total(usage)).unwrap_or(0);
         if self.credit.is_none() || total >= self.total_tokens {
             self.total_tokens = total;
             self.credit = Some(credit);
@@ -532,6 +544,18 @@ mod tests {
         assert_eq!(snapshot["accounts"]["demo-1"]["requests"], 2);
         assert_eq!(snapshot["accounts"]["demo-1"]["failures"], 1);
         assert_eq!(snapshot["accounts"]["demo-1"]["promptTokens"], 0);
+    }
+
+    #[test]
+    fn an_account_failure_is_added_without_double_counting_the_request() {
+        let stats = stats();
+        stats.note_account("demo-1", false);
+        stats.note_account_failure("demo-1");
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["accounts"]["demo-1"]["requests"], 1);
+        assert_eq!(snapshot["accounts"]["demo-1"]["failures"], 1);
+        stats.note_account_failure("missing");
+        assert!(stats.snapshot()["accounts"].get("missing").is_none());
     }
 
     #[test]

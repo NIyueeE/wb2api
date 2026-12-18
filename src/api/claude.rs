@@ -82,7 +82,10 @@ pub async fn messages(
             let message = super::translate::chat_to_messages(&folded);
             Json(message).into_response()
         }
-        Err(err) => ApiError::anthropic(err).into_response(),
+        Err(err) => {
+            state.stats.note_account_failure(&uid);
+            ApiError::anthropic(err).into_response()
+        }
     }
 }
 

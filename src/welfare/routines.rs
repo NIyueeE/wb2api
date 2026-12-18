@@ -118,6 +118,22 @@ fn parse_error_envelope(detail: &str) -> (i64, String) {
     (-1, detail.to_owned())
 }
 
+/// Whether an upstream JSON envelope reports success.
+fn envelope_ok(payload: &Value) -> bool {
+    payload.get("code").and_then(Value::as_i64) == Some(0)
+}
+
+/// Reads the error message from a failed upstream envelope.
+fn envelope_message(payload: &Value, fallback: &str) -> String {
+    payload
+        .get("msg")
+        .or_else(|| payload.get("message"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
 /// The daily check-in.
 #[derive(Debug)]
 pub struct Checkin {
@@ -258,7 +274,9 @@ fn checkin_activity(payload: &Value) -> CheckinActivity {
     let Some(checked) = checked else {
         return CheckinActivity::Unknown;
     };
-    let active = data.get("active").and_then(Value::as_bool).unwrap_or(true);
+    let Some(active) = data.get("active").and_then(Value::as_bool) else {
+        return CheckinActivity::Unknown;
+    };
     match (active, checked) {
         (_, true) => CheckinActivity::Already,
         (true, false) => CheckinActivity::Ready,
@@ -358,7 +376,27 @@ impl CatTravel {
         let headers = account.headers(HeaderPurpose::Chat);
         let status_url = format!("{base}/activity/growth/buddy/travel/status");
         let status = match self.client.get_json(&status_url, &headers).await {
-            Ok(payload) => payload.get("data").cloned().unwrap_or(Value::Null),
+            Ok(payload) if envelope_ok(&payload) => {
+                let Some(data) = payload.get("data").filter(|data| data.is_object()).cloned()
+                else {
+                    return Ok(RoutineOutcome {
+                        ok: false,
+                        message: "查询旅行状态失败: 响应缺少 data 对象".to_owned(),
+                        ..RoutineOutcome::default()
+                    });
+                };
+                data
+            }
+            Ok(payload) => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: format!(
+                        "查询旅行状态失败: {}",
+                        envelope_message(&payload, "上游返回错误")
+                    ),
+                    ..RoutineOutcome::default()
+                });
+            }
             Err(err) => {
                 return Ok(RoutineOutcome {
                     ok: false,
@@ -387,6 +425,17 @@ impl CatTravel {
                 .client
                 .post_json(&claim_url, &headers, Some(b"{}"))
                 .await?;
+            if !envelope_ok(&payload) {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    action: "claim".to_owned(),
+                    message: format!(
+                        "旅行归来领奖失败: {}",
+                        envelope_message(&payload, "上游返回错误")
+                    ),
+                    ..RoutineOutcome::default()
+                });
+            }
             let credit = payload
                 .get("data")
                 .and_then(|data| data.get("reward_credit"))
@@ -433,6 +482,23 @@ impl CatTravel {
         let url = format!("{base}/activity/growth/buddy/travel/depart");
         match self.client.post_json(&url, headers, Some(&body)).await {
             Ok(payload) => {
+                if !envelope_ok(&payload) {
+                    let detail = envelope_message(&payload, "上游返回错误");
+                    if detail.to_ascii_lowercase().contains("no active buddy") {
+                        return Ok(RoutineOutcome {
+                            ok: false,
+                            action: "need_buddy".to_owned(),
+                            message: "还没有 Buddy：需先完成并领取「领取一只 Buddy」任务"
+                                .to_owned(),
+                            ..RoutineOutcome::default()
+                        });
+                    }
+                    return Ok(RoutineOutcome {
+                        ok: false,
+                        message: format!("派出旅行失败: {detail}"),
+                        ..RoutineOutcome::default()
+                    });
+                }
                 let name = payload
                     .get("data")
                     .and_then(|data| data.get("location"))
@@ -509,7 +575,27 @@ impl BuddyBox {
         let headers = account.headers(HeaderPurpose::Chat);
         let quota_url = format!("{base}/v2/activity/growth/buddy/quota");
         let quota = match self.client.get_json(&quota_url, &headers).await {
-            Ok(payload) => payload.get("data").cloned().unwrap_or(Value::Null),
+            Ok(payload) if envelope_ok(&payload) => {
+                let Some(data) = payload.get("data").filter(|data| data.is_object()).cloned()
+                else {
+                    return Ok(RoutineOutcome {
+                        ok: false,
+                        message: "查询盲盒配额失败: 响应缺少 data 对象".to_owned(),
+                        ..RoutineOutcome::default()
+                    });
+                };
+                data
+            }
+            Ok(payload) => {
+                return Ok(RoutineOutcome {
+                    ok: false,
+                    message: format!(
+                        "查询盲盒配额失败: {}",
+                        envelope_message(&payload, "上游返回错误")
+                    ),
+                    ..RoutineOutcome::default()
+                });
+            }
             Err(err) => {
                 return Ok(RoutineOutcome {
                     ok: false,
@@ -549,7 +635,7 @@ impl BuddyBox {
             .client
             .post_json(&open_url, &headers, Some(&body))
             .await?;
-        if payload.get("code").and_then(Value::as_i64) == Some(0) {
+        if envelope_ok(&payload) {
             return Ok(RoutineOutcome {
                 ok: true,
                 action: "open".to_owned(),
@@ -597,12 +683,14 @@ impl StreakButler {
         let base = account.chat_base_url();
         let headers = account.headers(HeaderPurpose::Chat);
         let mut log = Vec::new();
+        let mut failed = false;
 
-        self.makeup_yesterday(&base, &headers, &mut log).await;
+        failed |= self.makeup_yesterday(&base, &headers, &mut log).await;
         if claim {
-            self.claim_gifts(&base, account, &mut log).await;
-            self.redeem_tiers(&base, &headers, &mut log).await;
-            let drawn = self.draw_lottery(&base, &headers, &mut log).await;
+            failed |= self.claim_gifts(&base, account, &mut log).await;
+            failed |= self.redeem_tiers(&base, &headers, &mut log).await;
+            let (drawn, draw_failed) = self.draw_lottery(&base, &headers, &mut log).await;
+            failed |= draw_failed;
             if drawn > 0 {
                 log.push(format!("完成成长抽奖 {drawn} 次"));
             }
@@ -611,7 +699,7 @@ impl StreakButler {
         }
 
         Ok(RoutineOutcome {
-            ok: true,
+            ok: !failed,
             message: if log.is_empty() {
                 "连登状态正常（无需兑换/无抽奖次数）".to_owned()
             } else {
@@ -627,10 +715,21 @@ impl StreakButler {
         base: &str,
         headers: &[(String, String)],
         log: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let heatmap_url = format!("{base}/activity/growth/heatmap");
-        let Ok(payload) = self.client.get_json(&heatmap_url, headers).await else {
-            return;
+        let payload = match self.client.get_json(&heatmap_url, headers).await {
+            Ok(payload) if envelope_ok(&payload) => payload,
+            Ok(payload) => {
+                log.push(format!(
+                    "! 连登管家查询热力图失败: {}",
+                    envelope_message(&payload, "上游返回错误")
+                ));
+                return true;
+            }
+            Err(err) => {
+                log.push(format!("! 连登管家查询热力图失败: {err}"));
+                return true;
+            }
         };
         let cells = payload
             .get("data")
@@ -643,11 +742,22 @@ impl StreakButler {
                 && cell.get("score").and_then(Value::as_u64) == Some(0)
         });
         if !missed {
-            return;
+            return false;
         }
         let streak_url = format!("{base}/activity/growth/streak");
-        let Ok(payload) = self.client.get_json(&streak_url, headers).await else {
-            return;
+        let payload = match self.client.get_json(&streak_url, headers).await {
+            Ok(payload) if envelope_ok(&payload) => payload,
+            Ok(payload) => {
+                log.push(format!(
+                    "! 连登管家查询补签卡失败: {}",
+                    envelope_message(&payload, "上游返回错误")
+                ));
+                return true;
+            }
+            Err(err) => {
+                log.push(format!("! 连登管家查询补签卡失败: {err}"));
+                return true;
+            }
         };
         let cards = payload
             .get("data")
@@ -656,57 +766,84 @@ impl StreakButler {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         if cards == 0 {
-            return;
+            return false;
         }
         let body =
             serde_json::to_vec(&serde_json::json!({"target_date": yesterday})).unwrap_or_default();
         let use_url = format!("{base}/activity/growth/makeup-cards/use");
-        if self
-            .client
-            .post_json(&use_url, headers, Some(&body))
-            .await
-            .is_ok()
-        {
-            log.push(format!("已消耗 1 张补签卡补签昨日 ({yesterday})"));
+        match self.client.post_json(&use_url, headers, Some(&body)).await {
+            Ok(payload) if envelope_ok(&payload) => {
+                log.push(format!("已消耗 1 张补签卡补签昨日 ({yesterday})"));
+                false
+            }
+            Ok(_) => false,
+            Err(err) => {
+                log.push(format!("! 连登管家补签昨日失败: {err}"));
+                true
+            }
         }
     }
 
     /// Claims the newcomer gift pack and the activity compensation.
-    async fn claim_gifts(&self, base: &str, account: &Account, log: &mut Vec<String>) {
+    async fn claim_gifts(&self, base: &str, account: &Account, log: &mut Vec<String>) -> bool {
         let billing = account.realm_enum().billing_upstream();
         let headers = account.headers(HeaderPurpose::Billing);
+        let mut failed = false;
         for (path, name) in [
             ("/billing/meter/claim-gift", "新手礼包"),
             ("/billing/meter/claim-compensation", "活动补偿"),
         ] {
             let url = format!("{billing}{path}");
             let _ = base;
-            if let Ok(payload) = self.client.post_json(&url, &headers, Some(b"{}")).await
-                && payload.get("code").and_then(Value::as_i64) == Some(0)
-            {
-                let credit = payload
-                    .get("data")
-                    .and_then(|data| data.get("credit"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                log.push(format!("领取{name} +{credit}积分"));
+            match self.client.post_json(&url, &headers, Some(b"{}")).await {
+                Ok(payload) if envelope_ok(&payload) => {
+                    let credit = payload
+                        .get("data")
+                        .and_then(|data| data.get("credit"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    log.push(format!("领取{name} +{credit}积分"));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log.push(format!("! 连登管家领取{name}失败: {err}"));
+                    failed = true;
+                }
             }
         }
+        failed
     }
 
     /// Redeems every streak tier that is unlocked and unclaimed.
-    async fn redeem_tiers(&self, base: &str, headers: &[(String, String)], log: &mut Vec<String>) {
+    async fn redeem_tiers(
+        &self,
+        base: &str,
+        headers: &[(String, String)],
+        log: &mut Vec<String>,
+    ) -> bool {
         let streak_url = format!("{base}/activity/growth/streak");
-        let Ok(payload) = self.client.get_json(&streak_url, headers).await else {
-            return;
+        let payload = match self.client.get_json(&streak_url, headers).await {
+            Ok(payload) if envelope_ok(&payload) => payload,
+            Ok(payload) => {
+                log.push(format!(
+                    "! 连登管家查询档位失败: {}",
+                    envelope_message(&payload, "上游返回错误")
+                ));
+                return true;
+            }
+            Err(err) => {
+                log.push(format!("! 连登管家查询档位失败: {err}"));
+                return true;
+            }
         };
         let redemption = payload
             .get("data")
             .and_then(|data| data.get("redemption_status"))
             .and_then(Value::as_object);
         let Some(redemption) = redemption else {
-            return;
+            return false;
         };
+        let mut failed = false;
         let tiers = redemption
             .get("tiers")
             .and_then(Value::as_array)
@@ -725,15 +862,18 @@ impl StreakButler {
                 serde_json::to_vec(&serde_json::json!({"tier": name, "client_token": token}))
                     .unwrap_or_default();
             let url = format!("{base}/activity/growth/redeem");
-            if self
-                .client
-                .post_json(&url, headers, Some(&body))
-                .await
-                .is_ok_and(|payload| payload.get("code").and_then(Value::as_i64) == Some(0))
-            {
-                log.push(format!("成功兑换连登 {name} 档位"));
+            match self.client.post_json(&url, headers, Some(&body)).await {
+                Ok(payload) if envelope_ok(&payload) => {
+                    log.push(format!("成功兑换连登 {name} 档位"));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log.push(format!("! 连登管家兑换 {name} 档位失败: {err}"));
+                    failed = true;
+                }
             }
         }
+        failed
     }
 
     /// Draws every lottery chance the account holds.
@@ -742,10 +882,21 @@ impl StreakButler {
         base: &str,
         headers: &[(String, String)],
         log: &mut Vec<String>,
-    ) -> u32 {
+    ) -> (u32, bool) {
         let summary_url = format!("{base}/activity/growth/lottery/summary");
-        let Ok(payload) = self.client.get_json(&summary_url, headers).await else {
-            return 0;
+        let payload = match self.client.get_json(&summary_url, headers).await {
+            Ok(payload) if envelope_ok(&payload) => payload,
+            Ok(payload) => {
+                log.push(format!(
+                    "! 连登管家查询抽奖次数失败: {}",
+                    envelope_message(&payload, "上游返回错误")
+                ));
+                return (0, true);
+            }
+            Err(err) => {
+                log.push(format!("! 连登管家查询抽奖次数失败: {err}"));
+                return (0, true);
+            }
         };
         let chances = payload
             .get("data")
@@ -753,23 +904,28 @@ impl StreakButler {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut drawn = 0;
+        let mut failed = false;
         for _ in 0..chances {
             let token = uuid::Uuid::new_v4().to_string();
             let body =
                 serde_json::to_vec(&serde_json::json!({"client_token": token})).unwrap_or_default();
             let url = format!("{base}/activity/growth/lottery/draw");
-            let Ok(payload) = self.client.post_json(&url, headers, Some(&body)).await else {
-                break;
+            let payload = match self.client.post_json(&url, headers, Some(&body)).await {
+                Ok(payload) => payload,
+                Err(err) => {
+                    log.push(format!("! 连登管家抽奖失败: {err}"));
+                    failed = true;
+                    break;
+                }
             };
-            if payload.get("code").and_then(Value::as_i64) == Some(0) {
+            if envelope_ok(&payload) {
                 drawn += 1;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             } else {
                 break;
             }
         }
-        let _ = log;
-        drawn
+        (drawn, failed)
     }
 }
 
@@ -872,6 +1028,11 @@ mod tests {
         assert_eq!(
             status(r#"{"code":0,"data":{"active":false,"today_checked_in":true}}"#),
             CheckinActivity::Already
+        );
+        assert_eq!(
+            status(r#"{"code":0,"data":{"today_checked_in":false}}"#),
+            CheckinActivity::Unknown,
+            "a missing active flag must not count as open"
         );
     }
 }

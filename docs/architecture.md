@@ -212,7 +212,9 @@ A token that enters its refresh margin is refreshed in the same due pass, with
 a 15-minute retry backoff after a failure, rather than at a fixed keepalive
 hour. The same pass keeps the two-second account stagger and the one-second
 upstream call gap. A manual `POST /admin/welfare` bypasses the daily schedule and
-still respects the night window; a claiming run writes the same progress, while
+still respects the night window; it refreshes a near-expiry token first, and an
+explicit `uid` for an account without personal welfare or with `tasksEnabled`
+off is refused with `400`. A claiming run writes the same progress, while
 `claim: false` skips reward claims (check-in, travel claim, box opening, gift/
 tier/lottery, growth claims) and does not mark routine progress done. Progress
 reporting such as activity events, travel departure and make-up-card use still
@@ -576,7 +578,9 @@ state file nor collide with another account:
 `realm` is `cn`; every other value is normalised to it. `product` is
 `workbuddy`, `vscode` or `cli`. A file that cannot be parsed is skipped with a
 warning rather than stopping the gateway, and the directory itself is
-git-ignored. `expiresAt` is stored in Unix seconds; the login and refresh
+git-ignored; a wrong-typed scalar field is coerced when possible instead of
+discarding the whole credential, and duplicate files for one uid keep the newer
+file by mtime. `expiresAt` is stored in Unix seconds; the login and refresh
 answers deliver milliseconds, which are converted on the way in.
 
 `enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and

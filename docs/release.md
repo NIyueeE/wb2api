@@ -3,7 +3,7 @@
 > English | [简体中文](release.zh.md)
 
 Releases are tag-driven. The first release was `v0.1.0` (2026-12-17); the
-current release is `v0.1.1` (2026-12-17), matching `Cargo.toml`. Cutting a
+current release is `v0.1.2` (2026-12-18), matching `Cargo.toml`. Cutting a
 release is a review plus a tag push:
 
 ```bash

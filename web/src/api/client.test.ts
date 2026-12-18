@@ -91,6 +91,25 @@ describe("admin API client", () => {
     expect(sessionToken()).toBeNull();
   });
 
+  test("a late 401 from an old token does not clear a newer session", async () => {
+    setSessionToken("old-token");
+    let expired = 0;
+    setSessionExpiredHandler(() => {
+      expired += 1;
+    });
+    mockFetch(() => {
+      // Simulate a sign-out and fresh sign-in while the old call was in flight.
+      setSessionToken("new-token");
+      return new Response(JSON.stringify({ error: "missing or invalid admin credential" }), {
+        status: 401,
+      });
+    });
+    const error = await api.accounts().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(expired).toBe(0);
+    expect(sessionToken()).toBe("new-token");
+  });
+
   test("a 401 from change-password is a form error, not an expired session", async () => {
     setSessionToken("session-token");
     let expired = 0;

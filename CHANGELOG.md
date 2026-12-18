@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
+### Fixed
+
+- **Welfare routines no longer treat upstream business errors as success.**
+  Check-in status now requires the documented boolean pair (`active` and
+  `today_checked_in`) before posting, and the travel, buddy-box and streak
+  butler routines validate response envelopes instead of reporting a skipped
+  day or an empty success. Transport/server failures in the butler's makeup,
+  gift, tier and lottery calls are recorded as routine failures and retried.
+  `POST /admin/welfare` refuses an explicit uid whose account has no personal
+  welfare system or has `tasksEnabled` off, and refreshes a near-expiry token
+  before running the manual cycle. Bulk token refresh now staggers accounts by
+  the upstream call gap.
+- **Streaming protocol fixes for Messages and Responses.** Usage blocks are
+  compared by token total (falling back to prompt + completion) rather than
+  letting a later block overwrite a larger one, and a `finish_reason` carried
+  without a delta now marks a Responses stream incomplete. Tool calls whose
+  name or arguments arrive across chunks keep their name, call id and buffered
+  arguments; custom tool input deltas carry the unwrapped freeform input;
+  truncated tool calls mark the streamed response incomplete; compaction SSE
+  includes `response.output_item.added`. Per-account failures are now counted
+  when a non-streaming chat answer fails after the account was leased.
+- **Account and credit state hardening.** Partial credit snapshots are always
+  treated as unknown for auto-mode ranking instead of looking known-empty.
+  Quota reset stamps accept millisecond values and are bounded to 30 days so a
+  malformed stamp cannot park a model indefinitely. On-demand credit detail
+  refreshes share the sweep lock. Credential loading coerces wrong-typed
+  scalar fields instead of discarding the whole file, skips reserved
+  `config.json`/`auth.json` names case-insensitively, and keeps the newer file
+  when duplicate uids exist. Pending login states expire and are capped;
+  device-code authorization URLs must be `http(s)`.
+- **Console session, log and action safety.** A late 401 from an old session
+  no longer clears a newer token. The log tail recovers when the gateway
+  restarts and its sequence counter resets. Language detection falls back to
+  the browser language when storage is disabled, and the account welfare
+  actions are disabled for accounts without personal task welfare. Untrusted
+  authorization URLs are never rendered as clickable links.
+- **Graceful shutdown on SIGTERM** in addition to Ctrl+C, so service managers
+  and container runtimes can stop the gateway cleanly.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

@@ -117,7 +117,7 @@ Bun + Vite + React + TypeScript 与 Tailwind 构建并编译进二进制。空 `
 
 ```json
 {
-  "version": "0.1.1",
+  "version": "0.1.2",
   "bind": "127.0.0.1:8788",
   "accountsDir": "./accounts",
   "accounts": 1,
