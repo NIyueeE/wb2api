@@ -48,7 +48,7 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest and current release
-  are `0.1.3` (`v0.1.3`, 2026-12-21); `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
+  are `0.1.4` (`v0.1.4`, 2026-12-21); `v0.1.3`, `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
   releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
@@ -62,7 +62,23 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-21)
 
-- **v0.1.3 is the current release (2026-12-21).** The post-v0.1.2 hardening
+- **v0.1.4 is the current release (2026-12-21).** The state-visibility pass:
+  `GET /admin/accounts` carries live account-wide deadlines, per-model cooldowns
+  and full upstream quota windows, so dispatch limits no longer stay hidden in
+  the diagnostics sheet; the console shows model-cooling and quota-exhausted
+  chips with the affected models and remaining/reset times in the expanded
+  detail. The token-refresh writeback compares against the instant the refresh
+  began, so a failure recorded during the refresh keeps its cooldown and reason
+  instead of being overwritten by the pre-refresh snapshot. The console now
+  polls `/admin/pool` for the pool-wide restriction hold and offers the clear
+  action, polls pending logins with the same five-second cadence, and refreshes
+  account rows immediately after lifting model cooldowns. This follows the
+  reference's per-account `modelCooldowns`/`cooldownFor` view, without porting
+  its routing or provider features. Tests at this point: **550 unit + 115
+  router + 5 CLI + 42 Bun**; `just verify` and `just check` passed. Version is
+  `0.1.4` in `Cargo.toml`, `Cargo.lock` and `web/package.json`; `CHANGELOG.md`
+  has the dated section.
+- **v0.1.3 was the previous release (2026-12-21).** The post-v0.1.2 hardening
   pass: the streak butler now classifies WorkBuddy's HTTP 400 business envelopes
   ("already claimed", "campaign expired/not open", "no chances left") as
   terminal completed work instead of routine failures, which removes the
@@ -79,17 +95,6 @@ the scope was later extended for the planned control panel:
   point: **548 unit + 112 router + 5 CLI + 42 Bun**; `just verify` passed.
   Version is `0.1.3` in `Cargo.toml`, `Cargo.lock` and `web/package.json`;
   `CHANGELOG.md` has the dated section.
-- **Cooldown state is now visible and race-safe (unreleased).** The account
-  listing carries the live account-wide deadlines and the per-model cooldown
-  rows from the dispatcher's registry; the console shows a model-cooling chip
-  on the account row and the affected models with remaining seconds in the
-  expanded detail, while the account itself stays `ready` for other models.
-  The token-refresh writeback compares against the instant the refresh began,
-  so a failure recorded during the refresh keeps its cooldown and reason
-  instead of being overwritten by the pre-refresh snapshot. This follows the
-  reference's per-account `modelCooldowns`/`cooldownFor` view, without porting
-  its routing or provider features. Tests at this point: **550 unit + 114
-  router + 5 CLI + 42 Bun**; `just verify` and `just check` passed.
 - **v0.1.2 was the previous release (2026-12-18).** The audit pass fixed welfare
   routines treating upstream business errors as success (check-in's strict
   `active`/`today_checked_in` pair, travel/box/butler envelopes and retried
@@ -874,6 +879,27 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2026-12-21 v0.1.4 preparation)
+
+- **Gates.** `just verify` and `just check` passed the deterministic and
+  complete local chains: **550 unit + 115 router + 5 CLI + 42 Bun** tests,
+  strict clippy, strict TypeScript and Biome, docs alignment, cargo audit and
+  cargo deny. `just build-release` built the optimized binary and
+  `./target/release/wb2api --version` printed `wb2api 0.1.4`; `just image`
+  built and smoke-tested the static musl image as `wb2api 0.1.4`.
+- **Hidden-state audit.** The account listing now carries full upstream quota
+  windows as `modelQuotas`; the console shows model-cooling and quota-exhausted
+  chips and lists affected models and reset windows. It also polls
+  `GET /admin/pool` for the restriction hold, offers the clear action, polls
+  pending logins with the five-second resources, and refreshes account rows
+  immediately after lifting model cooldowns. Router tests cover account-level
+  cooldowns, model cooldowns and full quota windows. No live upstream account,
+  welfare run or model call was made in this pass.
+- **Release prep.** Version `0.1.4` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has exactly one dated
+  `## [0.1.4] - 2026-12-21` section with an empty `[Unreleased]`. README,
+  release/deploy/usage/panel docs carry `0.1.4` and the current-release date.
 
 ## Verification record (2026-12-21 v0.1.3 preparation)
 
