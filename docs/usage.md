@@ -616,7 +616,7 @@ the snapshot is a floor, not a ceiling.
 with keys shown as counts rather than values:
 
 ```json
-{"version":"0.1.2","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.3","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}

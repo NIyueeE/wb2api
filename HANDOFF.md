@@ -48,7 +48,7 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest and current release
-  are `0.1.2` (`v0.1.2`, 2026-12-18); `v0.1.1` and `v0.1.0` were earlier public
+  are `0.1.3` (`v0.1.3`, 2026-12-21); `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
   releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
@@ -62,8 +62,8 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-21)
 
-- **Post-v0.1.2 claim and protocol hardening (unreleased, 2026-12-21).** The
-  streak butler now classifies WorkBuddy's HTTP 400 business envelopes
+- **v0.1.3 is the current release (2026-12-21).** The post-v0.1.2 hardening
+  pass: the streak butler now classifies WorkBuddy's HTTP 400 business envelopes
   ("already claimed", "campaign expired/not open", "no chances left") as
   terminal completed work instead of routine failures, which removes the
   permanent `4/5` retry state reported after a successful gift/compensation
@@ -77,7 +77,9 @@ the scope was later extended for the planned control panel:
   meta tag. The local reference clones were brought to root v2.0.8 and
   hawklithm `0aa126b`; see the 2026-12-21 reference review below. Tests at this
   point: **548 unit + 112 router + 5 CLI + 42 Bun**; `just verify` passed.
-- **v0.1.2 is the current release (2026-12-18).** The audit pass fixed welfare
+  Version is `0.1.3` in `Cargo.toml`, `Cargo.lock` and `web/package.json`;
+  `CHANGELOG.md` has the dated section.
+- **v0.1.2 was the previous release (2026-12-18).** The audit pass fixed welfare
   routines treating upstream business errors as success (check-in's strict
   `active`/`today_checked_in` pair, travel/box/butler envelopes and retried
   butler transport failures), manual `/admin/welfare` refusing non-personal or
@@ -862,11 +864,12 @@ Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
 
-## Verification record (2026-12-21 unreleased hardening)
+## Verification record (2026-12-21 v0.1.3 preparation)
 
-- **Gates.** `just verify` passed: **548 unit + 112 router + 5 CLI** Rust
-  tests, **42 Bun** tests, strict clippy, strict TypeScript and Biome, docs
-  alignment and the docs self-test. `just web-check` passed separately.
+- **Gates.** `just check` passed the complete pre-commit + pre-push chain:
+  **548 unit + 112 router + 5 CLI** Rust tests, **42 Bun** tests, strict
+  clippy, strict TypeScript and Biome, docs alignment, cargo audit and cargo
+  deny. `just verify` and `just web-check` also passed on the same code.
 - **Claim-state fix.** New unit tests cover the two reported 400 envelopes
   (gift already claimed and compensation closed), an unclassified refusal,
   a successful claim, growth-task 200 refusals, and a terminal growth-task 400
@@ -881,6 +884,16 @@ Current state section above is authoritative for the current tree.
 - **Reference review.** Root reference fast-forwarded to v2.0.8 from its cached
   `origin/main` (the remote no longer resolves); hawklithm fetched/unshallowed
   to `0aa126b`. No reference tree is part of the repository.
+- **Release prep.** Version `0.1.3` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has exactly one dated
+  `## [0.1.3] - 2026-12-21` section with an empty `[Unreleased]`. README,
+  release/deploy/usage/panel docs carry `0.1.3` and the current-release date.
+  `just build-release` built the optimized binary and
+  `./target/release/wb2api --version` printed `wb2api 0.1.3`; `just image`
+  built and smoke-tested the static musl image as `wb2api 0.1.3`.
+- **Release outcome.** The tag is `v0.1.3` on this state, pushed after the
+  explicit human request; the tag review runs before the release workflow
+  publishes the five archives, checksums, SBOM, attestations and GHCR image.
 
 ## Verification record (2026-12-18 v0.1.2 preparation)
 

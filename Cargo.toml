@@ -1,6 +1,6 @@
 [package]
 name = "wb2api"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "A Rust gateway that turns workbuddy.cn accounts into OpenAI- and Claude-compatible API endpoints, with automated daily welfare claiming."
 license = "MIT"

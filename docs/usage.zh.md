@@ -543,7 +543,7 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 `GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 
 ```json
-{"version":"0.1.2","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
+{"version":"0.1.3","bind":"127.0.0.1:8788","accountsDir":"./accounts","accounts":1,
  "apiKeys":{"open":false,"static":1,"managed":0},"adminKeys":1,
  "corsOrigins":[],"maxConcurrentChat":8,"poolMode":"auto",
  "welfareEnabled":true}
