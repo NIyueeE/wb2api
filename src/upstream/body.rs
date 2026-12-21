@@ -195,19 +195,13 @@ pub fn build_upstream_body(payload: &Value) -> Value {
     prepared = cleanup_orphan_tool_calls(prepared);
     prepared = guard_empty_text_parts(prepared);
     prepared = mirror_upstream_reasoning(prepared, &model);
-    // The upstream requires the first message to be a system message. Cleaning
-    // and repair can remove a header-only system turn, so this check runs after
-    // them: prepending earlier would leave a cleaned request with no system
-    // message at all.
-    let starts_with_system = prepared
-        .first()
-        .and_then(Value::as_object)
-        .and_then(|message| message.get("role"))
-        .and_then(Value::as_str)
-        .is_some_and(|role| role == "system");
-    if !starts_with_system {
-        prepared.insert(0, Value::Object(system_message()));
-    }
+    // The upstream requires the first message to be a system message with
+    // content. Cleaning and repair can remove a header-only system turn, and a
+    // client can send an empty one; both would otherwise leave an empty turn
+    // the upstream rejects on every replay. This runs after the cleaning steps
+    // for the same reason it did before: prepending earlier would leave a
+    // request with a cleaned-out system message still in front.
+    prepared = ensure_system_prompt(prepared);
 
     body.insert("messages".to_owned(), Value::Array(prepared));
     body.insert("model".to_owned(), Value::String(model.clone()));
@@ -245,6 +239,35 @@ fn system_message() -> Map<String, Value> {
             Value::String(DEFAULT_SYSTEM_PROMPT.to_owned()),
         ),
     ])
+}
+
+/// Ensures the first message is a non-empty system prompt.
+///
+/// Missing system turns get the default prompt, and an existing first system
+/// turn whose content was emptied by cleaning or sent empty by the client is
+/// repaired in place. The prompt is the only thing the upstream needs; an empty
+/// or missing string would make every later turn of the conversation fail.
+fn ensure_system_prompt(mut messages: Vec<Value>) -> Vec<Value> {
+    let Some(first) = messages.first_mut().and_then(Value::as_object_mut) else {
+        messages.insert(0, Value::Object(system_message()));
+        return messages;
+    };
+    if first.get("role").and_then(Value::as_str) != Some("system") {
+        messages.insert(0, Value::Object(system_message()));
+        return messages;
+    }
+    let empty = match first.get("content") {
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(Value::Array(parts)) => parts.is_empty(),
+        _ => true,
+    };
+    if empty {
+        first.insert(
+            "content".to_owned(),
+            Value::String(DEFAULT_SYSTEM_PROMPT.to_owned()),
+        );
+    }
+    messages
 }
 
 /// Maps the roles the upstream rejects onto ones it accepts.
@@ -1583,6 +1606,27 @@ mod tests {
             vec!["system", "user"],
             "the upstream still needs a system turn, but not an empty one"
         );
+    }
+
+    #[test]
+    fn an_empty_system_turn_is_repaired_in_place() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":""},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "You are a helpful assistant.");
+        assert_eq!(messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn a_whitespace_only_system_turn_is_repaired() {
+        let out = body(
+            r#"{"model":"m","messages":[{"role":"system","content":"   \n"},{"role":"user","content":"hi"}]}"#,
+        );
+        let messages = out["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(messages[0]["content"], "You are a helpful assistant.");
     }
 
     #[test]

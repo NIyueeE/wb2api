@@ -737,8 +737,10 @@ event: response.completed          （response.output 带上每一项）
 省下积分的原因。会话键是 `x-conversation-id` / `x-session-id` 头（以及
 `conversation-id` / `session-id` 拼法）、`x-claude-code-session-id` /
 `x-deepseek-harness-session-id`、负载或 `metadata` 里的 `conversation_id` /
-`session_id`，或者 `prompt_cache_key`；都没有时，只用第一条 system 和第一条
-user 消息推导，从第一轮起就稳定。失败的账号从绑定里降级，而不是忘掉整段历史。
+`session_id`，或者 `prompt_cache_key`；都没有时，由第一条 system、第一条 user
+和第一条 assistant 回复推导。首条回复到达时键会变化一次，之后整段对话保持稳定；
+两个同开场白的会话也会在回复后分开，不再共用账号。失败的账号从绑定里降级，而不是
+忘掉整段历史。
 
 没有记得的账号能服务时，池子按下面两种模式之一处理新对话：
 

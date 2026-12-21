@@ -49,6 +49,7 @@
 | `src/welfare/tasks.rs` | 任务目录及其调用 |
 | `src/welfare/events.rs` | 点亮任务的事件 payload |
 | `src/welfare/routines.rs` | 签到、活跃、旅行、盲盒、连登管家 |
+| `src/welfare/business.rs` | 领取类上游业务拒绝的终态分类 |
 | `src/welfare/schedule.rs` | 北京日福利进度、重试退避、夜间窗口开启时间与每日边界 |
 | `src/welfare/ledger.rs` | 持久的每账号成长任务台账与扫描器状态 |
 | `src/scheduler.rs` | 按到期状态运行的后台循环、动态令牌刷新与自动积分扫描 |

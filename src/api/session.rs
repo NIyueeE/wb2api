@@ -2,8 +2,12 @@
 //!
 //! The key is what ties several turns of one conversation together: it drives the
 //! stable conversation id and the account affinity that keeps the upstream's
-//! prompt cache warm. The derivation deliberately uses only the opening of the
-//! conversation so that adding a turn never changes the key.
+//! prompt cache warm. The derivation uses the opening of the conversation, plus
+//! the first assistant reply when it is present. Two conversations that open
+//! with the same line would otherwise share one affinity slot and overwrite each
+//! other's account on every turn; including that first reply separates them
+//! from the second turn on. Once present, it never changes, so the key remains
+//! stable for the rest of the conversation.
 
 use axum::http::HeaderMap;
 use serde_json::Value;
@@ -95,11 +99,13 @@ pub fn extract_session_key(headers: &HeaderMap, payload: &Value) -> String {
 
 /// Derives a session key from the opening of a conversation.
 ///
-/// Used when the client sent no key. Only the first system/developer message
-/// and the first user message participate, so the key stays identical from the
-/// first turn onward even as later assistant and user turns are appended. Later
-/// turns therefore keep the conversation's account affinity instead of
-/// re-deriving a different key every turn.
+/// Used when the client sent no key. The first system/developer message, the
+/// first user message and the first assistant reply participate. A first turn
+/// has no assistant reply yet, so its key can change once when the reply
+/// arrives; from then on later user and assistant turns leave it unchanged.
+/// Sharing the opening-only key between two conversations with the same first
+/// line made them overwrite each other's account binding every turn; the first
+/// reply is the first reliable point where they differ.
 #[must_use]
 pub fn derive_from_messages(messages: &[Value]) -> String {
     let mut picked: Vec<&Value> = Vec::new();
@@ -116,6 +122,12 @@ pub fn derive_from_messages(messages: &[Value]) -> String {
         .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
     {
         picked.push(user);
+    }
+    if let Some(assistant) = messages
+        .iter()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+    {
+        picked.push(assistant);
     }
     if picked.is_empty()
         && let Some(first) = messages.first()
@@ -231,10 +243,26 @@ mod tests {
     }
 
     #[test]
-    fn adding_turns_does_not_change_the_key() {
+    fn the_first_reply_separates_conversations_with_the_same_opening() {
+        let first = derive_from_messages(&[
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "first"}),
+            serde_json::json!({"role": "assistant", "content": "reply"}),
+        ]);
+        let other = derive_from_messages(&[
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "first"}),
+            serde_json::json!({"role": "assistant", "content": "a different reply"}),
+        ]);
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn adding_turns_after_the_first_reply_does_not_change_the_key() {
         let opening = vec![
             serde_json::json!({"role": "system", "content": "sys"}),
             serde_json::json!({"role": "user", "content": "first"}),
+            serde_json::json!({"role": "assistant", "content": "reply"}),
         ];
         let later = vec![
             serde_json::json!({"role": "system", "content": "sys"}),
@@ -247,6 +275,23 @@ mod tests {
             derive_from_messages(&opening),
             derive_from_messages(&later),
             "the affinity key must not change as the conversation grows"
+        );
+    }
+
+    #[test]
+    fn the_key_changes_once_when_the_first_reply_arrives() {
+        let opening = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "first"}),
+        ];
+        let second_turn = [
+            opening.as_slice(),
+            &[serde_json::json!({"role": "assistant", "content": "reply"})],
+        ]
+        .concat();
+        assert_ne!(
+            derive_from_messages(&opening),
+            derive_from_messages(&second_turn)
         );
     }
 

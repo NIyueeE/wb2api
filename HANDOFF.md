@@ -60,8 +60,23 @@ the scope was later extended for the planned control panel:
   /admin/accounts` rejects them and a dropped credential is not dispatchable;
   only device-code or exported OAuth credentials are served.
 
-## Current state (2026-12-17)
+## Current state (2026-12-21)
 
+- **Post-v0.1.2 claim and protocol hardening (unreleased, 2026-12-21).** The
+  streak butler now classifies WorkBuddy's HTTP 400 business envelopes
+  ("already claimed", "campaign expired/not open", "no chances left") as
+  terminal completed work instead of routine failures, which removes the
+  permanent `4/5` retry state reported after a successful gift/compensation
+  attempt. Growth-task claims (including the web-host fallback) share the same
+  `src/welfare/business.rs` classifier. The session affinity key now includes
+  the first assistant reply so conversations with the same opening line stop
+  evicting each other; the key changes once when that reply arrives and is
+  stable afterwards. Empty or missing system prompts are repaired before
+  egress, the obsolete numeric fingerprint rewrite was removed, and panel
+  responses now carry `X-Robots-Tag: noindex, nofollow` plus the matching HTML
+  meta tag. The local reference clones were brought to root v2.0.8 and
+  hawklithm `0aa126b`; see the 2026-12-21 reference review below. Tests at this
+  point: **548 unit + 112 router + 5 CLI + 42 Bun**; `just verify` passed.
 - **v0.1.2 is the current release (2026-12-18).** The audit pass fixed welfare
   routines treating upstream business errors as success (check-in's strict
   `active`/`today_checked_in` pair, travel/box/butler envelopes and retried
@@ -705,6 +720,27 @@ the scope was later extended for the planned control panel:
   a real 429 on purpose would mean hammering a paid model until the upstream
   refuses, which is not worth doing to an account somebody owns.
 
+## Reference review (2026-12-21)
+
+The local clones were brought to their newest reachable states without adding
+anything to the repository (both remain git-ignored). `reference/` (the
+`ardeyouxipianyi/workbuddy2api-hub` clone) was fast-forwarded from `f8736b3`
+(v2.0.6) to `7ffba72` (v2.0.8) using the already-fetched `origin/main` ref,
+because the GitHub repository no longer resolves; `reference/hawklithm` was
+unshallowed, fetched and fast-forwarded to `0aa126b` (including `335e2e9`).
+
+**Absorbed:** panel `X-Robots-Tag: noindex, nofollow` and the HTML robots meta
+tag; the first-assistant session key that separates conversations with the same
+opening line from the second turn on; removal of the obsolete numeric
+fingerprint rewrite (v2.0.7 stopped treating ordinary numbers as fingerprints);
+and hawklithm's repair of empty system messages. Both billing-header spellings
+were already covered by the existing sanitizer.
+
+**Not ported:** the Loomy / DuMate / CodeArts / Trae providers, media pools,
+Go/uTLS bridge, account grouping, dashboard layout changes and other
+multi-provider features; they remain outside this China-only single-provider
+gateway's scope.
+
 ## Reference review (2026-12-17)
 
 Both local clones — `ardeyouxipianyi/workbuddy2api-hub` v2.0.6 and
@@ -825,6 +861,26 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2026-12-21 unreleased hardening)
+
+- **Gates.** `just verify` passed: **548 unit + 112 router + 5 CLI** Rust
+  tests, **42 Bun** tests, strict clippy, strict TypeScript and Biome, docs
+  alignment and the docs self-test. `just web-check` passed separately.
+- **Claim-state fix.** New unit tests cover the two reported 400 envelopes
+  (gift already claimed and compensation closed), an unclassified refusal,
+  a successful claim, growth-task 200 refusals, and a terminal growth-task 400
+  classification; the shared classifier lives in `src/welfare/business.rs`.
+  Unrecognised refusals still fail and back off. No live account, welfare run
+  or model call was made in this pass.
+- **Protocol changes.** Tests assert that a plain numeric identifier is no
+  longer rewritten, that an empty or whitespace-only system prompt is replaced
+  with the default, that the embedded panel sends `X-Robots-Tag` and that the
+  shell carries the robots meta tag. Session-key tests cover separation by the
+  first assistant reply and one-time key change.
+- **Reference review.** Root reference fast-forwarded to v2.0.8 from its cached
+  `origin/main` (the remote no longer resolves); hawklithm fetched/unshallowed
+  to `0aa126b`. No reference tree is part of the repository.
 
 ## Verification record (2026-12-18 v0.1.2 preparation)
 

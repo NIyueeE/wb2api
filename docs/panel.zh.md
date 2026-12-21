@@ -296,8 +296,9 @@ Bun 和前端依赖；产出的二进制运行时都不需要。
   `Cache-Control: public, max-age=31536000, immutable`。
 - 未知路径返回 404；没有 SPA fallback，也没有 `/panel/` 路由。
 
-静态响应增加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，
-HTML 还带仅 self 的 CSP：`default-src 'self'; script-src 'self'; style-src 'self'
+静态响应增加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`
+和 `X-Robots-Tag: noindex, nofollow`（外壳 HTML 同时带同名 robots meta），HTML 还带仅 self 的 CSP：
+`default-src 'self'; script-src 'self'; style-src 'self'
 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self';
 base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'`。
 没有外部字体、脚本、分析或资源。面板同源，所以不需要为它配置 CORS；

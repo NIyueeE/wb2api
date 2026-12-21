@@ -49,7 +49,7 @@ const DEEPSEEK_HARNESS: &str = r"(?i)deepseek[ \t]+harness";
 const OMO_JUNIOR: &str = r"(?i)sisyphus-junior - focused executor";
 
 /// Literal markers that make a text worth cleaning in any role.
-const COMMON_MARKERS: [&str; 11] = [
+const COMMON_MARKERS: [&str; 10] = [
     "x-anthropic-billing-header",
     "x-anthropic-billing-hdr",
     "cc_entrypoint=",
@@ -58,7 +58,6 @@ const COMMON_MARKERS: [&str; 11] = [
     "main branch (",
     "you are a coding agent running in the codex cli",
     "github.com/anthropics/",
-    "11128",
     "sisyphus-junior - focused executor",
     "whose url the runtime context names",
 ];
@@ -182,7 +181,6 @@ pub(super) fn sanitize_text(text: &str, identity: bool) -> String {
     // these strings in any role.
     out = out.replace("Main branch (", "Default branch (");
     out = out.replace("To give feedback,", "To provide feedback,");
-    out = out.replace("11128", "11-128");
     out = sanitize_headers(&out);
     if identity { out.trim().to_owned() } else { out }
 }
@@ -664,6 +662,16 @@ mod tests {
     fn a_user_text_with_a_marker_keeps_its_whitespace() {
         let text = "  indented\nvacc_cc_inate the docs\n  ";
         assert_eq!(sanitize_text(text, false), text);
+    }
+
+    #[test]
+    fn a_plain_numeric_identifier_is_not_rewritten() {
+        // The retired rule turned this ordinary number into a hyphenated error
+        // code, corrupting logs and tool output that merely contained it.
+        assert_eq!(
+            sanitize_text("job 11128 finished", false),
+            "job 11128 finished"
+        );
     }
 
     #[test]

@@ -89,17 +89,18 @@ shape. [`upstream::body`] is the single place the differences are handled:
 - **Empty text.** The upstream rejects an empty `type: "text"` part with `11151`
   and replays history every turn, so one empty part can retire a conversation.
   Empty parts — including an array hidden inside a string tool result — are
-  filled with a single space.
+  filled with a single space. A missing first system turn or an empty system
+  prompt is replaced with the default prompt before the request leaves.
 - **Reasoning history.** DeepSeek turns that run thinking get the
   `reasoning_content` and `reasoning` history the upstream insists on. Kimi,
   GLM, MiniMax, MiMo, Step and Space Bunny receive a `reasoning` mirror. Effort
   levels a model does not support are mapped to its default instead of being
   sent to be refused with `11150`.
 - **Fingerprints.** The billing header, the known Claude Code / Codex / DSH
-  self-descriptions and the `11128` marker are removed or neutralised from
-  instruction text, tool descriptions and tool arguments. User and tool content
-  is left alone; the upstream only gets a rewritten version of text the gateway
-  itself treats as instructions.
+  self-descriptions and the OmO identity are removed or neutralised from
+  instruction text, tool descriptions and tool arguments. Ordinary numbers
+  and error codes are no longer rewritten; user and tool content otherwise
+  stays as written.
 - **Responses.** Custom tools are downgraded to a single-string `input`
   function and restored to `custom_tool_call` on the way back; namespace tools
   are flattened for the upstream and stamped with their `namespace` again on
@@ -175,6 +176,10 @@ Beijing `day`, completed routine names, and per-routine retry attempts), so a
 restart resumes rather than repeating successes or forgetting failures. The
 upstream remains the final truth: every routine checks its own prior state or is
 idempotent, so an already claimed reward is a success rather than a duplicate.
+Claim-style endpoints report terminal business states (already claimed, expired
+campaign, exhausted chances) as HTTP 400 envelopes; those are classified as
+finished outcomes rather than failures, so the scheduler does not back off and
+retry an answer that cannot change. Only an unrecognised refusal is retried.
 The block is preserved across token refreshes and re-logins. It is internal
 behaviour, not configuration: there is no environment variable, `config.json`
 key or `/admin/settings` field for schedule times.
@@ -246,8 +251,11 @@ bindings when an operator wants the new order to apply immediately.
 
 The session key comes from `x-conversation-id`, `x-session-id` and their
 payload/metadata spellings, or `prompt_cache_key`; when absent it is derived
-from the first system message and the first user message only. That makes it
-stable from turn one: adding assistant and later user turns does not change it.
+from the first system message, the first user message and the first assistant
+reply. A first turn has no reply yet, so its key can change once when the reply
+arrives; from then on every later user and assistant turn keeps it identical.
+Including that reply is what stops two conversations opened with the same line
+from sharing one affinity slot and evicting each other's account every turn.
 Nothing is persisted; a restart forgets the bindings, which costs one cold
 prefix per active conversation and keeps the design database-free.
 

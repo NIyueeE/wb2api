@@ -833,8 +833,11 @@ across turns and saves credits. The conversation key is the `x-conversation-id`
 / `x-session-id` headers (and their `conversation-id` / `session-id` spellings),
 `x-claude-code-session-id` / `x-deepseek-harness-session-id`, the payload's or
 `metadata`'s `conversation_id` / `session_id`, or `prompt_cache_key`; with none
-of those, it is derived from the first system message and first user message
-only and is stable from turn one. A failed account is demoted, not forgotten.
+of those, it is derived from the first system message, the first user message
+and the first assistant reply. The key can change once when that first reply
+arrives, then stays stable for the rest of the conversation; even two
+conversations with the same opening line stop sharing an account after that
+reply. A failed account is demoted, not forgotten.
 
 When no remembered account can serve, the pool applies one of two modes to new
 conversations:

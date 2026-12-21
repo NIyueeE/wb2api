@@ -50,6 +50,7 @@
 | `src/welfare/tasks.rs` | the task catalogue and its calls |
 | `src/welfare/events.rs` | the event payloads that light a task |
 | `src/welfare/routines.rs` | check-in, activity, travel, box, butler |
+| `src/welfare/business.rs` | terminal classification of claim-style upstream business refusals |
 | `src/welfare/schedule.rs` | Beijing-day welfare progress, retry backoff, night-window opening and the daily cutoffs |
 | `src/welfare/ledger.rs` | the persistent per-account growth-task ledger and scanner state |
 | `src/scheduler.rs` | the due-state background loop, dynamic token refresh and auto credit sweep |

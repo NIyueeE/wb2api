@@ -6,6 +6,7 @@
 //! account has no growth system, and a task that is already claimed needs
 //! nothing.
 
+mod business;
 pub mod events;
 pub mod ledger;
 pub mod routines;
@@ -897,6 +898,20 @@ impl WelfareRunner {
                     outcome.credit
                 ));
                 (outcome.credit, TaskState::Done)
+            }
+            Ok(outcome) if outcome.terminal => {
+                // "Already claimed" or a closed campaign is a final answer,
+                // not a transient failure: marking the task claimed stops the
+                // routine from retrying it every scan for the rest of the day.
+                account
+                    .welfare
+                    .task_ledger
+                    .mark_claimed(&task.code, clock::beijing_now());
+                report.logs.push(format!(
+                    "✓ 任务 [{name}] 无需重复领取（{}），标记为已完成",
+                    outcome.message
+                ));
+                (0, TaskState::Done)
             }
             Ok(outcome) => {
                 report

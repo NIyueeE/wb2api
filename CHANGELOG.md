@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Terminal claim refusals no longer keep the welfare scheduler retrying.**
+  "Already claimed", "campaign expired/not open" and "no chances left" arrive
+  from WorkBuddy as HTTP 400 business envelopes. The streak butler now
+  recognises them (gift pack, compensation, tier redemption and lottery) as
+  completed work instead of a failed routine, so the panel no longer shows a
+  stale `4/5` with a retry time for an action that cannot succeed again. The
+  same classification applies to growth-task claims, including the web-host
+  fallback: an already-claimed task becomes terminal history instead of a
+  backoff loop. Unrecognised refusals remain failures.
+- **Empty system prompts are repaired before they leave.** A missing first
+  system turn or an empty/whitespace system content is replaced with the
+  default prompt, matching the existing empty text-part guard and preventing a
+  replayable `400` for the rest of the conversation.
+- **Ordinary numeric text is no longer rewritten as a fingerprint.** The
+  retired five-digit marker rule turned normal log/code text into the upstream
+  error code; removed with its marker. Known billing headers (both spellings)
+  and client self-descriptions are still cleaned.
+- **Conversations with the same opening line keep separate accounts.** The
+  derived affinity key now includes the first assistant reply, so two sessions
+  that open identically stop overwriting each other's account binding from the
+  second turn on. The key changes once when that reply first appears and is
+  stable thereafter.
+
+### Security
+
+- **The embedded operator panel is not indexable.** Panel responses carry
+  `X-Robots-Tag: noindex, nofollow` and the HTML shell carries the matching
+  robots meta tag.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed

@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::account::{Account, HeaderPurpose};
 use crate::error::Result;
 use crate::http::HttpClient;
+use crate::welfare::business::{BusinessOutcome, classify_code, parse_error_envelope};
 
 /// What kind of client behaviour a task's progress needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -680,7 +681,14 @@ impl GrowthClient {
         let body = b"{}".to_vec();
         match self.client.post_json(&url, &headers, Some(&body)).await {
             Ok(payload) => Ok(parse_claim(&payload)),
-            Err(crate::error::Error::Upstream { status: 400, .. }) => {
+            Err(crate::error::Error::Upstream {
+                status: 400,
+                detail,
+            }) => {
+                let (business_code, message) = parse_error_envelope(&detail);
+                if let Some(outcome) = terminal_claim(business_code, &message) {
+                    return Ok(outcome);
+                }
                 self.claim_via_web(account, code).await
             }
             Err(err) => Err(err),
@@ -701,10 +709,26 @@ impl GrowthClient {
         let body = b"{}".to_vec();
         match self.client.post_json(&url, &headers, Some(&body)).await {
             Ok(payload) => Ok(parse_claim(&payload)),
+            Err(crate::error::Error::Upstream {
+                status: 400,
+                detail,
+            }) => {
+                let (code, message) = parse_error_envelope(&detail);
+                if let Some(outcome) = terminal_claim(code, &message) {
+                    return Ok(outcome);
+                }
+                Ok(ClaimOutcome {
+                    ok: false,
+                    credit: 0,
+                    message,
+                    terminal: false,
+                })
+            }
             Err(err) => Ok(ClaimOutcome {
                 ok: false,
                 credit: 0,
                 message: err.to_string(),
+                terminal: false,
             }),
         }
     }
@@ -783,6 +807,8 @@ pub struct ClaimOutcome {
     pub credit: u32,
     /// The upstream's explanation, when there is one.
     pub message: String,
+    /// Whether the refusal is terminal and a later cycle cannot change it.
+    pub terminal: bool,
 }
 
 /// Parses one task from the upstream's answer.
@@ -864,23 +890,46 @@ fn parse_claim(payload: &Value) -> ClaimOutcome {
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
             message: String::new(),
+            terminal: false,
         };
     }
+    let message = {
+        let message = text(payload, "msg");
+        if message.is_empty() {
+            format!(
+                "code={}",
+                payload.get("code").and_then(Value::as_i64).unwrap_or(-1)
+            )
+        } else {
+            message
+        }
+    };
+    let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    let terminal = is_terminal_code(code, &message);
     ClaimOutcome {
         ok: false,
         credit: 0,
-        message: {
-            let message = text(payload, "msg");
-            if message.is_empty() {
-                format!(
-                    "code={}",
-                    payload.get("code").and_then(Value::as_i64).unwrap_or(-1)
-                )
-            } else {
-                message
-            }
-        },
+        message,
+        terminal,
     }
+}
+
+/// A 400 terminal business answer, shaped like a normal claim outcome.
+fn terminal_claim(code: i64, message: &str) -> Option<ClaimOutcome> {
+    is_terminal_code(code, message).then(|| ClaimOutcome {
+        ok: false,
+        credit: 0,
+        message: message.to_owned(),
+        terminal: true,
+    })
+}
+
+/// Whether a code/message pair is a terminal claim answer.
+fn is_terminal_code(code: i64, message: &str) -> bool {
+    matches!(
+        classify_code(code, message),
+        BusinessOutcome::Already | BusinessOutcome::Unavailable
+    )
 }
 
 /// Reads a string field, mapping anything else to an empty string.
@@ -1107,7 +1156,26 @@ mod tests {
     fn a_refused_claim_reports_the_message() {
         let outcome = parse_claim(&serde_json::json!({"code": 400, "msg": "task not completed"}));
         assert!(!outcome.ok);
+        assert!(!outcome.terminal);
         assert_eq!(outcome.message, "task not completed");
+    }
+
+    #[test]
+    fn an_already_claimed_task_is_terminal() {
+        let outcome = parse_claim(&serde_json::json!({
+            "code": 10001,
+            "msg": "每人限领一次，您已领取过无法重复领取"
+        }));
+        assert!(!outcome.ok);
+        assert!(outcome.terminal, "a claimed task must not be retried");
+    }
+
+    #[test]
+    fn an_already_claimed_http_refusal_is_terminal() {
+        let outcome = terminal_claim(10001, "每人限领一次，您已领取过无法重复领取")
+            .unwrap_or_else(|| panic!("the refusal must be terminal"));
+        assert!(outcome.terminal);
+        assert!(!outcome.ok);
     }
 
     #[test]

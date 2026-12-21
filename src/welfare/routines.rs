@@ -14,6 +14,7 @@ use crate::catalog::ModelChoice;
 use crate::clock;
 use crate::error::Result;
 use crate::http::HttpClient;
+use crate::welfare::business::{BusinessOutcome, classify_result, parse_error_envelope};
 
 /// The endpoint that reports whether today's check-in is still open.
 const CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
@@ -96,27 +97,6 @@ pub struct RoutineOutcome {
 /// check-in is a daily action and the requests are already staggered.
 static CHECKIN_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// Reads a code and message from an HTTP 400 error body.
-fn parse_error_envelope(detail: &str) -> (i64, String) {
-    if let Ok(value) = serde_json::from_str::<Value>(detail) {
-        let code = value
-            .get("code")
-            .and_then(|code| {
-                code.as_i64()
-                    .or_else(|| code.as_str().and_then(|text| text.trim().parse().ok()))
-            })
-            .unwrap_or(-1);
-        let message = value
-            .get("msg")
-            .or_else(|| value.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or(detail)
-            .to_owned();
-        return (code, message);
-    }
-    (-1, detail.to_owned())
-}
 
 /// Whether an upstream JSON envelope reports success.
 fn envelope_ok(payload: &Value) -> bool {
@@ -687,7 +667,7 @@ impl StreakButler {
 
         failed |= self.makeup_yesterday(&base, &headers, &mut log).await;
         if claim {
-            failed |= self.claim_gifts(&base, account, &mut log).await;
+            failed |= self.claim_gifts(account, &mut log).await;
             failed |= self.redeem_tiers(&base, &headers, &mut log).await;
             let (drawn, draw_failed) = self.draw_lottery(&base, &headers, &mut log).await;
             failed |= draw_failed;
@@ -785,7 +765,7 @@ impl StreakButler {
     }
 
     /// Claims the newcomer gift pack and the activity compensation.
-    async fn claim_gifts(&self, base: &str, account: &Account, log: &mut Vec<String>) -> bool {
+    async fn claim_gifts(&self, account: &Account, log: &mut Vec<String>) -> bool {
         let billing = account.realm_enum().billing_upstream();
         let headers = account.headers(HeaderPurpose::Billing);
         let mut failed = false;
@@ -794,9 +774,11 @@ impl StreakButler {
             ("/billing/meter/claim-compensation", "活动补偿"),
         ] {
             let url = format!("{billing}{path}");
-            let _ = base;
-            match self.client.post_json(&url, &headers, Some(b"{}")).await {
-                Ok(payload) if envelope_ok(&payload) => {
+            let result = self.client.post_json(&url, &headers, Some(b"{}")).await;
+            let (outcome, message) = classify_result(&result);
+            match outcome {
+                BusinessOutcome::Success => {
+                    let payload = result.as_ref().unwrap_or(&Value::Null);
                     let credit = payload
                         .get("data")
                         .and_then(|data| data.get("credit"))
@@ -804,9 +786,12 @@ impl StreakButler {
                         .unwrap_or(0);
                     log.push(format!("领取{name} +{credit}积分"));
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    log.push(format!("! 连登管家领取{name}失败: {err}"));
+                BusinessOutcome::Already => log.push(format!("{name}已领取，跳过")),
+                BusinessOutcome::Unavailable => {
+                    log.push(format!("{name}暂不可领取（{message}），跳过"));
+                }
+                BusinessOutcome::Failed => {
+                    log.push(format!("! 连登管家领取{name}失败: {message}"));
                     failed = true;
                 }
             }
@@ -862,13 +847,20 @@ impl StreakButler {
                 serde_json::to_vec(&serde_json::json!({"tier": name, "client_token": token}))
                     .unwrap_or_default();
             let url = format!("{base}/activity/growth/redeem");
-            match self.client.post_json(&url, headers, Some(&body)).await {
-                Ok(payload) if envelope_ok(&payload) => {
+            let result = self.client.post_json(&url, headers, Some(&body)).await;
+            let (outcome, message) = classify_result(&result);
+            match outcome {
+                BusinessOutcome::Success => {
                     log.push(format!("成功兑换连登 {name} 档位"));
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    log.push(format!("! 连登管家兑换 {name} 档位失败: {err}"));
+                BusinessOutcome::Already => {
+                    log.push(format!("连登 {name} 档位已兑换，跳过"));
+                }
+                BusinessOutcome::Unavailable => {
+                    log.push(format!("连登 {name} 档位暂不可兑换（{message}），跳过"));
+                }
+                BusinessOutcome::Failed => {
+                    log.push(format!("! 连登管家兑换 {name} 档位失败: {message}"));
                     failed = true;
                 }
             }
@@ -910,19 +902,22 @@ impl StreakButler {
             let body =
                 serde_json::to_vec(&serde_json::json!({"client_token": token})).unwrap_or_default();
             let url = format!("{base}/activity/growth/lottery/draw");
-            let payload = match self.client.post_json(&url, headers, Some(&body)).await {
-                Ok(payload) => payload,
-                Err(err) => {
-                    log.push(format!("! 连登管家抽奖失败: {err}"));
+            let result = self.client.post_json(&url, headers, Some(&body)).await;
+            let (outcome, message) = classify_result(&result);
+            match outcome {
+                BusinessOutcome::Success => {
+                    drawn += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                BusinessOutcome::Already | BusinessOutcome::Unavailable => {
+                    log.push(format!("抽奖机会已用完（{message}）"));
+                    break;
+                }
+                BusinessOutcome::Failed => {
+                    log.push(format!("! 连登管家抽奖失败: {message}"));
                     failed = true;
                     break;
                 }
-            };
-            if envelope_ok(&payload) {
-                drawn += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            } else {
-                break;
             }
         }
         (drawn, failed)

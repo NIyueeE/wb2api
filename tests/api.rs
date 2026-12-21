@@ -3072,6 +3072,12 @@ async fn the_embedded_panel_is_served_at_root_with_safe_headers() {
             .and_then(|value| value.to_str().ok()),
         Some("no-referrer")
     );
+    assert_eq!(
+        headers
+            .get("x-robots-tag")
+            .and_then(|value| value.to_str().ok()),
+        Some("noindex, nofollow")
+    );
     let csp = headers
         .get("content-security-policy")
         .and_then(|value| value.to_str().ok())
@@ -3079,6 +3085,10 @@ async fn the_embedded_panel_is_served_at_root_with_safe_headers() {
     assert!(csp.contains("default-src 'self'"), "{csp}");
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     assert!(html.contains("id=\"root\""), "{html}");
+    assert!(
+        html.contains("name=\"robots\" content=\"noindex, nofollow\""),
+        "the shell must not invite crawlers either"
+    );
     assert!(
         html.contains("/theme-init.js"),
         "the pre-paint bootstrap must be part of the shell"

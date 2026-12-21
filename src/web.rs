@@ -84,6 +84,12 @@ fn serve(path: &str, mime: &'static str, cache: &'static str, with_csp: bool) ->
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    // The panel is an operator surface, never a search result. Keep crawlers
+    // away even on deployments where the page is reachable from the internet.
+    headers.insert(
+        header::HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
     if with_csp {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
