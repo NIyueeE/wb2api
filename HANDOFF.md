@@ -891,9 +891,9 @@ Current state section above is authoritative for the current tree.
   `just build-release` built the optimized binary and
   `./target/release/wb2api --version` printed `wb2api 0.1.3`; `just image`
   built and smoke-tested the static musl image as `wb2api 0.1.3`.
-- **Release outcome.** The tag is `v0.1.3` on this state, pushed after the
-  explicit human request; the tag review runs before the release workflow
-  publishes the five archives, checksums, SBOM, attestations and GHCR image.
+- **Release outcome.** The tag `v0.1.3` was pushed after the explicit human
+  request. GitHub release run `50713100102` completed successfully and
+  published the five archives, checksums, SBOM, attestations and GHCR image.
 
 ## Verification record (2026-12-18 v0.1.2 preparation)
 
