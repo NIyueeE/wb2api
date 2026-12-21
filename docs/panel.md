@@ -189,8 +189,9 @@ internal per-account progress (always present, empty when the account has never
 run welfare), the `personalWelfare` eligibility flag, and the top-level activity
 ledger as `tasks: {entries, scan}`. They also carry the live account-wide
 windows (`cooldownUntil`/`cooldownSecondsLeft`, `restrictedUntil`/
-`restrictedSecondsLeft`) and `modelCooldowns`, the subset of
-`GET /admin/throttles` for that account:
+`restrictedSecondsLeft`), `modelCooldowns` (the subset of `GET /admin/throttles`
+for that account) and `modelQuotas` (the full quota windows dispatch is
+skipping):
 
 ```json
 "welfare": {
@@ -219,7 +220,8 @@ today's progress. `attempts` are retry backoffs for the five daily routines;
 scan rule. `personalWelfare` is true only for a China account with the personal
 welfare system (not enterprise or a static API key). A model-scoped `429`
 leaves the row `ready` for its other models; `modelCooldowns` is how the panel
-shows that limit instead of hiding it in the diagnostics sheet.
+shows that limit instead of hiding it in the diagnostics sheet. `modelQuotas`
+does the same for a quota window the upstream declared full.
 Login states are held in memory only, valid for ten minutes; credentials are
 written only after a login completes. No credential or token is ever included in
 the summary.
@@ -283,11 +285,14 @@ sheet.
   The password change form validates length (≥12), confirmation and difference
   before calling the server; the server remains authoritative.
 - **Accounts**: empty state with device-login/import actions; pending logins
-  shown as a strip (continue/cancel) recovered from `GET /admin/login`; rows with
-  state, welfare summary, credits, enabled/tasks switches, refresh and overflow
-  menu. An account whose model is cooling shows a “model cooling” chip in the
-  row and lists each affected model with its remaining window when expanded;
-  an account-wide cooldown shows its remaining seconds in the state chip. The
+  shown as a strip (continue/cancel) recovered from `GET /admin/login` and
+  refreshed by the same five-second poll; rows with state, welfare summary,
+  credits, enabled/tasks switches, refresh and overflow menu. An account whose
+  model is cooling shows a “model cooling” chip in the row and lists each
+  affected model with its remaining window when expanded; a model parked by a
+  full upstream quota window shows a “quota exhausted” chip and the affected
+  models/reset times in the expanded detail; an account-wide cooldown shows its
+  remaining seconds in the state chip. The
   rows are ordered by priority (highest first) and each row carries a
   drag handle: dragging a block above or below another (or focusing a handle
   and pressing ↑/↓) moves it and saves descending integer priorities (+100 at
@@ -343,6 +348,12 @@ sheet.
   as not reported, never as a zero-cost estimate. It reuses the existing
   5-second stats poll and states that the numbers reset on restart; the route
   breakdown stays in the diagnostics sheet.
+- **Pool hold**: the console polls `GET /admin/pool` with the other five-second
+  resources. While a restriction wave holds the pool, a warning bar above the
+  workspace shows the remaining seconds and offers “Lift the hold now”, which
+  sends `PATCH /admin/pool {"clearRestrictionHold":true}`. The bar disappears
+  after the hold expires or is lifted; individual `restrictedUntil` windows
+  remain visible on their accounts.
 - **Activity & diagnostics**: pause/resume for the log tail, level filter and
   text filter, auto-follow while scrolled to the bottom, overflow notice when the
   ring skipped lines. The right side shows route statistics (with the note that

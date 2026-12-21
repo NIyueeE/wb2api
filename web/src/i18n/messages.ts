@@ -175,6 +175,8 @@ export const zh = {
   "accounts.modelCooling": "模型冷却 {count}",
   "accounts.modelCoolingTitle": "模型冷却",
   "accounts.modelCoolingRemaining": "剩余 {seconds} 秒",
+  "accounts.modelQuota": "模型额度耗尽 {count}",
+  "accounts.modelQuotaTitle": "模型额度耗尽",
 
   "routine.checkin": "签到",
   "routine.activity": "活跃上报",
@@ -241,6 +243,9 @@ export const zh = {
   "settings.updated": "设置已更新。",
   "settings.failed": "设置更新失败",
   "settings.poolLabel": "池模式",
+  "settings.holdActive": "上游风控连坐暂停中，派发已暂停，剩余 {seconds} 秒。",
+  "settings.holdClear": "立即解除暂停",
+  "settings.holdCleared": "已解除风控暂停。",
 
   "models.title": "展示模型",
   "models.subtitle": "选择要出现在 /v1/models 中的模型；隐藏模型不会禁用其调用。",
@@ -584,6 +589,8 @@ export const en: Record<TranslationKey, string> = {
   "accounts.modelCooling": "Cooling models: {count}",
   "accounts.modelCoolingTitle": "Model cooldowns",
   "accounts.modelCoolingRemaining": "{seconds}s left",
+  "accounts.modelQuota": "Quota-exhausted models: {count}",
+  "accounts.modelQuotaTitle": "Quota-exhausted models",
 
   "routine.checkin": "Check-in",
   "routine.activity": "Activity report",
@@ -653,6 +660,9 @@ export const en: Record<TranslationKey, string> = {
   "settings.updated": "Settings updated.",
   "settings.failed": "Could not update settings",
   "settings.poolLabel": "Pool mode",
+  "settings.holdActive": "Upstream restriction hold: dispatch is paused for another {seconds}s.",
+  "settings.holdClear": "Lift the hold now",
+  "settings.holdCleared": "Restriction hold cleared.",
 
   "models.title": "Advertised models",
   "models.subtitle":

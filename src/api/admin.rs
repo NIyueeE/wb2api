@@ -290,7 +290,7 @@ pub async fn accounts(State(state): State<AppState>, headers: HeaderMap) -> Resp
         Ok(list) => Json(serde_json::json!({
             "data": list
                 .iter()
-                .map(|account| summary(account, &state.throttles))
+                .map(|account| summary(account, &state.throttles, &state.quotas))
                 .collect::<Vec<_>>()
         }))
         .into_response(),
@@ -331,7 +331,7 @@ pub async fn import_account(
     match state.pool.upsert(account) {
         Ok(()) => {
             let stored = find(&state.pool, &uid).map_or(serde_json::Value::Null, |entry| {
-                summary(&entry, &state.throttles)
+                summary(&entry, &state.throttles, &state.quotas)
             });
             tracing::info!("an operator imported the account {uid}");
             (StatusCode::CREATED, Json(stored)).into_response()
@@ -368,7 +368,7 @@ pub async fn patch_account(
         Ok(()) => match find(&state.pool, &uid) {
             Some(account) => {
                 tracing::info!("an operator updated the account {uid}");
-                Json(summary(&account, &state.throttles)).into_response()
+                Json(summary(&account, &state.throttles, &state.quotas)).into_response()
             }
             None => not_found(format!("no account with uid {uid}")),
         },
@@ -514,7 +514,8 @@ pub async fn login_status(
         Ok(LoginStatus::Completed(account)) => {
             let uid = account.uid.clone();
             let stored = match state.pool.upsert(*account) {
-                Ok(()) => find(&state.pool, &uid).map(|entry| summary(&entry, &state.throttles)),
+                Ok(()) => find(&state.pool, &uid)
+                    .map(|entry| summary(&entry, &state.throttles, &state.quotas)),
                 Err(err) => {
                     return Json(serde_json::json!({
                         "status": "failed",
@@ -1150,7 +1151,11 @@ fn find(pool: &AccountPool, uid: &str) -> Option<Account> {
 /// Tokens are never included: a listing has to be safe to log and to hand to a
 /// browser. The state column is the account's own explanation of why it cannot
 /// serve, which is the part an operator actually acts on.
-fn summary(account: &Account, throttles: &crate::throttle::Throttles) -> serde_json::Value {
+fn summary(
+    account: &Account,
+    throttles: &crate::throttle::Throttles,
+    quotas: &crate::throttle::Quotas,
+) -> serde_json::Value {
     let now = crate::throttle::now_secs_f64();
     serde_json::json!({
         "uid": account.uid,
@@ -1172,6 +1177,7 @@ fn summary(account: &Account, throttles: &crate::throttle::Throttles) -> serde_j
         "restrictedUntil": account.restricted_until,
         "restrictedSecondsLeft": seconds_left(account.restricted_until, now),
         "modelCooldowns": throttles.for_account(&account.uid),
+        "modelQuotas": quotas.exhausted_for_account(&account.uid),
         "expiresAt": account.expires_at,
         "lastCheckin": account.last_checkin,
         "lastActivityReport": account.last_activity_report,

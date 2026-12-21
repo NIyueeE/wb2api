@@ -19,6 +19,9 @@ export interface ConsoleProps {
   stats: Stats | null;
   statsError: string | null;
   throttleCount: number;
+  restrictionHoldSecs: number | null;
+  clearingRestrictionHold: boolean;
+  onClearRestrictionHold: () => void;
   latestLog: LogLine | null;
   onChangePassword: () => void;
   onSignOut: () => void;
@@ -36,6 +39,9 @@ export function Console({
   stats,
   statsError,
   throttleCount,
+  restrictionHoldSecs,
+  clearingRestrictionHold,
+  onClearRestrictionHold,
   latestLog,
   onChangePassword,
   onSignOut,
@@ -66,6 +72,20 @@ export function Console({
               {t("common.retry")}
             </button>
           ) : null}
+        </div>
+      ) : null}
+      {restrictionHoldSecs !== null && restrictionHoldSecs > 0 ? (
+        <div className="hold-bar" role="alert">
+          <AlertTriangle size={13} aria-hidden="true" />
+          <span>{t("settings.holdActive", { seconds: restrictionHoldSecs })}</span>
+          <button
+            type="button"
+            className="hold-clear"
+            disabled={clearingRestrictionHold}
+            onClick={onClearRestrictionHold}
+          >
+            {clearingRestrictionHold ? t("common.saving") : t("settings.holdClear")}
+          </button>
         </div>
       ) : null}
       <main className="workspace">

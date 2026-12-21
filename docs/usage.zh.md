@@ -805,7 +805,8 @@ curl -s -X PATCH -H 'Authorization: Bearer <token>' \
 切换模式会清空所有对话绑定（免得新策略被旧的热对话稀释）并重置轮询游标；应答会
 报 `changed`、`affinityCleared`、`restrictionHoldCleared`，以及剩余的
 `sessionBindings`/`restrictionHoldSecs`。`clearRestrictionHold` 是 30 分钟风控
-暂停的运维逃生口；它不会清掉按账号落盘的 `restrictedUntil`。模式切换会存进面板
+暂停的运维逃生口；它不会清掉按账号落盘的 `restrictedUntil`。控制台会轮询这个
+路由，并在暂停生效时用警告条提供同样的解除操作。模式切换会存进面板
 设置文件并跨重启保留；`WB_POOL_MODE`（`manual` 或 `auto`，默认 `auto`）和
 `config.json` 的 `pool_mode` 只在面板保存值之前给部署做种子。
 
@@ -866,8 +867,9 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
 
 路由读的是派发器正在使用的同一张表，所以它显示的就是派发在照做的窗口。同一批行
 也会作为每个账号的 `modelCooldowns` 出现在 `GET /admin/accounts` 中，控制台把它
-显示在账号旁，而不会把整份凭证标成不可用。因为上游后来改主意的头而挂上的窗口，
-可以不重启就解除：
+显示在账号旁，而不会把整份凭证标成不可用。上游声明已满的配额窗口会以
+`modelQuotas` 跟着同一个账号返回，所以派发跳过该模型这件事也能看到。因为上游后来
+改主意的头而挂上的窗口，可以不重启就解除：
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \

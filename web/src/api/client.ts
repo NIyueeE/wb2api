@@ -14,6 +14,9 @@ import type {
   ModelsResponse,
   PasswordChangeResponse,
   PendingLoginsResponse,
+  PoolMode,
+  PoolPatchResponse,
+  PoolStatus,
   QuotasResponse,
   RefreshAccountResponse,
   RefreshAccountsResponse,
@@ -304,6 +307,16 @@ export const api = {
   },
   patchSettings(patch: Partial<Settings>): Promise<Settings> {
     return request<Settings>("/admin/settings", { method: "PATCH", body: patch });
+  },
+  pool(signal?: AbortSignal): Promise<PoolStatus> {
+    return request<PoolStatus>("/admin/pool", { signal });
+  },
+  patchPool(patch: {
+    mode?: PoolMode;
+    clearAffinity?: boolean;
+    clearRestrictionHold?: boolean;
+  }): Promise<PoolPatchResponse> {
+    return request<PoolPatchResponse>("/admin/pool", { method: "PATCH", body: patch });
   },
 
   apiKeys(signal?: AbortSignal): Promise<ApiKeysResponse> {

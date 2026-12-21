@@ -292,6 +292,18 @@ impl Quotas {
         rows
     }
 
+    /// One account's full quota windows, for the account listing.
+    ///
+    /// A window the upstream declared full makes dispatch skip that model just
+    /// like a rate-limit cooldown does, so the account row has to carry it too.
+    #[must_use]
+    pub fn exhausted_for_account(&self, uid: &str) -> Vec<serde_json::Value> {
+        self.snapshot()
+            .into_iter()
+            .filter(|row| row["uid"].as_str() == Some(uid) && row["full"].as_bool() == Some(true))
+            .collect()
+    }
+
     /// Locks the map, recovering from a poisoned lock.
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), QuotaWindow>> {
         self.windows

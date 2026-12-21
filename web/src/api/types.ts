@@ -68,6 +68,7 @@ export interface AccountSummary {
   restrictedUntil: number;
   restrictedSecondsLeft: number;
   modelCooldowns: ThrottleRow[];
+  modelQuotas: QuotaRow[];
   expiresAt: number;
   lastCheckin: string;
   lastActivityReport: string;
@@ -201,6 +202,30 @@ export interface Config {
   welfareEnabled: boolean;
 }
 
+export interface RankedAccount {
+  uid: string;
+  priority: number;
+  fundingTier: string;
+  expiresAt: number | null;
+}
+
+export interface PoolStatus {
+  mode: PoolMode;
+  modes: PoolMode[];
+  sessionBindings: number;
+  restrictionHoldSecs: number | null;
+  accounts: RankedAccount[];
+}
+
+export interface PoolPatchResponse {
+  mode: PoolMode;
+  changed: boolean;
+  affinityCleared: number;
+  restrictionHoldCleared: boolean;
+  restrictionHoldSecs: number | null;
+  sessionBindings: number;
+}
+
 export interface PendingLogin {
   state: string;
   authUrl: string;
@@ -266,6 +291,7 @@ export interface Stats {
 export interface ThrottleRow {
   uid: string;
   model: string;
+  expiresAt: number;
   secondsLeft: number;
 }
 

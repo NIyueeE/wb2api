@@ -378,6 +378,7 @@ export function AccountsCard(props: AccountsCardProps) {
             const name = accountDisplayName(account);
             const kind = classifyAccountState(account);
             const modelCooldowns = account.modelCooldowns ?? [];
+            const modelQuotas = account.modelQuotas ?? [];
             const coolingLabel =
               kind === "cooling" && account.cooldownSecondsLeft > 0
                 ? t("accounts.state.coolingFor", { seconds: account.cooldownSecondsLeft })
@@ -386,6 +387,14 @@ export function AccountsCard(props: AccountsCardProps) {
               .map(
                 (row) =>
                   `${row.model} · ${t("accounts.modelCoolingRemaining", { seconds: row.secondsLeft })}`,
+              )
+              .join("\n");
+            const modelQuotaTitle = modelQuotas
+              .map(
+                (row) =>
+                  `${row.model} · ${t("diag.quotaReset", {
+                    time: formatBeijingTime(row.resetAt, lang),
+                  })}`,
               )
               .join("\n");
             const isExpanded = expanded === account.uid;
@@ -495,6 +504,13 @@ export function AccountsCard(props: AccountsCardProps) {
                           <Chip tone="warn" icon={<Clock size={11} aria-hidden="true" />}>
                             <span title={modelCooldownTitle}>
                               {t("accounts.modelCooling", { count: modelCooldowns.length })}
+                            </span>
+                          </Chip>
+                        ) : null}
+                        {modelQuotas.length > 0 ? (
+                          <Chip tone="danger" icon={<AlertCircle size={11} aria-hidden="true" />}>
+                            <span title={modelQuotaTitle}>
+                              {t("accounts.modelQuota", { count: modelQuotas.length })}
                             </span>
                           </Chip>
                         ) : null}
@@ -674,6 +690,29 @@ export function AccountsCard(props: AccountsCardProps) {
                               <span className="routine-detail">
                                 {t("accounts.modelCoolingRemaining", {
                                   seconds: row.secondsLeft,
+                                })}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ) : null}
+
+                    {modelQuotas.length > 0 ? (
+                      <section className="detail-section">
+                        <header className="detail-section-head">
+                          <h3>{t("accounts.modelQuotaTitle")}</h3>
+                        </header>
+                        <div className="routine-grid">
+                          {modelQuotas.map((row) => (
+                            <div className="routine-chip routine-warn" key={row.model}>
+                              <AlertCircle size={13} aria-hidden="true" />
+                              <span className="routine-label" title={row.model}>
+                                {row.model}
+                              </span>
+                              <span className="routine-detail">
+                                {t("diag.quotaReset", {
+                                  time: formatBeijingTime(row.resetAt, lang),
                                 })}
                               </span>
                             </div>

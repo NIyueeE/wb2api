@@ -157,7 +157,9 @@ restriction hold and the ready accounts in the effective order (`fundingTier`,
 mode clears bindings, resets the rotation cursor and saves the mode to the panel
 state, so it survives a restart and wins over the environment/config seed from
 then on. `GET /admin/config` reports the running mode plus the other
-operator-facing settings.
+operator-facing settings. The console polls `GET /admin/pool` alongside its
+other five-second resources, so an active restriction hold is visible and can be
+lifted from the panel instead of appearing only as failed dispatch.
 
 ## Welfare scheduling
 
@@ -376,6 +378,7 @@ Each `GET /admin/accounts` row also carries that account's live
 `modelCooldowns` (plus the account-wide `cooldownUntil` and `restrictedUntil`
 deadlines), so the console can show a model-scoped limit next to the account
 without turning the account itself unavailable for every other model.
+It carries the full quota windows as `modelQuotas` for the same reason.
 
 ## The quota window the upstream reports for free
 
@@ -384,7 +387,9 @@ already spent and the instant it comes back. The reference ignores it; this
 gateway reads it, because it is the one rate-limit signal that costs nothing:
 it rides along on a response that was happening anyway.
 [`throttle::Quotas`] records it per account and model, and dispatch reads it
-before it leases anything.
+before it leases anything. The account listing carries the full windows as
+`modelQuotas`, so a model dispatch is already skipping is visible on the account
+row rather than only in the diagnostics sheet.
 
 Only a window the upstream has declared **full** is acted on. A high one is not:
 the upstream has not said the model is unavailable, and refusing a request it

@@ -37,7 +37,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const configRes = useApiResource((signal) => api.config(signal), 0);
   const statsRes = useApiResource((signal) => api.stats(signal), 5000);
   const throttlesRes = useApiResource((signal) => api.throttles(signal), 5000);
-  const pendingRes = useApiResource((signal) => api.pendingLogins(signal), 0);
+  const poolRes = useApiResource((signal) => api.pool(signal), 5000);
+  const pendingRes = useApiResource((signal) => api.pendingLogins(signal), 5000);
 
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const quotasRes = useApiResource((signal) => api.quotas(signal), 5000, diagnosticsOpen);
@@ -47,6 +48,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const [taskCheckingUids, setTaskCheckingUids] = useState<ReadonlySet<string>>(new Set());
   const [creditsRefreshing, setCreditsRefreshing] = useState(false);
   const [tokensRefreshing, setTokensRefreshing] = useState(false);
+  const [holdClearing, setHoldClearing] = useState(false);
   const [creditDetails, setCreditDetails] = useState<Record<string, CreditsDetail>>({});
   const [creditDetailsLoading, setCreditDetailsLoading] = useState<
     Record<string, boolean | undefined>
@@ -72,6 +74,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const refreshConfig = configRes.refresh;
   const refreshStats = statsRes.refresh;
   const refreshThrottles = throttlesRes.refresh;
+  const refreshPool = poolRes.refresh;
   const refreshPending = pendingRes.refresh;
 
   const onAccountDataChanged = useCallback(() => {
@@ -111,6 +114,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     refreshConfig();
     refreshStats();
     refreshThrottles();
+    refreshPool();
   };
 
   const accountsDataRef = useRef<AccountSummary[] | undefined>(undefined);
@@ -153,21 +157,34 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     accountsRes.data !== null &&
     creditsRes.data !== null &&
     settingsRes.data !== null &&
-    keysRes.data !== null;
+    keysRes.data !== null &&
+    poolRes.data !== null;
   const coreLoading =
-    accountsRes.loading || creditsRes.loading || settingsRes.loading || keysRes.loading;
-  const coreError = accountsRes.error ?? creditsRes.error ?? settingsRes.error ?? keysRes.error;
+    accountsRes.loading ||
+    creditsRes.loading ||
+    settingsRes.loading ||
+    keysRes.loading ||
+    poolRes.loading;
+  const coreError =
+    accountsRes.error ?? creditsRes.error ?? settingsRes.error ?? keysRes.error ?? poolRes.error;
   const settings = settingsRes.data;
   const keys = keysRes.data;
   const config = configRes.data;
   const stats = statsRes.data;
   const throttles = throttlesRes.data;
+  const pool = poolRes.data;
   const quotas = quotasRes.data;
   const pendingLogins = pendingRes.data?.data ?? [];
   const latestLog = logs.lines[logs.lines.length - 1] ?? null;
-  const stale = [accountsRes, creditsRes, settingsRes, keysRes, statsRes, throttlesRes].some(
-    (resource) => resource.data !== null && resource.error !== null,
-  );
+  const stale = [
+    accountsRes,
+    creditsRes,
+    settingsRes,
+    keysRes,
+    statsRes,
+    throttlesRes,
+    poolRes,
+  ].some((resource) => resource.data !== null && resource.error !== null);
 
   if (!coreReady) {
     return (
@@ -456,8 +473,28 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     const result = await api.clearThrottles();
     toast.push("success", t("diag.lifted", { count: result.lifted }));
     refreshThrottles();
+    refreshAccounts();
     refreshStats();
     return result.lifted;
+  };
+
+  const clearRestrictionHold = async () => {
+    if (holdClearing) {
+      return;
+    }
+    setHoldClearing(true);
+    try {
+      const result = await api.patchPool({ clearRestrictionHold: true });
+      if (result.restrictionHoldCleared) {
+        toast.push("success", t("settings.holdCleared"));
+      }
+      refreshPool();
+      refreshAccounts();
+    } catch (error) {
+      actionError(error);
+    } finally {
+      setHoldClearing(false);
+    }
   };
 
   const cancelPendingLogin = async (state: string) => {
@@ -546,6 +583,9 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
         stats={stats}
         statsError={statsRes.error}
         throttleCount={throttles?.count ?? 0}
+        restrictionHoldSecs={pool?.restrictionHoldSecs ?? null}
+        clearingRestrictionHold={holdClearing}
+        onClearRestrictionHold={() => void clearRestrictionHold()}
         latestLog={latestLog}
         onChangePassword={() => setPasswordOpen(true)}
         onSignOut={onSignOut}

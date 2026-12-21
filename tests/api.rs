@@ -1206,6 +1206,43 @@ async fn the_account_list_carries_account_level_cooldowns() {
 }
 
 #[tokio::test]
+async fn the_account_list_carries_full_model_quota_windows() {
+    let dir = seeded_dir("account-quota");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.clone(),
+        api_keys: vec!["chat-key".to_owned()],
+        admin_keys: vec![ADMIN_KEY.to_owned()],
+        ..Settings::default()
+    });
+    let state = AppState::new(
+        settings,
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    );
+    state.quotas.note(
+        "seeded-1",
+        "glm-5.3",
+        100.0,
+        wb2api::throttle::now_secs() + 120,
+    );
+    let (status, body) = get(router(state), "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let entry = &parsed["data"][0];
+    assert_eq!(entry["ready"], true);
+    let quotas = entry["modelQuotas"].as_array().cloned().unwrap_or_default();
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0]["model"], "glm-5.3");
+    assert_eq!(quotas[0]["full"], true);
+    assert!(
+        quotas[0]["secondsLeft"]
+            .as_i64()
+            .is_some_and(|seconds| seconds > 0),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn an_imported_account_joins_the_pool_without_a_restart() {
     let app = admin_app("import");
     let credential = serde_json::json!({

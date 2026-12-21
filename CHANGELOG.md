@@ -21,6 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refresh writeback now compares against the instant the refresh began, so a
   failure parked by another request during the refresh keeps its cooldown and
   reason instead of being overwritten by the pre-refresh snapshot.
+- **Full quota windows are visible as model-level limits too.** An upstream
+  `quota` block that reports a window full makes dispatch skip that model just
+  like a rate-limit cooldown, but it was only shown in the diagnostics sheet.
+  `GET /admin/accounts` now carries the full windows as `modelQuotas`; the
+  account row shows a quota-exhausted chip and the expanded detail lists the
+  affected models with their reset times.
+- **The pool-wide restriction hold is visible and can be lifted in the
+  console.** The console previously never read `GET /admin/pool`, so a
+  restriction wave could pause all dispatch for 30 minutes with no indication
+  in the UI. It now polls the pool state with the other five-second resources,
+  shows the remaining hold as a warning bar, and offers the same
+  `clearRestrictionHold` action as the API. Pending logins are polled on the
+  same cadence, and lifting model cooldowns refreshes the account rows
+  immediately instead of waiting for the next poll.
 
 ## [0.1.3] - 2026-12-21
 

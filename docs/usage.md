@@ -921,7 +921,8 @@ diluted by warm conversations) and resets the rotation cursor; the response
 reports `changed`, `affinityCleared`, `restrictionHoldCleared` and the remaining
 `sessionBindings`/`restrictionHoldSecs`. `clearRestrictionHold` is the operator
 escape hatch for the 30-minute wave hold; it does not clear the per-account
-`restrictedUntil` windows. A mode change is saved in the panel settings file
+`restrictedUntil` windows. The console polls this route and shows an active hold
+as a warning bar with the same clear action. A mode change is saved in the panel settings file
 and survives a restart; `WB_POOL_MODE` (`manual` or `auto`, default `auto`) and
 `pool_mode` in `config.json` only seed a deployment before the panel saves one.
 
@@ -1002,7 +1003,8 @@ windows dispatch is acting on. A window installed from a header the upstream
 later changed its mind about can be lifted without a restart. The same rows
 travel as each account's `modelCooldowns` on `GET /admin/accounts`, and the
 console shows them next to that account without marking the whole credential
-unavailable:
+unavailable. A quota window the upstream declared full travels with the same
+account as `modelQuotas`, so dispatch skipping that model is visible too:
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
