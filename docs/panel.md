@@ -187,7 +187,10 @@ validates before saving. A pool-mode change clears conversation bindings.
 `GET /admin/accounts` rows carry a read-only welfare summary derived from the
 internal per-account progress (always present, empty when the account has never
 run welfare), the `personalWelfare` eligibility flag, and the top-level activity
-ledger as `tasks: {entries, scan}`:
+ledger as `tasks: {entries, scan}`. They also carry the live account-wide
+windows (`cooldownUntil`/`cooldownSecondsLeft`, `restrictedUntil`/
+`restrictedSecondsLeft`) and `modelCooldowns`, the subset of
+`GET /admin/throttles` for that account:
 
 ```json
 "welfare": {
@@ -214,7 +217,9 @@ today's progress. `attempts` are retry backoffs for the five daily routines;
 `nextAt` is a Unix instant. The task entry in the example is abbreviated; see
 [Usage](usage.md#activity-task-ledger-and-scanner) for every ledger field and
 scan rule. `personalWelfare` is true only for a China account with the personal
-welfare system (not enterprise or a static API key).
+welfare system (not enterprise or a static API key). A model-scoped `429`
+leaves the row `ready` for its other models; `modelCooldowns` is how the panel
+shows that limit instead of hiding it in the diagnostics sheet.
 Login states are held in memory only, valid for ten minutes; credentials are
 written only after a login completes. No credential or token is ever included in
 the summary.
@@ -280,7 +285,10 @@ sheet.
 - **Accounts**: empty state with device-login/import actions; pending logins
   shown as a strip (continue/cancel) recovered from `GET /admin/login`; rows with
   state, welfare summary, credits, enabled/tasks switches, refresh and overflow
-  menu. The rows are ordered by priority (highest first) and each row carries a
+  menu. An account whose model is cooling shows a “model cooling” chip in the
+  row and lists each affected model with its remaining window when expanded;
+  an account-wide cooldown shows its remaining seconds in the state chip. The
+  rows are ordered by priority (highest first) and each row carries a
   drag handle: dragging a block above or below another (or focusing a handle
   and pressing ↑/↓) moves it and saves descending integer priorities (+100 at
   the top to −100 at the bottom, distinct for up to 201 accounts) through

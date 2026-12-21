@@ -372,6 +372,10 @@ the exception and live in the credential file.
 The registry is shared between the channel that writes it and
 [`api::throttles`] that reads it, so a panel shows what dispatch is acting on
 rather than a copy of it — and an operator can lift a window without a restart.
+Each `GET /admin/accounts` row also carries that account's live
+`modelCooldowns` (plus the account-wide `cooldownUntil` and `restrictedUntil`
+deadlines), so the console can show a model-scoped limit next to the account
+without turning the account itself unavailable for every other model.
 
 ## The quota window the upstream reports for free
 
@@ -606,6 +610,9 @@ binding while usable.
 it survives restarts, refreshes and re-logins, and only a real success or its
 expiry clears it. A refresh writes back only the credential fields it changed,
 so an operator edit made while the refresh was in flight is not overwritten.
+A failure recorded while the refresh was in flight also keeps its cooldown and
+reason; only a cooldown that already existed when the refresh began is replaced
+by the refreshed snapshot.
 Re-login or re-import of an existing uid keeps the operator's switches,
 priority, restriction window, credit snapshot, welfare timestamps and the
 internal daily `welfare` progress block. A

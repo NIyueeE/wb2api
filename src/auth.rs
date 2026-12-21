@@ -346,7 +346,9 @@ impl AuthFlow {
     ///
     /// Only the fields a refresh changes are written back, so a concurrent
     /// operator edit (disable, priority, tasks) or a welfare timestamp is not
-    /// reverted. A long `restrictedUntil` window is preserved as well.
+    /// reverted. A long `restrictedUntil` window is preserved as well, and a
+    /// failure cooldown recorded while the refresh was in flight survives the
+    /// writeback of the pre-refresh snapshot.
     ///
     /// # Errors
     ///
@@ -360,6 +362,7 @@ impl AuthFlow {
     ) -> Result<Account> {
         let lock = refresh_lock(uid);
         let _guard = lock.lock().await;
+        let refresh_started = crate::throttle::now_secs_f64();
         let mut latest = pool
             .store()?
             .get(uid)
@@ -377,7 +380,7 @@ impl AuthFlow {
                     // token may be replaced; otherwise the old pair would
                     // clobber the newer one and strand the account.
                     if stored.access_token == observed_access_token {
-                        stored.copy_refreshed_state(&latest);
+                        stored.copy_refreshed_state(&latest, refresh_started);
                     }
                 }) {
                     tracing::warn!("cannot persist the refreshed token of {uid}: {err}");

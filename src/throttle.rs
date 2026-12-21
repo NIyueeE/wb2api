@@ -415,17 +415,20 @@ impl Throttles {
     #[must_use]
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let now = Instant::now();
+        let epoch = now_secs();
         let mut guard = self.lock();
         guard.retain(|_, until| *until > now);
         let mut rows: Vec<serde_json::Value> = guard
             .iter()
             .filter_map(|((uid, model), until)| {
                 let left = until.checked_duration_since(now)?;
+                let seconds = left.as_secs();
                 (!left.is_zero()).then(|| {
                     serde_json::json!({
                         "uid": uid,
                         "model": model,
-                        "secondsLeft": left.as_secs(),
+                        "expiresAt": epoch.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        "secondsLeft": seconds,
                     })
                 })
             })
@@ -444,6 +447,20 @@ impl Throttles {
             left.cmp(&right)
         });
         rows
+    }
+
+    /// One account's live cooldowns, for the account listing.
+    ///
+    /// The account row stays `ready` while only some models are cooling, so
+    /// the listing carries these rows instead of hiding the limit in the
+    /// diagnostics view. They come from the same registry the dispatcher
+    /// consults.
+    #[must_use]
+    pub fn for_account(&self, uid: &str) -> Vec<serde_json::Value> {
+        self.snapshot()
+            .into_iter()
+            .filter(|row| row["uid"].as_str() == Some(uid))
+            .collect()
     }
 
     /// Drops every cooldown.

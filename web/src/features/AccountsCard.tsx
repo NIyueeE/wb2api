@@ -377,6 +377,17 @@ export function AccountsCard(props: AccountsCardProps) {
           {orderedAccounts.map((account) => {
             const name = accountDisplayName(account);
             const kind = classifyAccountState(account);
+            const modelCooldowns = account.modelCooldowns ?? [];
+            const coolingLabel =
+              kind === "cooling" && account.cooldownSecondsLeft > 0
+                ? t("accounts.state.coolingFor", { seconds: account.cooldownSecondsLeft })
+                : t(accountStateLabelKey(kind));
+            const modelCooldownTitle = modelCooldowns
+              .map(
+                (row) =>
+                  `${row.model} · ${t("accounts.modelCoolingRemaining", { seconds: row.secondsLeft })}`,
+              )
+              .join("\n");
             const isExpanded = expanded === account.uid;
             const isPending = pending.has(account.uid);
             const handleDisabled = isPending || priorityDisabled;
@@ -475,11 +486,18 @@ export function AccountsCard(props: AccountsCardProps) {
                             className="account-state-chip"
                             icon={kind === "disabled" ? undefined : <AlertCircle size={11} />}
                           >
-                            <span title={account.state}>{t(accountStateLabelKey(kind))}</span>
+                            <span title={account.state}>{coolingLabel}</span>
                           </Chip>
                         ) : null}
                       </span>
                       <span className="account-welfare">
+                        {modelCooldowns.length > 0 ? (
+                          <Chip tone="warn" icon={<Clock size={11} aria-hidden="true" />}>
+                            <span title={modelCooldownTitle}>
+                              {t("accounts.modelCooling", { count: modelCooldowns.length })}
+                            </span>
+                          </Chip>
+                        ) : null}
                         {dayMatches ? (
                           <>
                             <span className="welfare-count">
@@ -639,6 +657,29 @@ export function AccountsCard(props: AccountsCardProps) {
                           <code>{account.lastError}</code>
                         </div>
                       </div>
+                    ) : null}
+
+                    {modelCooldowns.length > 0 ? (
+                      <section className="detail-section">
+                        <header className="detail-section-head">
+                          <h3>{t("accounts.modelCoolingTitle")}</h3>
+                        </header>
+                        <div className="routine-grid">
+                          {modelCooldowns.map((row) => (
+                            <div className="routine-chip routine-warn" key={row.model}>
+                              <Clock size={13} aria-hidden="true" />
+                              <span className="routine-label" title={row.model}>
+                                {row.model}
+                              </span>
+                              <span className="routine-detail">
+                                {t("accounts.modelCoolingRemaining", {
+                                  seconds: row.secondsLeft,
+                                })}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
                     ) : null}
 
                     <section className="detail-section">

@@ -170,7 +170,11 @@ export const zh = {
   "accounts.state.tokenExpired": "令牌过期",
   "accounts.state.restricted": "上游受限",
   "accounts.state.cooling": "冷却中",
+  "accounts.state.coolingFor": "冷却中 {seconds} 秒",
   "accounts.state.unknown": "不可用",
+  "accounts.modelCooling": "模型冷却 {count}",
+  "accounts.modelCoolingTitle": "模型冷却",
+  "accounts.modelCoolingRemaining": "剩余 {seconds} 秒",
 
   "routine.checkin": "签到",
   "routine.activity": "活跃上报",
@@ -575,7 +579,11 @@ export const en: Record<TranslationKey, string> = {
   "accounts.state.tokenExpired": "Token expired",
   "accounts.state.restricted": "Restricted upstream",
   "accounts.state.cooling": "Cooling down",
+  "accounts.state.coolingFor": "Cooling {seconds}s",
   "accounts.state.unknown": "Unavailable",
+  "accounts.modelCooling": "Cooling models: {count}",
+  "accounts.modelCoolingTitle": "Model cooldowns",
+  "accounts.modelCoolingRemaining": "{seconds}s left",
 
   "routine.checkin": "Check-in",
   "routine.activity": "Activity report",

@@ -994,12 +994,15 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
 ```
 
 ```json
-{"data":[{"uid":"demo-uid-0001","model":"glm-5.3","secondsLeft":119}],"count":1}
+{"data":[{"uid":"demo-uid-0001","model":"glm-5.3","expiresAt":1766000119,"secondsLeft":119}],"count":1}
 ```
 
 The route reads the same registry the dispatcher consults, so it shows the
 windows dispatch is acting on. A window installed from a header the upstream
-later changed its mind about can be lifted without a restart:
+later changed its mind about can be lifted without a restart. The same rows
+travel as each account's `modelCooldowns` on `GET /admin/accounts`, and the
+console shows them next to that account without marking the whole credential
+unavailable:
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \

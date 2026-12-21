@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Model cooldowns are visible where the account is shown.** A `429` is
+  model-scoped and deliberately leaves the account `ready` for every other
+  model, but the account row previously showed nothing while the limit lived
+  only in the diagnostics sheet. `GET /admin/accounts` now carries each
+  account's live `modelCooldowns` plus the account-wide `cooldownUntil` and
+  `restrictedUntil` deadlines with their remaining seconds; the console shows a
+  model-cooling chip in the row, the affected models in the expanded detail,
+  and the remaining time on an account-wide cooldown.
+- **A token refresh can no longer erase a cooldown recorded while it ran.** The
+  refresh writeback now compares against the instant the refresh began, so a
+  failure parked by another request during the refresh keeps its cooldown and
+  reason instead of being overwritten by the pre-refresh snapshot.
+
 ## [0.1.3] - 2026-12-21
 
 ### Fixed

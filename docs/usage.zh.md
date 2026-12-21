@@ -861,11 +861,13 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
 ```
 
 ```json
-{"data":[{"uid":"demo-uid-0001","model":"glm-5.3","secondsLeft":119}],"count":1}
+{"data":[{"uid":"demo-uid-0001","model":"glm-5.3","expiresAt":1766000119,"secondsLeft":119}],"count":1}
 ```
 
-路由读的是派发器正在使用的同一张表，所以它显示的就是派发在照做的窗口。因为上游
-后来改主意的头而挂上的窗口，可以不重启就解除：
+路由读的是派发器正在使用的同一张表，所以它显示的就是派发在照做的窗口。同一批行
+也会作为每个账号的 `modelCooldowns` 出现在 `GET /admin/accounts` 中，控制台把它
+显示在账号旁，而不会把整份凭证标成不可用。因为上游后来改主意的头而挂上的窗口，
+可以不重启就解除：
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \

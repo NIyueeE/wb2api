@@ -1106,6 +1106,106 @@ async fn the_admin_accounts_route_lists_the_pool() {
 }
 
 #[tokio::test]
+async fn the_account_list_carries_live_model_cooldowns() {
+    let dir = seeded_dir("account-cooldowns");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.clone(),
+        api_keys: vec!["chat-key".to_owned()],
+        admin_keys: vec![ADMIN_KEY.to_owned()],
+        ..Settings::default()
+    });
+    let state = AppState::new(
+        settings,
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    );
+    state.throttles.note(
+        "seeded-1",
+        "glm-5.3",
+        Some(std::time::Duration::from_secs(120)),
+    );
+    let (status, body) = get(router(state), "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let entry = &parsed["data"][0];
+    assert_eq!(entry["ready"], true);
+    assert_eq!(entry["cooldownSecondsLeft"], 0);
+    assert_eq!(entry["restrictedSecondsLeft"], 0);
+    let cooldowns = entry["modelCooldowns"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(cooldowns.len(), 1);
+    assert_eq!(cooldowns[0]["model"], "glm-5.3");
+    assert!(
+        cooldowns[0]["secondsLeft"]
+            .as_u64()
+            .is_some_and(|seconds| seconds > 0),
+        "{body}"
+    );
+    assert!(
+        cooldowns[0]["expiresAt"]
+            .as_u64()
+            .is_some_and(|epoch| epoch > 0),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_account_list_carries_account_level_cooldowns() {
+    let dir = seeded_dir("account-cooldown");
+    let settings = Arc::new(Settings {
+        accounts_dir: dir.clone(),
+        api_keys: vec!["chat-key".to_owned()],
+        admin_keys: vec![ADMIN_KEY.to_owned()],
+        ..Settings::default()
+    });
+    let state = AppState::new(
+        settings,
+        AccountStore::open(&dir).unwrap_or_default(),
+        Arc::new(StubChannel),
+    );
+    state
+        .pool
+        .update("seeded-1", |account| {
+            account.note_failure(
+                "HTTP 502 (upstream failed)",
+                std::time::Duration::from_secs(60),
+            );
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+    let (status, body) = get(router(state), "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let entry = &parsed["data"][0];
+    assert_eq!(entry["ready"], false);
+    assert!(
+        entry["state"]
+            .as_str()
+            .is_some_and(|state| state.starts_with("cooling down")),
+        "{body}"
+    );
+    assert!(
+        entry["cooldownSecondsLeft"]
+            .as_u64()
+            .is_some_and(|seconds| seconds > 0),
+        "{body}"
+    );
+    assert!(
+        entry["cooldownUntil"]
+            .as_f64()
+            .is_some_and(|until| until > 0.0),
+        "{body}"
+    );
+    assert!(
+        entry["modelCooldowns"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn an_imported_account_joins_the_pool_without_a_restart() {
     let app = admin_app("import");
     let credential = serde_json::json!({

@@ -484,14 +484,21 @@ impl Account {
     /// welfare timestamps, the credit snapshot and a long `restrictedUntil`
     /// window are deliberately not touched: a refresh is not a reason to undo
     /// them.
-    pub fn copy_refreshed_state(&mut self, source: &Account) {
+    ///
+    /// `refresh_started` is when the refresh that produced `source` began. A
+    /// failure recorded after that instant belongs to another request and must
+    /// survive this write: the pre-refresh snapshot would otherwise erase the
+    /// cooldown (and its reason) the account just received.
+    pub fn copy_refreshed_state(&mut self, source: &Account, refresh_started: f64) {
         self.access_token.clone_from(&source.access_token);
         self.refresh_token.clone_from(&source.refresh_token);
         self.expires_at = source.expires_at;
         self.token_expired = source.token_expired;
-        self.cooldown_until = source.cooldown_until;
-        self.cooldown_set_at = source.cooldown_set_at;
-        self.last_error.clone_from(&source.last_error);
+        if self.cooldown_set_at <= refresh_started {
+            self.cooldown_until = source.cooldown_until;
+            self.cooldown_set_at = source.cooldown_set_at;
+            self.last_error.clone_from(&source.last_error);
+        }
     }
 
     /// Clears the transient token and cooldown state after a successful refresh.
@@ -1074,6 +1081,36 @@ mod tests {
         parked.note_success(now_secs() + 1.0);
         assert!(parked.is_ready());
         assert_eq!(parked.last_error, "");
+    }
+
+    #[test]
+    fn a_refresh_does_not_erase_a_cooldown_recorded_while_it_ran() {
+        let mut stored = account();
+        stored.note_failure(
+            "HTTP 502 (upstream failed)",
+            std::time::Duration::from_secs(60),
+        );
+        let refresh_started = stored.cooldown_set_at - 1.0;
+        let mut refreshed = account();
+        refreshed.access_token = "new-token".to_owned();
+        refreshed.note_refreshed();
+        stored.copy_refreshed_state(&refreshed, refresh_started);
+        assert!(!stored.is_ready());
+        assert_eq!(stored.access_token, "new-token");
+        assert_eq!(stored.last_error, "HTTP 502 (upstream failed)");
+        assert!(stored.unavailable_reason().contains("cooling down"));
+    }
+
+    #[test]
+    fn a_refresh_still_clears_a_cooldown_that_predates_it() {
+        let mut stored = account();
+        stored.note_failure("login expired", std::time::Duration::from_secs(60));
+        let refresh_started = stored.cooldown_set_at + 1.0;
+        let mut refreshed = account();
+        refreshed.note_refreshed();
+        stored.copy_refreshed_state(&refreshed, refresh_started);
+        assert!(stored.is_ready());
+        assert_eq!(stored.last_error, "");
     }
 
     #[test]

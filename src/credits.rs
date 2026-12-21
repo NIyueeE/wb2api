@@ -398,10 +398,11 @@ pub async fn fetch(
 ) -> Result<Credits> {
     let fetched = match fetch_once(account, client).await {
         Err(err) if is_auth_failure(&err) => {
+            let refresh_started = crate::throttle::now_secs_f64();
             let refreshed = auth
                 .refresh_for(pool, &account.uid, &account.access_token)
                 .await?;
-            account.copy_refreshed_state(&refreshed);
+            account.copy_refreshed_state(&refreshed, refresh_started);
             fetch_once(account, client).await
         }
         other => other,

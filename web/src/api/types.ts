@@ -63,6 +63,11 @@ export interface AccountSummary {
   priority: number;
   ready: boolean;
   state: string;
+  cooldownUntil: number;
+  cooldownSecondsLeft: number;
+  restrictedUntil: number;
+  restrictedSecondsLeft: number;
+  modelCooldowns: ThrottleRow[];
   expiresAt: number;
   lastCheckin: string;
   lastActivityReport: string;

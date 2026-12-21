@@ -79,6 +79,17 @@ the scope was later extended for the planned control panel:
   point: **548 unit + 112 router + 5 CLI + 42 Bun**; `just verify` passed.
   Version is `0.1.3` in `Cargo.toml`, `Cargo.lock` and `web/package.json`;
   `CHANGELOG.md` has the dated section.
+- **Cooldown state is now visible and race-safe (unreleased).** The account
+  listing carries the live account-wide deadlines and the per-model cooldown
+  rows from the dispatcher's registry; the console shows a model-cooling chip
+  on the account row and the affected models with remaining seconds in the
+  expanded detail, while the account itself stays `ready` for other models.
+  The token-refresh writeback compares against the instant the refresh began,
+  so a failure recorded during the refresh keeps its cooldown and reason
+  instead of being overwritten by the pre-refresh snapshot. This follows the
+  reference's per-account `modelCooldowns`/`cooldownFor` view, without porting
+  its routing or provider features. Tests at this point: **550 unit + 114
+  router + 5 CLI + 42 Bun**; `just verify` and `just check` passed.
 - **v0.1.2 was the previous release (2026-12-18).** The audit pass fixed welfare
   routines treating upstream business errors as success (check-in's strict
   `active`/`today_checked_in` pair, travel/box/butler envelopes and retried
