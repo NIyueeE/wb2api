@@ -900,6 +900,10 @@ Current state section above is authoritative for the current tree.
   `web/package.json`; `CHANGELOG.md` has exactly one dated
   `## [0.1.4] - 2026-12-21` section with an empty `[Unreleased]`. README,
   release/deploy/usage/panel docs carry `0.1.4` and the current-release date.
+- **Release outcome.** The tag `v0.1.4` was pushed after the explicit human
+  request. GitHub release run `50794633806` completed successfully and
+  published the five archives, checksums, SBOM, attestations and GHCR image.
+  The `main` CI run `50794623201` also passed.
 
 ## Verification record (2026-12-21 v0.1.3 preparation)
 
