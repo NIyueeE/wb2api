@@ -145,9 +145,11 @@ changes:
   `just verify`, `just build-release`, `just deps`, and a static musl GHCR
   image build with `just image`; the shared setup also installs pinned Bun and
   the frontend dependencies;
-- `platform tests` runs `cargo test --locked` on `macos-26` and `windows-2022`;
+- `platform tests` runs `cargo test --locked` and builds the release profile with
+  `cargo build --release --locked` on `macos-26` and `windows-2022`;
 - `lint` runs `actionlint`, `shellcheck -x githooks/* tests/check-docs.sh`, and
-  the `check-docs` self-test.
+  the `check-docs` self-test, installing pinned release binaries for both
+  linters instead of relying on the runner's apt sources.
 
 The Rust setup and gate steps are composite actions under `.github/actions/`.
 CI, release and test-build use the same setup path, so toolchain, cache and

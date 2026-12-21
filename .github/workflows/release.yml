@@ -111,8 +111,7 @@ jobs:
             echo "::error::The '## [$VERSION]' section has no prose (headings only)."
             exit 1
           fi
-          if awk '/^## \[Unreleased\]/{f=1;next} f&&/^## /{exit} f{print}' CHANGELOG.md \
-              | grep -qE '^[^[:space:]]'; then
+          if [ -n "$(awk '/^## \[Unreleased\]/{f=1;next} f&&/^## /{exit} f&&/^[^[:space:]]/{print; exit}' CHANGELOG.md)" ]; then
             echo "::error::'## [Unreleased]' still has content; move it into the dated section before tagging."
             exit 1
           fi

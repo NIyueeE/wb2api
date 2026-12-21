@@ -131,9 +131,10 @@ commit 在 `main` 上,重跑确定性门与依赖策略,然后才构建产物。
   `just verify`、`just build-release`、`just deps`,并用 `just image` 构建
   静态 musl GHCR 镜像;共享 setup 同时安装固定版本 Bun 与前端依赖;
 - `platform tests` 在 `macos-26` 和 `windows-2022` 上运行
-  `cargo test --locked`;
+  `cargo test --locked`,并用 `cargo build --release --locked` 构建 release
+  配置;
 - `lint` 运行 `actionlint`、`shellcheck -x githooks/* tests/check-docs.sh` 和
-  `check-docs` 自测。
+  `check-docs` 自测,两者都安装固定版本的发布二进制,不依赖 runner 的 apt 源。
 
 Rust setup 与 gate 步骤是 `.github/actions/` 下的 composite action。CI、
 release 和 test-build 共用同一条 setup 路径,工具链、缓存和工具安装不会在

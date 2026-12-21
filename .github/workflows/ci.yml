@@ -120,6 +120,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Build the release profile
+        run: cargo build --release --locked
+
   docs:
     name: docs alignment
     needs: changes
