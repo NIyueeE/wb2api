@@ -48,7 +48,7 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest and current release
-  are `0.1.4` (`v0.1.4`, 2026-12-21); `v0.1.3`, `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
+  are `0.1.5` (`v0.1.5`, 2026-12-31); `v0.1.4`, `v0.1.3`, `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
   releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
@@ -62,8 +62,8 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2026-12-31)
 
-- **Unreleased work (2026-12-31): login-expiry hardening and the re-login
-  entry.** Token renewal is its own minute pass outside the welfare switch,
+- **v0.1.5 is the current release (2026-12-31).** Login-expiry hardening and
+  the re-login entry. Token renewal is its own minute pass outside the welfare switch,
   opens an hour before expiry, and also refreshes an expired-but-refreshable
   token before dispatch. A refresh the upstream refuses marks the account
   `login expired` with the reason in `lastError`; a chat `401` whose refresh
@@ -76,10 +76,10 @@ the scope was later extended for the planned control panel:
   credit-error labels are guarded by the access token the attempt carried; an
   import starts from a clean local failure state. Tests at this point: **562
   unit + 117 router + 5 CLI + 44 Bun**; `just verify` and `just check` passed.
-  Version remains `0.1.4`; changelog entries are under `[Unreleased]`; no
-  release tag was cut for this work.
+  Version is `0.1.5` in `Cargo.toml`, `Cargo.lock` and `web/package.json`;
+  `CHANGELOG.md` has the dated section.
 
-- **v0.1.4 is the current release (2026-12-21).** The state-visibility pass:
+- **v0.1.4 was the previous release (2026-12-21).** The state-visibility pass:
   `GET /admin/accounts` carries live account-wide deadlines, per-model cooldowns
   and full upstream quota windows, so dispatch limits no longer stay hidden in
   the diagnostics sheet; the console shows model-cooling and quota-exhausted
@@ -949,13 +949,13 @@ Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
 
-## Verification record (2026-12-31 login-expiry hardening)
+## Verification record (2026-12-31 v0.1.5 preparation)
 
 - **Gates.** `just verify` and `just check` passed (deterministic subset plus
   the complete local chain): **562 unit + 117 router + 5 CLI + 44 Bun** tests,
   strict clippy, strict TypeScript and Biome, docs alignment, cargo audit and
   cargo deny. No live upstream account, welfare run or model call was made in
-  this pass. Version remains `0.1.4`; the changes sit under `[Unreleased]`.
+  this pass. Version is `0.1.5`.
 - **Login-expiry hardening.** The scheduler's token pass is independent of the
   welfare switch and opens an hour before expiry; a chat request renews an
   expired-but-refreshable token before selection; a refused credential records
@@ -983,6 +983,10 @@ Current state section above is authoritative for the current tree.
   code to count as a refusal; only an applied restriction contributes to the
   pool-wide wave hold; and targeted re-login replacement is atomic with the
   existence check.
+- **Release prep.** Version `0.1.5` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has exactly one dated
+  `## [0.1.5] - 2026-12-31` section with an empty `[Unreleased]`. README,
+  release/deploy/usage/panel docs carry `0.1.5` and the current-release date.
 
 ## Verification record (2026-12-21 v0.1.4 preparation)
 

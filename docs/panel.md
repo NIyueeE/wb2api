@@ -143,7 +143,7 @@ password digest, panel settings and managed keys.
 
 ```json
 {
-  "version": "0.1.4",
+  "version": "0.1.5",
   "bind": "127.0.0.1:8788",
   "accountsDir": "./accounts",
   "accounts": 1,
