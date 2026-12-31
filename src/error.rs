@@ -199,6 +199,22 @@ impl Error {
             }
         })
     }
+
+    /// A compact, single-line description for account state.
+    ///
+    /// A proxy or edge can answer with an HTML page; storing that verbatim puts
+    /// a whole document in the account listing. An HTML `Upstream` error is
+    /// reduced to its status, and everything else keeps the normal display text
+    /// trimmed to a readable length.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Upstream { status, detail } if detail.trim_start().starts_with('<') => {
+                format!("upstream HTTP {status} (HTML error page)")
+            }
+            other => other.to_string().chars().take(200).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +245,19 @@ mod tests {
         let body = err.to_openai_body();
         assert_eq!(body["error"]["type"], "insufficient_quota");
         assert_eq!(body["error"]["code"], "insufficient_quota");
+    }
+
+    #[test]
+    fn an_html_upstream_error_is_summarized_without_the_document() {
+        let err = Error::Upstream {
+            status: 401,
+            detail: "<html><body>401 Unauthorized</body></html>".to_owned(),
+        };
+        assert_eq!(err.summary(), "upstream HTTP 401 (HTML error page)");
+        let json = Error::Upstream {
+            status: 401,
+            detail: r#"{"code":401}"#.to_owned(),
+        };
+        assert!(json.summary().contains(r#"{"code":401}"#));
     }
 }

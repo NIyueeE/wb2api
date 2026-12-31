@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reconnect an expired account in place.** The console now shows a “Sign in
+  again” action on an account whose credential is dead (and in the overflow
+  menu for every account). `POST /admin/login` accepts an optional `uid`; that
+  login is bound to the account, and a browser approval for a different account
+  answers `{"status":"failed","mismatch":true}` without storing anything.
+  Successful re-login replaces the credential while keeping the operator's
+  switches, priority, restriction window and welfare progress.
+
+### Fixed
+
+- **Token renewal no longer depends on the welfare switch.** The scheduler
+  refreshes every token inside its renew window every minute even when
+  `WB_WELFARE_ENABLED=false`, and the window opens an hour before expiry instead
+  of five minutes, so a revoked refresh token is discovered while the access
+  token still works. A request also renews an already-expired token before
+  account selection when its refresh token is still present, throttled to one
+  attempt per account every five minutes.
+- **A refused credential is reported clearly and leaves service cleanly.** A
+  refresh that the upstream refuses marks the account `login expired` with the
+  reason in `lastError` and keeps it out of dispatch and welfare; a chat `401`
+  whose refresh proves the credential dead now records `login expired — sign in
+  again` instead of the upstream's raw HTML page, and answers a `401` naming the
+  account when no other account can serve. Proxy HTML `401` pages remain
+  transient failures and never mark a credential dead, as does a `200` refresh
+  answer with neither a token nor an error code; a late success cannot revive a
+  credential a refresh proved dead.
+- **A late failure from an old credential cannot park a re-login.** Failure,
+  success and restriction writebacks and credit-error labels now apply only
+  when the stored access token is still the one the attempt carried. Re-imported
+  credentials also start from a clean local failure state (`tokenExpired` and
+  old cooldowns are not trusted from the exported copy).
+
 ## [0.1.4] - 2026-12-21
 
 ### Fixed

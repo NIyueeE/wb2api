@@ -17,6 +17,8 @@ export interface AddAccountDialogProps {
   initialTab: AddTab;
   /** A pending login to resume when the card's pending strip is clicked. */
   resumeState: string | null;
+  /** When set, the dialog reconnects this account instead of adding a new one. */
+  targetAccount?: { uid: string; name: string } | null;
   onClose: () => void;
   /** Called after a login completes/cancels or an import succeeds. */
   onChanged: () => void;
@@ -34,12 +36,16 @@ export function AddAccountDialog({
   open,
   initialTab,
   resumeState,
+  targetAccount = null,
   onClose,
   onChanged,
 }: AddAccountDialogProps) {
   const { t } = useI18n();
   const toast = useToast();
   const titleId = useId();
+  const targetUid = targetAccount?.uid ?? null;
+  const targetName = targetAccount?.name ?? "";
+  const relogin = targetUid !== null;
 
   const [tab, setTab] = useState<AddTab>(initialTab);
   const [pending, setPending] = useState<PendingLogin[]>([]);
@@ -65,7 +71,7 @@ export function AddAccountDialog({
     if (!open) {
       return;
     }
-    setTab(initialTab);
+    setTab(relogin ? "device" : initialTab);
     setLogin(null);
     setStatus(null);
     setPending([]);
@@ -84,9 +90,12 @@ export function AddAccountDialog({
         if (cancelled) {
           return;
         }
-        setPending(result.data);
+        const entries = relogin
+          ? result.data.filter((entry) => entry.uid === targetUid)
+          : result.data;
+        setPending(entries);
         if (resumeState) {
-          const target = result.data.find((entry) => entry.state === resumeState);
+          const target = entries.find((entry) => entry.state === resumeState);
           if (target) {
             setLogin({
               state: target.state,
@@ -104,7 +113,7 @@ export function AddAccountDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initialTab, resumeState]);
+  }, [open, initialTab, resumeState, relogin, targetUid]);
 
   useEffect(() => {
     if (!open || tab !== "device" || !login || status?.status !== "pending") {
@@ -125,7 +134,12 @@ export function AddAccountDialog({
         }
         setStatus(result);
         if (result.status === "completed") {
-          toast.push("success", t("addAccount.completed"));
+          toast.push(
+            "success",
+            relogin
+              ? t("addAccount.reloginSuccess", { name: targetName })
+              : t("addAccount.completed"),
+          );
           onChangedRef.current();
           onCloseRef.current();
         }
@@ -144,7 +158,7 @@ export function AddAccountDialog({
         window.clearTimeout(timer);
       }
     };
-  }, [open, tab, login, status?.status, toast, t]);
+  }, [open, tab, login, status?.status, toast, t, relogin, targetName]);
 
   const refreshPending = async () => {
     try {
@@ -163,7 +177,7 @@ export function AddAccountDialog({
     setDeviceError(null);
     setStatus(null);
     try {
-      const started = await api.startLogin();
+      const started = await api.startLogin(targetUid ?? undefined);
       setLogin(started);
       setStatus({ status: "pending" });
       void refreshPending();
@@ -284,7 +298,9 @@ export function AddAccountDialog({
       return t("addAccount.expired");
     }
     if (status.status === "failed") {
-      return t("addAccount.failed", { reason: status.reason ?? "" });
+      return status.mismatch
+        ? t("addAccount.reloginMismatch")
+        : t("addAccount.failed", { reason: status.reason ?? "" });
     }
     return null;
   })();
@@ -299,31 +315,39 @@ export function AddAccountDialog({
     >
       <div className="dialog-body">
         <div className="dialog-head">
-          <h2 id={titleId}>{t("addAccount.title")}</h2>
+          <h2 id={titleId}>
+            {relogin ? t("addAccount.reloginTitle", { name: targetName }) : t("addAccount.title")}
+          </h2>
           <IconButton size="sm" label={t("common.close")} onClick={close}>
             <X size={14} aria-hidden="true" />
           </IconButton>
         </div>
 
-        <div className="add-tabs">
-          <Segmented<AddTab>
-            label={t("addAccount.title")}
-            value={tab}
-            disabled={starting || importing || cancelling || Boolean(login)}
-            onChange={(next) => {
-              setTab(next);
-              setDeviceError(null);
-            }}
-            options={[
-              { value: "device", label: t("addAccount.deviceTab") },
-              { value: "import", label: t("addAccount.importTab") },
-            ]}
-          />
-        </div>
+        {relogin ? null : (
+          <div className="add-tabs">
+            <Segmented<AddTab>
+              label={t("addAccount.title")}
+              value={tab}
+              disabled={starting || importing || cancelling || Boolean(login)}
+              onChange={(next) => {
+                setTab(next);
+                setDeviceError(null);
+              }}
+              options={[
+                { value: "device", label: t("addAccount.deviceTab") },
+                { value: "import", label: t("addAccount.importTab") },
+              ]}
+            />
+          </div>
+        )}
 
-        {tab === "device" ? (
+        {relogin || tab === "device" ? (
           <div className="device-pane">
-            <p className="dialog-note">{t("addAccount.deviceHint")}</p>
+            <p className="dialog-note">
+              {relogin
+                ? t("addAccount.reloginHint", { name: targetName })
+                : t("addAccount.deviceHint")}
+            </p>
 
             {login ? (
               <div className="login-panel">

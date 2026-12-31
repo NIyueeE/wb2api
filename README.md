@@ -48,8 +48,11 @@ What the crate does:
 - **Account login**: device-code OAuth against the workbuddy.cn plugin
   endpoints, with refresh-token rotation and JSON credential files on disk.
   Started and polled over HTTP (`POST /admin/login`,
-  `GET /admin/login/{state}`), because the service stays up. Static `ck_` /
-  `pt_` API keys are not supported.
+  `GET /admin/login/{state}`), because the service stays up. Access tokens are
+  renewed proactively an hour before expiry (even when welfare is disabled),
+  and a credential the upstream refuses is marked `login expired` and can be
+  reconnected from the console or by starting a login with its `uid`. Static
+  `ck_` / `pt_` API keys are not supported.
 - **Automated welfare**: daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a Beijing-time due
   scheduler with persisted per-account progress, backoff retries and an
@@ -74,7 +77,8 @@ What the crate does:
   inspect or switch the persisted mode and clear stale bindings.
 - **Control panel**: a single-screen bilingual console embedded in the binary
   at `/`. It signs in with the admin password, changes the bootstrap password,
-  adds accounts by device-code login or import, manages the pool live, creates
+  adds accounts by device-code login or import, reconnects an expired account
+  in place, manages the pool live, creates
   and revokes API keys, edits pool mode, welfare automation and advertised
   models (showing each model's context/output limits and capabilities), runs
   welfare by hand, shows a since-start runtime overview (including per-account

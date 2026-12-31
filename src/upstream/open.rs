@@ -1,8 +1,9 @@
 //! The chat channel: the trait the API layer programs against, and the
 //! `WorkBuddy` implementation with its account failover.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use regex::Regex;
@@ -30,6 +31,16 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// The cooldown a failed account is parked for.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// The failure text recorded when a refresh has proved the credential dead.
+const LOGIN_EXPIRED_DETAIL: &str = "login expired — sign in again";
+
+/// How long a pre-dispatch refresh waits before trying the same account again.
+///
+/// A request path must not hammer a transiently failing refresh endpoint: at
+/// most one attempt per account per window, the same bound the reference puts
+/// on forced refreshes.
+const PRE_DISPATCH_REFRESH_RETRY: Duration = Duration::from_mins(5);
 
 /// How long an upstream account restriction (`403 / 11140`) keeps the account
 /// out of the pool. The upstream lifts these on its own schedule; two hours is
@@ -168,6 +179,12 @@ pub trait ChatChannel: Send + Sync + std::fmt::Debug {
 struct UpstreamFailure<'a> {
     /// The account that answered.
     uid: &'a str,
+    /// The access token the answered attempt carried.
+    ///
+    /// Failure writebacks are keyed by uid, so a late failure from an old
+    /// credential could otherwise park the new credential a re-login just
+    /// stored. Matching this token keeps the writeback on the same credential.
+    observed_token: &'a str,
     /// The requested model.
     model: &'a str,
     /// The conversation binding to demote on an account-scoped refusal.
@@ -178,6 +195,28 @@ struct UpstreamFailure<'a> {
     detail: &'a str,
     /// The parsed `Retry-After`, if one came with the answer.
     wait: Option<Duration>,
+}
+
+/// What follows a `401` answer from one attempt.
+enum After401 {
+    /// The token was refreshed; classify this retry response instead.
+    Retry(reqwest::Response, String),
+    /// No usable refresh happened; classify the original response.
+    Keep(reqwest::Response),
+    /// The account was parked; the turn should try another one.
+    Skip(Error),
+    /// The failure is about this host, not the account; return it directly.
+    Fatal(Error),
+}
+
+/// The outcome of refreshing after a `401` and retrying once.
+enum Retry {
+    /// The retry was sent; the response and the access token it carried.
+    Sent(reqwest::Response, String),
+    /// The refresh itself failed; the original `401` still applies.
+    NotRefreshed,
+    /// The retry could not be opened; the error belongs to this credential.
+    Failed(Error, String),
 }
 
 /// The `WorkBuddy` exit.
@@ -193,6 +232,8 @@ pub struct WorkBuddyChannel {
     throttles: Arc<crate::throttle::Throttles>,
     /// The quota windows the upstream reports on every answer.
     quotas: Arc<crate::throttle::Quotas>,
+    /// When each account last had a pre-dispatch refresh attempted.
+    pre_dispatch_refresh: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl WorkBuddyChannel {
@@ -211,6 +252,7 @@ impl WorkBuddyChannel {
             slot_wait,
             throttles: Arc::new(crate::throttle::Throttles::default()),
             quotas: Arc::new(crate::throttle::Quotas::default()),
+            pre_dispatch_refresh: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -380,6 +422,62 @@ impl WorkBuddyChannel {
             .await
     }
 
+    /// Renews access tokens that have lapsed but still carry a refresh token.
+    ///
+    /// The background loop renews an hour before expiry, but a process that was
+    /// down, or a request that arrives before the first tick, can meet an
+    /// already-expired token. Refusing the request for a credential a single
+    /// refresh recovers would be needless: try the renewal once before
+    /// selection and leave a refusal to the normal 401 path.
+    async fn refresh_expired_accounts(&self, realm: Realm) {
+        let Ok(accounts) = self.pool.list() else {
+            return;
+        };
+        let expired: Vec<_> = accounts
+            .into_iter()
+            .filter(|account| {
+                renewable_expired(account, realm) && self.pre_dispatch_refresh_due(&account.uid)
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let Ok(client) = crate::http::HttpClient::new() else {
+            return;
+        };
+        let auth = crate::auth::AuthFlow::new(client);
+        for account in expired {
+            if let Err(err) = auth
+                .refresh_for(&self.pool, &account.uid, &account.access_token)
+                .await
+            {
+                tracing::debug!("the pre-dispatch refresh of {} failed: {err}", account.uid);
+            }
+        }
+    }
+
+    /// Whether an account may have another pre-dispatch refresh attempt now.
+    fn pre_dispatch_refresh_due(&self, uid: &str) -> bool {
+        let Ok(mut attempts) = self.pre_dispatch_refresh.lock() else {
+            return false;
+        };
+        attempts.retain(|_, at| at.elapsed() < PRE_DISPATCH_REFRESH_RETRY);
+        if attempts.contains_key(uid) {
+            return false;
+        }
+        attempts.insert(uid.to_owned(), Instant::now());
+        true
+    }
+
+    /// Whether the stored credential has been marked dead by a refresh.
+    fn account_needs_login(&self, uid: &str) -> bool {
+        self.pool
+            .store()
+            .ok()
+            .and_then(|store| store.get(uid).map(|account| account.token_expired))
+            .unwrap_or(false)
+    }
+
     /// The body of [`ChatChannel::chat`], boxed by the trait method.
     async fn chat_inner(&self, request: &ChatRequest) -> Result<ChatStream> {
         let realm = request.realm.unwrap_or_default();
@@ -390,6 +488,10 @@ impl WorkBuddyChannel {
             .unwrap_or("")
             .to_owned();
         let mut last_error: Option<Error> = None;
+
+        // A lapsed access token whose refresh token still works is recovered
+        // here rather than treated as an unavailable account.
+        self.refresh_expired_accounts(realm).await;
 
         // Before anything is leased: if every account that can serve this realm
         // is already cooling this model — or is inside a quota window the
@@ -432,6 +534,7 @@ impl WorkBuddyChannel {
             let Some(account) = self.pool.store()?.get(&uid).cloned() else {
                 continue;
             };
+            let mut effective_token = account.access_token.clone();
             let attempt_started = crate::throttle::now_secs_f64();
             let mut response = match self
                 .attempt(&account, request, realm, &model, &turn_request_id)
@@ -448,8 +551,8 @@ impl WorkBuddyChannel {
                     if matches!(err, Error::LocalNetwork(_)) {
                         return Err(err);
                     }
-                    let detail = err.to_string();
-                    self.note_failure(&uid, &detail);
+                    let detail = err.summary();
+                    self.note_failure(&uid, &effective_token, &detail);
                     last_error = Some(err);
                     continue;
                 }
@@ -462,26 +565,25 @@ impl WorkBuddyChannel {
             // appears only after the refresh is not mistaken for a bad token.
             if status == 401 {
                 match self
-                    .refresh_and_retry(&account, request, realm, &model, &turn_request_id)
+                    .after_401(&account, response, request, &model, &turn_request_id)
                     .await
                 {
-                    Ok(Some(retry)) => {
+                    After401::Retry(retry, token) => {
                         response = retry;
                         status = response.status().as_u16();
+                        effective_token = token;
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::debug!("attempt {attempt}: {uid} retry failed: {err}");
-                        self.pool.demote_session(&request.session_key, Some(&uid));
-                        self.note_failure(&uid, &err.to_string());
+                    After401::Keep(original) => response = original,
+                    After401::Skip(err) => {
                         last_error = Some(err);
                         continue;
                     }
+                    After401::Fatal(err) => return Err(err),
                 }
             }
 
             if (200..300).contains(&status) {
-                self.note_success(&uid, attempt_started);
+                self.note_success(&uid, &effective_token, attempt_started);
                 // A success is the upstream saying the limit is gone.
                 self.throttles.clear(&uid, &model);
                 return Ok(open_stream(response, lease, realm, &model));
@@ -494,6 +596,7 @@ impl WorkBuddyChannel {
             self.classify_failure(
                 &UpstreamFailure {
                     uid: &uid,
+                    observed_token: &effective_token,
                     model: &model,
                     session_key: &request.session_key,
                     status,
@@ -513,7 +616,57 @@ impl WorkBuddyChannel {
         ))
     }
 
-    /// Refreshes one account and retries the request against it.
+    /// Decides what to do after a `401` from one attempt.
+    ///
+    /// A `401` is often an expired access token rather than a dead credential:
+    /// refresh once and retry the same account before rotating away. The
+    /// retry's own status goes through the same classification as a first
+    /// attempt, so a 429 or 5xx that appears only after the refresh is not
+    /// mistaken for a bad token. A refresh that proves the credential dead
+    /// parks the account with a readable reason instead of the raw 401 page.
+    async fn after_401(
+        &self,
+        account: &crate::account::Account,
+        response: reqwest::Response,
+        request: &ChatRequest,
+        model: &str,
+        turn_request_id: &str,
+    ) -> After401 {
+        let uid = account.uid.as_str();
+        let realm = request.realm.unwrap_or_default();
+        match self
+            .refresh_and_retry(account, request, realm, model, turn_request_id)
+            .await
+        {
+            Retry::Sent(response, token) => After401::Retry(response, token),
+            Retry::NotRefreshed => {
+                if self.account_needs_login(uid) {
+                    self.note_failure(uid, &account.access_token, LOGIN_EXPIRED_DETAIL);
+                    self.pool.demote_session(&request.session_key, Some(uid));
+                    After401::Skip(Error::TokenExpired(format!(
+                        "account {uid} needs a new login"
+                    )))
+                } else {
+                    After401::Keep(response)
+                }
+            }
+            Retry::Failed(err, token) => {
+                self.pool.demote_session(&request.session_key, Some(uid));
+                if matches!(err, Error::LocalNetwork(_)) {
+                    return After401::Fatal(err);
+                }
+                tracing::debug!("the retry of {uid} after 401 failed: {err}");
+                self.note_failure(uid, &token, &err.summary());
+                After401::Skip(err)
+            }
+        }
+    }
+
+    /// Refreshes the account behind a `401` and retries the same request.
+    ///
+    /// A failed retry reports the access token it used, so its failure is
+    /// recorded against the credential that actually failed rather than the
+    /// pre-refresh one the guard would now reject.
     async fn refresh_and_retry(
         &self,
         account: &crate::account::Account,
@@ -521,8 +674,10 @@ impl WorkBuddyChannel {
         realm: Realm,
         model: &str,
         turn_request_id: &str,
-    ) -> Result<Option<reqwest::Response>> {
-        let client = crate::http::HttpClient::new()?;
+    ) -> Retry {
+        let Ok(client) = crate::http::HttpClient::new() else {
+            return Retry::NotRefreshed;
+        };
         let refreshed = match crate::auth::AuthFlow::new(client)
             .refresh_for(&self.pool, &account.uid, &account.access_token)
             .await
@@ -530,21 +685,25 @@ impl WorkBuddyChannel {
             Ok(refreshed) => refreshed,
             Err(err) => {
                 tracing::debug!("the token refresh of {} failed: {err}", account.uid);
-                return Ok(None);
+                return Retry::NotRefreshed;
             }
         };
-        let response = self
+        match self
             .attempt(&refreshed, request, realm, model, turn_request_id)
-            .await?;
-        Ok(Some(response))
+            .await
+        {
+            Ok(response) => Retry::Sent(response, refreshed.access_token),
+            Err(err) => Retry::Failed(err, refreshed.access_token),
+        }
     }
 
     /// Records an account-level upstream restriction and pauses the pool when
     /// enough distinct accounts have been hit to look like a device-wide wave.
-    fn record_restriction(&self, uid: &str, session_key: &str, detail: &str) {
+    fn record_restriction(&self, uid: &str, observed_token: &str, session_key: &str, detail: &str) {
         self.pool.demote_session(session_key, Some(uid));
-        self.note_restricted(uid, detail);
-        if let Some(wait) = self.pool.note_account_restriction(uid) {
+        if self.note_restricted(uid, observed_token, detail)
+            && let Some(wait) = self.pool.note_account_restriction(uid)
+        {
             tracing::warn!(
                 "upstream restricted {uid}; dispatch paused for {}s to avoid a cross-account wave",
                 wait.as_secs()
@@ -553,9 +712,19 @@ impl WorkBuddyChannel {
     }
 
     /// Records an account's exhausted credits and refreshes its snapshot.
-    fn record_insufficient_credit(&self, uid: &str, session_key: &str, detail: &str) -> Error {
+    fn record_insufficient_credit(
+        &self,
+        uid: &str,
+        observed_token: &str,
+        session_key: &str,
+        detail: &str,
+    ) -> Error {
         self.pool.demote_session(session_key, Some(uid));
-        self.note_failure(uid, &format!("HTTP 402 (insufficient credits): {detail}"));
+        self.note_failure(
+            uid,
+            observed_token,
+            &format!("HTTP 402 (insufficient credits): {detail}"),
+        );
         self.refresh_credits_in_background(uid);
         Error::InsufficientCredit(truncate(detail))
     }
@@ -612,7 +781,12 @@ impl WorkBuddyChannel {
             detail: truncate(failure.detail),
         };
         if failure.status == 403 && restriction_is_account_level(failure.detail) {
-            self.record_restriction(failure.uid, failure.session_key, failure.detail);
+            self.record_restriction(
+                failure.uid,
+                failure.observed_token,
+                failure.session_key,
+                failure.detail,
+            );
             return Err(err);
         }
         if failure.status == 429 {
@@ -629,6 +803,7 @@ impl WorkBuddyChannel {
         if failure.status == 402 {
             *last_error = Some(self.record_insufficient_credit(
                 failure.uid,
+                failure.observed_token,
                 failure.session_key,
                 failure.detail,
             ));
@@ -637,10 +812,10 @@ impl WorkBuddyChannel {
         if is_request_error(failure.status) {
             return Err(err);
         }
-        let detail = err.to_string();
+        let detail = err.summary();
         self.pool
             .demote_session(failure.session_key, Some(failure.uid));
-        self.note_failure(failure.uid, &detail);
+        self.note_failure(failure.uid, failure.observed_token, &detail);
         *last_error = Some(err);
         Ok(())
     }
@@ -666,28 +841,46 @@ impl WorkBuddyChannel {
     }
 
     /// Records a successful attempt without making the client pay for a disk error.
-    fn note_success(&self, uid: &str, started_at: f64) {
-        if let Err(err) = self
-            .pool
-            .update(uid, |stored| stored.note_success(started_at))
-        {
+    ///
+    /// The writeback only applies to the credential the attempt carried: a
+    /// re-login that replaced it while the request was in flight has already
+    /// reset the failure state, and a late success must not touch the new one.
+    fn note_success(&self, uid: &str, observed_token: &str, started_at: f64) {
+        if let Err(err) = self.pool.update(uid, |stored| {
+            if stored.access_token == observed_token {
+                stored.note_success(started_at);
+            }
+        }) {
             tracing::warn!("cannot persist the success state of {uid}: {err}");
         }
     }
 
     /// Persists an upstream account restriction.
-    fn note_restricted(&self, uid: &str, detail: &str) {
+    ///
+    /// Returns whether it was written: a late restriction from a credential a
+    /// re-login already replaced must not count toward the pool-wide wave hold.
+    fn note_restricted(&self, uid: &str, observed_token: &str, detail: &str) -> bool {
+        let mut applied = false;
         if let Err(err) = self.pool.update(uid, |stored| {
-            stored.note_restricted(detail, RESTRICTED_COOLDOWN);
+            if stored.access_token == observed_token {
+                stored.note_restricted(detail, RESTRICTED_COOLDOWN);
+                applied = true;
+            }
         }) {
             tracing::warn!("cannot persist the restriction of {uid}: {err}");
         }
+        applied
     }
 
     /// Parks a failed account, logging instead of failing the request on I/O.
-    fn note_failure(&self, uid: &str, detail: &str) {
+    ///
+    /// A failure from a credential that has since been replaced by a re-login
+    /// is ignored: it describes the old login, not the one now stored.
+    fn note_failure(&self, uid: &str, observed_token: &str, detail: &str) {
         if let Err(err) = self.pool.update(uid, |stored| {
-            stored.note_failure(detail, FAILURE_COOLDOWN);
+            if stored.access_token == observed_token {
+                stored.note_failure(detail, FAILURE_COOLDOWN);
+            }
         }) {
             tracing::warn!("cannot persist the failure state of {uid}: {err}");
         }
@@ -744,6 +937,23 @@ fn open_stream(
         logical_model: logical_model.to_owned(),
         _lease: Some(lease),
     }
+}
+
+/// Whether an account's lapsed access token can be renewed before dispatch.
+///
+/// Only an enabled credential that is actually expired, not already marked
+/// dead, and carrying a refresh token qualifies: a disabled account should not
+/// spend requests, and a dead credential cannot be recovered by refreshing.
+fn renewable_expired(account: &crate::account::Account, realm: Realm) -> bool {
+    account.enabled
+        && account.realm_enum() == realm
+        && account.is_expired()
+        && !account.token_expired
+        && !account.restriction_active()
+        && !account.cooldown_active()
+        && !account.refresh_token.is_empty()
+        && !account.access_token.is_empty()
+        && !crate::credits::is_api_key(&account.access_token)
 }
 
 /// Reads the `Retry-After` a rate limit carried.
@@ -913,5 +1123,111 @@ mod tests {
             Some(30),
         );
         assert!(matches!(unchanged, Error::Upstream { .. }));
+    }
+
+    #[test]
+    fn only_an_expired_credential_with_a_refresh_token_is_renewed_before_dispatch() {
+        let mut expired = crate::account::Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "accessToken": "tok",
+            "refreshToken": "ref", "expiresAt": 1,
+        }));
+        assert!(renewable_expired(&expired, Realm::Cn));
+
+        expired.token_expired = true;
+        assert!(
+            !renewable_expired(&expired, Realm::Cn),
+            "a credential already marked dead is not renewed"
+        );
+
+        let mut no_refresh = crate::account::Account::from_json(&serde_json::json!({
+            "uid": "u2", "realm": "cn", "accessToken": "tok", "expiresAt": 1,
+        }));
+        assert!(
+            !renewable_expired(&no_refresh, Realm::Cn),
+            "a credential without a refresh token cannot be renewed"
+        );
+
+        no_refresh.refresh_token = "ref".to_owned();
+        no_refresh.enabled = false;
+        assert!(
+            !renewable_expired(&no_refresh, Realm::Cn),
+            "a disabled account is not renewed for traffic"
+        );
+
+        let mut fresh = no_refresh;
+        fresh.enabled = true;
+        fresh.expires_at = 4_102_444_800;
+        assert!(
+            !renewable_expired(&fresh, Realm::Cn),
+            "a token that has not expired is left alone"
+        );
+    }
+
+    #[test]
+    fn a_parked_or_restricted_account_is_not_renewed_before_dispatch() {
+        let mut account = crate::account::Account::from_json(&serde_json::json!({
+            "uid": "u1", "realm": "cn", "accessToken": "tok",
+            "refreshToken": "ref", "expiresAt": 1,
+            "cooldownUntil": 4_000_000_000.0,
+        }));
+        assert!(!renewable_expired(&account, Realm::Cn));
+        account.cooldown_until = 0.0;
+        account.restricted_until = 4_000_000_000.0;
+        assert!(!renewable_expired(&account, Realm::Cn));
+    }
+
+    #[test]
+    fn a_pre_dispatch_refresh_attempt_is_throttled_per_account() {
+        let dir = std::env::temp_dir().join(format!("wb2api-pre-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::AccountStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let pool = Arc::new(AccountPool::new(store));
+        let channel = WorkBuddyChannel::new(pool, Duration::from_secs(1));
+        assert!(channel.pre_dispatch_refresh_due("u1"));
+        assert!(!channel.pre_dispatch_refresh_due("u1"));
+        assert!(channel.pre_dispatch_refresh_due("u2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_failure_does_not_park_the_credential_a_relogin_replaced() {
+        let dir = std::env::temp_dir().join(format!("wb2api-token-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = crate::store::AccountStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
+        store
+            .upsert(crate::account::Account::from_json(&serde_json::json!({
+                "uid": "u1", "realm": "cn", "accessToken": "new-token",
+                "refreshToken": "new-refresh", "expiresAt": 4_102_444_800i64,
+            })))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let pool = Arc::new(AccountPool::new(store));
+        let channel = WorkBuddyChannel::new(Arc::clone(&pool), Duration::from_secs(1));
+
+        channel.note_failure("u1", "old-token", "upstream HTTP 500");
+        channel.note_restricted("u1", "old-token", "restricted");
+        channel.note_success("u1", "old-token", crate::throttle::now_secs_f64() + 10.0);
+        let stored = pool
+            .store()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get("u1")
+            .cloned()
+            .unwrap_or_else(|| panic!("u1"));
+        assert_eq!(stored.last_error, "");
+        assert_eq!(stored.cooldown_until, 0.0);
+        assert_eq!(stored.restricted_until, 0.0);
+
+        channel.note_failure("u1", "new-token", "upstream HTTP 500");
+        channel.note_success("u1", "old-token", crate::throttle::now_secs_f64() + 10.0);
+        let stored = pool
+            .store()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get("u1")
+            .cloned()
+            .unwrap_or_else(|| panic!("u1"));
+        assert!(
+            stored.last_error.contains("500"),
+            "a late success from the old token must not clear the new failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

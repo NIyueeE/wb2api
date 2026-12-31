@@ -215,10 +215,19 @@ unknown codes are never progressed or guessed; a task the upstream reports as
 completed is claimed on a later run instead (see
 [Usage](usage.md#growth-tasks-automated-and-manual)).
 
-A token that enters its refresh margin is refreshed in the same due pass, with
-a 15-minute retry backoff after a failure, rather than at a fixed keepalive
-hour. The same pass keeps the two-second account stagger and the one-second
-upstream call gap. A manual `POST /admin/welfare` bypasses the daily schedule and
+Token renewal is not part of the welfare pass. The minute loop refreshes every
+token that enters its one-hour refresh margin, whether or not welfare is
+enabled, with a 15-minute retry backoff after a failure and the two-second
+account stagger. The request path renews an already-expired token before
+selection when its refresh token is still present. A refresh the upstream
+refuses as a credential (a JSON `401`, or an error envelope without a token) marks the
+account `token_expired`, records the reason and keeps it out of dispatch and
+welfare until a fresh login replaces it; a proxy's HTML `401` and a `200`
+answer with neither a token nor an error code are transient and do not mark it
+dead. The pre-dispatch attempt is bounded to one per account per five minutes.
+Failure writebacks are keyed to the access token the
+attempt carried, so a late failure from a credential a re-login has already
+replaced cannot park the new one. A manual `POST /admin/welfare` bypasses the daily schedule and
 still respects the night window; it refreshes a near-expiry token first, and an
 explicit `uid` for an account without personal welfare or with `tasksEnabled`
 off is refused with `400`. A claiming run writes the same progress, while
@@ -615,6 +624,9 @@ binding while usable.
 it survives restarts, refreshes and re-logins, and only a real success or its
 expiry clears it. A refresh writes back only the credential fields it changed,
 so an operator edit made while the refresh was in flight is not overwritten.
+`tokenExpired` records that the upstream refused the credential on refresh; the
+account stays out of dispatch and welfare, and only a fresh login or import
+replaces it.
 A failure recorded while the refresh was in flight also keeps its cooldown and
 reason; only a cooldown that already existed when the refresh began is replaced
 by the refreshed snapshot.
@@ -641,7 +653,7 @@ are the protection, not encryption.
 | Upstream answers `402` | that account is parked for 60 seconds, its credit snapshot is refreshed in the background, and the request rotates; if every attempt is `402`, the client gets `402` with OpenAI `insufficient_quota` (Anthropic `rate_limit_error`) |
 | `403` without the account-restriction code | returned as a request error; the account is not parked or rotated |
 | `403` with `code: 11140` (account restricted) | the account is parked for two hours in its credential file; the request is answered `403` and **not** rotated to another account. Two distinct accounts restricted within 15 minutes pause the whole pool for 30 minutes (`429` + `Retry-After`) |
-| `401` | the token is refreshed once under a per-account lock and the same account is retried; the retry's own status is classified normally |
+| `401` | the token is refreshed once under a per-account lock and the same account is retried; the retry's own status is classified normally. A refresh that proves the credential dead removes the account from rotation and, when no other account can serve, answers `401` naming the account |
 | `429` | a per-account, per-model cooldown from `Retry-After` or the body's reset instant (clamped to six hours), never an account failure |
 | Other `5xx` or a transport failure | the account is parked for 60 seconds and the request rotates |
 | The host has no network path | `503` with a "check this machine's network" message; the account is **not** parked and no further accounts are tried |

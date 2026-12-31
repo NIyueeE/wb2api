@@ -45,6 +45,12 @@ pub struct PendingLogin {
     pub realm: Realm,
     /// The platform string the upstream records.
     pub platform: String,
+    /// The account a re-login is meant to reconnect, when one was named.
+    ///
+    /// The browser flow proves an account rather than a uid, so a completed
+    /// login is only accepted when this account matches what was named. `None`
+    /// is an ordinary "add an account" login, which accepts any account.
+    pub expected_uid: Option<String>,
     /// When the login was started, for the window check.
     pub started_at: Instant,
 }
@@ -58,6 +64,8 @@ pub enum LoginStatus {
     Completed(Box<Account>),
     /// The login window expired; start again.
     Expired,
+    /// The browser approved a different account than the one being reconnected.
+    Mismatch,
     /// The upstream refused the login.
     Failed(String),
 }
@@ -87,7 +95,12 @@ impl AuthFlow {
     ///
     /// Returns an error when the upstream does not answer with a `state` and an
     /// authorization URL.
-    pub async fn start(&self, realm: Realm, platform: &str) -> Result<PendingLogin> {
+    pub async fn start(
+        &self,
+        realm: Realm,
+        platform: &str,
+        expected_uid: Option<String>,
+    ) -> Result<PendingLogin> {
         let url = format!(
             "{}{}?platform={}",
             realm.chat_upstream(),
@@ -122,6 +135,7 @@ impl AuthFlow {
             auth_url,
             realm,
             platform: platform.to_owned(),
+            expected_uid,
             started_at: Instant::now(),
         };
         if let Ok(mut pending) = self.pending.lock() {
@@ -204,7 +218,6 @@ impl AuthFlow {
         if token.is_empty() {
             return Ok(LoginStatus::Pending);
         }
-        let nickname = self.fetch_nickname(&login, &token).await;
         let uid = json_str(&data, "uid");
         let uid = if uid.is_empty() {
             jwt_uid(&token).unwrap_or_default()
@@ -217,6 +230,11 @@ impl AuthFlow {
                 "the login returned no account id".to_owned(),
             ));
         }
+        if !login_matches(login.expected_uid.as_deref(), &uid) {
+            self.cancel(state);
+            return Ok(LoginStatus::Mismatch);
+        }
+        let nickname = self.fetch_nickname(&login, &token).await;
         let label = nickname
             .clone()
             .unwrap_or_else(|| uid.chars().take(8).collect::<String>());
@@ -275,7 +293,7 @@ impl AuthFlow {
             ));
         }
         if account.refresh_token.is_empty() {
-            account.token_expired = true;
+            account.note_login_expired("no refresh token — sign in again");
             return Err(Error::TokenExpired(
                 "no refresh token — sign in again".to_owned(),
             ));
@@ -296,7 +314,7 @@ impl AuthFlow {
             Ok(payload) => payload,
             Err(err) => {
                 if refresh_refused(&err) {
-                    account.token_expired = true;
+                    account.note_login_expired("login expired (HTTP 401) — sign in again");
                     return Err(Error::TokenExpired(
                         "login expired (HTTP 401) — sign in again".to_owned(),
                     ));
@@ -313,11 +331,18 @@ impl AuthFlow {
             .unwrap_or(serde_json::Value::Null);
         let token = json_str(&data, "accessToken");
         if token.is_empty() {
-            account.token_expired = true;
-            return Err(Error::TokenExpired(format!(
-                "refresh returned no token ({})",
-                json_str(&payload, "msg")
-            )));
+            let reason = format!("refresh returned no token ({})", json_str(&payload, "msg"));
+            if !refresh_answer_is_refusal(&payload) {
+                // A token-less 200 with no explicit error code is not evidence
+                // the credential is dead; keep the account in service until the
+                // access token actually expires.
+                return Err(Error::Upstream {
+                    status: 200,
+                    detail: reason,
+                });
+            }
+            account.note_login_expired(&reason);
+            return Err(Error::TokenExpired(reason));
         }
         account.access_token.clone_from(&token);
         if let Some(rotated) = data.get("refreshToken").and_then(serde_json::Value::as_str)
@@ -393,6 +418,7 @@ impl AuthFlow {
                     && let Err(update_err) = pool.update(uid, |stored| {
                         if stored.access_token == observed_access_token {
                             stored.token_expired = true;
+                            stored.last_error.clone_from(&latest.last_error);
                         }
                     })
                 {
@@ -417,6 +443,16 @@ impl AuthFlow {
             pending.retain(|_, entry| entry.started_at.elapsed() < LOGIN_TTL);
             pending.values().cloned().collect()
         })
+    }
+
+    /// The account a pending login is reconnecting, when it is a re-login.
+    #[must_use]
+    pub fn expected_uid(&self, state: &str) -> Option<String> {
+        self.pending
+            .lock()
+            .ok()?
+            .get(state)
+            .and_then(|login| login.expected_uid.clone())
     }
 }
 
@@ -478,6 +514,29 @@ fn refresh_refused(err: &Error) -> bool {
     )
 }
 
+/// Whether a token-less `200` refresh answer is an explicit refusal.
+///
+/// The upstream wraps business errors in a JSON envelope with a non-zero
+/// `code`; a bare 200 with neither token nor error code (a captive portal or a
+/// misconfigured proxy) is not the upstream saying the credential is dead, so
+/// it stays a transient failure and the access token keeps working until its
+/// own expiry.
+fn refresh_answer_is_refusal(payload: &serde_json::Value) -> bool {
+    payload
+        .get("code")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|code| code != 0)
+}
+
+/// Whether a completed login may be committed to the account that started it.
+///
+/// An ordinary login names no account and accepts whoever approved the browser
+/// prompt. A re-login names one: approving with a different account must not
+/// replace the target or silently add a second account under a re-login label.
+fn login_matches(expected: Option<&str>, uid: &str) -> bool {
+    expected.is_none_or(|expected| expected == uid)
+}
+
 /// The per-account refresh locks shared by every caller in the process.
 ///
 /// The gateway creates several `AuthFlow` instances (chat, scheduler, admin,
@@ -535,6 +594,31 @@ mod tests {
     }
 
     #[test]
+    fn a_relogin_only_accepts_the_account_that_started_it() {
+        assert!(
+            login_matches(None, "u1"),
+            "an add-account login accepts any uid"
+        );
+        assert!(login_matches(Some("u1"), "u1"));
+        assert!(!login_matches(Some("u1"), "u2"));
+    }
+
+    #[test]
+    fn a_token_less_refresh_answer_is_dead_only_with_an_error_code() {
+        assert!(refresh_answer_is_refusal(&serde_json::json!({
+            "code": 401,
+            "msg": "token expired"
+        })));
+        assert!(!refresh_answer_is_refusal(&serde_json::json!({
+            "code": 0,
+            "msg": ""
+        })));
+        assert!(!refresh_answer_is_refusal(
+            &serde_json::json!({"msg": "gateway"})
+        ));
+    }
+
+    #[test]
     fn auth_headers_name_the_region_origin() {
         let headers = auth_headers(Realm::Cn, Some("tok"));
         let get = |name: &str| {
@@ -569,6 +653,7 @@ mod tests {
             auth_url: "https://example.invalid/authorize?state=stale".to_owned(),
             realm: Realm::Cn,
             platform: "CLI".to_owned(),
+            expected_uid: None,
             started_at: Instant::now()
                 .checked_sub(LOGIN_TTL + Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),

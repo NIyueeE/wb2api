@@ -268,7 +268,7 @@ curl -s -X POST http://127.0.0.1:8788/admin/login \
 
 ```json
 {"state":"st-…","authUrl":"https://copilot.tencent.com/authorize?state=st-…",
- "realm":"cn","platform":"CLI"}
+ "realm":"cn","platform":"CLI","uid":null}
 ```
 
 Open that URL in a browser and approve it, then poll the state:
@@ -296,8 +296,25 @@ credential's own `product` field, so a credential edited to `cli` or `vscode` is
 dispatched as that client — headers, chat host and body compression included.
 
 A reloaded panel can recover a started login with `GET /admin/login`, which
-lists pending `state`, `authUrl`, `realm`, `platform` and `ageSecs`; poll each
-with `GET /admin/login/{state}` as above.
+lists pending `state`, `authUrl`, `realm`, `platform`, the target `uid` (null
+for an ordinary add-account login) and `ageSecs`; poll each with
+`GET /admin/login/{state}` as above.
+
+To reconnect one existing account, send its `uid` with the login:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/login \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn","platform":"CLI","uid":"demo-uid-0002"}'
+```
+
+That `state` is bound to the account: if the browser approves a different
+account the poll answers `{"status":"failed","mismatch":true,...}` and
+nothing is stored; it also fails if the account was removed while waiting. A
+successful re-login replaces the credential while keeping the operator's
+switches, priority, restriction window and welfare progress. The console
+exposes the same flow as a “Sign in again” action on an account in the
+`login expired` state (and in its overflow menu for any account).
 
 ## Add an account without a restart
 
@@ -471,6 +488,18 @@ The upstream rotates the refresh token on every success, so the returned pair is
 written back to the file. A refresh that comes back `401` answers
 `"ok":false` with `"tokenExpired":true` and marks the credential dead: only a
 fresh login recovers it.
+
+Renewal is proactive, not only a reaction to a failed call. The minute loop
+refreshes every account whose token is within an hour of expiry, whether or not
+welfare is enabled, and retries a failed attempt after 15 minutes. A request
+also renews an already-expired token that still has a refresh token before
+choosing an account (at most one attempt per account every five minutes). When
+the upstream refuses the credential itself (a JSON `401` on refresh, or an
+error envelope with no token), the account is marked
+`login expired`, its state records the reason, and it stays out of dispatch and
+welfare until a fresh login replaces it; a proxy's HTML `401` is a transient
+failure and does not kill the credential, and a `200` refresh answer with
+neither a token nor an error code is treated as transient too.
 
 ## List the available models
 
@@ -948,8 +977,10 @@ never fails a whole turn — up to `MAX_ATTEMPTS` (4) tries. A `401` refreshes t
 token once (serialised per account, and skipped if another request already
 refreshed it) and retries the same account before rotating away. A failed
 account is parked for 60 seconds and the reason recorded on the file, which is
-what `/admin/accounts` then shows. A host with no network path is treated as
-this machine's problem, not the account's, so it does not park anything.
+what `/admin/accounts` then shows. If that refresh proves the credential dead,
+the account is removed from rotation and, when no other account can serve, the
+client gets a `401` naming the account. A host with no network path is treated
+as this machine's problem, not the account's, so it does not park anything.
 
 A `403` with the upstream's account-restriction code (`11140`) is different: the
 credential is parked for two hours and the request is **not** rotated to another
@@ -1212,9 +1243,10 @@ Daily scheduling works like this:
 - A success is remembered on the account file across restarts. The upstream is
   still the final truth: routines check their own state or are idempotent, so an
   already claimed reward counts as success rather than a duplicate.
-- A token that enters its five-minute refresh margin is refreshed in the same
-  due pass, with a 15-minute retry after a failure. That covers every account
-  (when the welfare loop is enabled), even one whose task switch is off.
+- Token renewal is independent of the welfare pass: the minute loop refreshes a
+  token that enters its one-hour refresh margin even when
+  `WB_WELFARE_ENABLED=false`, with a 15-minute retry after a failure. That
+  covers every account, including one whose task switch is off.
 - Each account is staggered by two seconds and upstream calls are spaced by the
   fixed one-second anti-bot gap.
 
@@ -1583,7 +1615,7 @@ Use an account you own, not a primary account.
 |---------|-------|-----|
 | `no accounts configured — sign in with POST /admin/login first` | the pool is empty | `POST /admin/login`, or import a credential |
 | `no usable cn account (2 of 2 loaded): …: access token expired` | the access token lapsed | `POST /admin/accounts/{uid}/refresh`; a `401` means sign in again |
-| `…: login expired — sign in again with POST /admin/login` | the upstream killed the credential | `POST /admin/login` again |
+| `…: login expired — sign in again with POST /admin/login` | the upstream refused the credential on refresh | `POST /admin/login` with that account's `uid` to reconnect it, or use the row's “Sign in again” action in the console |
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
 | `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 for longer than the fixed 20s slot wait | add accounts or reduce concurrency |
 | `too many concurrent chat requests (limit N)` | the global chat cap is held by in-flight replies | retry, or raise `WB_MAX_CONCURRENT_CHAT` |

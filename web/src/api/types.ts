@@ -231,6 +231,8 @@ export interface PendingLogin {
   authUrl: string;
   realm: string;
   platform: string;
+  /** The account a re-login is reconnecting, when one was named. */
+  uid?: string | null;
   ageSecs: number;
 }
 
@@ -239,6 +241,8 @@ export interface LoginStarted {
   authUrl: string;
   realm: string;
   platform: string;
+  /** The account a re-login is reconnecting, when one was named. */
+  uid?: string | null;
 }
 
 export interface LogLine {
@@ -376,6 +380,8 @@ export interface LoginPollResponse {
   status: "pending" | "completed" | "expired" | "failed";
   account?: AccountSummary;
   reason?: string;
+  /** Set with `failed` when the browser approved a different account. */
+  mismatch?: boolean;
 }
 
 export type AccountStateLabel =

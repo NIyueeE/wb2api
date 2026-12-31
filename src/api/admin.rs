@@ -42,6 +42,9 @@ pub struct LoginRequest {
     pub realm: Option<String>,
     /// The platform string the upstream records; defaults to `CLI`.
     pub platform: Option<String>,
+    /// The account to reconnect; when set, the login only completes for this
+    /// uid and a mismatch stores nothing.
+    pub uid: Option<String>,
 }
 
 /// The body of `PATCH /admin/accounts/{uid}`.
@@ -323,10 +326,18 @@ pub async fn import_account(
             "static API keys (ck_/pt_) are not supported; sign in with the device-code flow",
         );
     }
-    let account = Account::from_json(&payload);
+    let mut account = Account::from_json(&payload);
     if account.uid.is_empty() {
         return bad_request("no uid: the credential needs one, or an access token to read it from");
     }
+    // An import is a fresh credential, like a re-login: local failure state
+    // that travelled in the exported copy must not re-latch the account before
+    // the upstream has a chance to accept it. A restriction window is an
+    // upstream fact and is kept.
+    account.token_expired = false;
+    account.cooldown_until = 0.0;
+    account.cooldown_set_at = 0.0;
+    account.last_error.clear();
     let uid = account.uid.clone();
     match state.pool.upsert(account) {
         Ok(()) => {
@@ -448,7 +459,7 @@ pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap)
     let targets: Vec<Account> = list(&state.pool)
         .unwrap_or_default()
         .into_iter()
-        .filter(Account::needs_refresh)
+        .filter(|account| account.needs_refresh() && !account.refresh_token.is_empty())
         .collect();
     let mut results = Vec::with_capacity(targets.len());
     for (index, account) in targets.into_iter().enumerate() {
@@ -481,12 +492,24 @@ pub async fn login_start(
     }
     let realm = Realm::parse(body.realm.as_deref().unwrap_or("cn"));
     let platform = body.platform.as_deref().unwrap_or("CLI");
-    match state.auth.start(realm, platform).await {
+    let expected = body
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(str::to_owned);
+    if let Some(uid) = expected.as_deref()
+        && find(&state.pool, uid).is_none()
+    {
+        return not_found(format!("no account with uid {uid}"));
+    }
+    match state.auth.start(realm, platform, expected.clone()).await {
         Ok(login) => Json(serde_json::json!({
             "state": login.state,
             "authUrl": login.auth_url,
             "realm": realm.as_str(),
             "platform": login.platform,
+            "uid": expected,
         }))
         .into_response(),
         Err(err) => upstream_error(err.to_string()),
@@ -505,17 +528,39 @@ pub async fn login_status(
     if !authorized(&headers, &state) {
         return deny();
     }
+    // Read before polling: a successful or mismatched poll forgets the state.
+    let expected = state.auth.expected_uid(&state_id);
     match state.auth.poll(&state_id).await {
         Ok(LoginStatus::Pending) => Json(serde_json::json!({"status": "pending"})).into_response(),
         Ok(LoginStatus::Expired) => Json(serde_json::json!({"status": "expired"})).into_response(),
+        Ok(LoginStatus::Mismatch) => Json(serde_json::json!({
+            "status": "failed",
+            "mismatch": true,
+            "reason": "the browser approved a different account than the one being reconnected; try again",
+        }))
+        .into_response(),
         Ok(LoginStatus::Failed(reason)) => {
             Json(serde_json::json!({"status": "failed", "reason": reason})).into_response()
         }
         Ok(LoginStatus::Completed(account)) => {
             let uid = account.uid.clone();
-            let stored = match state.pool.upsert(*account) {
-                Ok(()) => find(&state.pool, &uid)
-                    .map(|entry| summary(&entry, &state.throttles, &state.quotas)),
+            // A targeted re-login only replaces the account that exists now:
+            // the existence check and the write share the store lock, so a
+            // concurrent removal cannot be undone by this completion.
+            let replaced = if expected.is_some() {
+                state.pool.replace_existing(*account)
+            } else {
+                state.pool.upsert(*account).map(|()| true)
+            };
+            match replaced {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Json(serde_json::json!({
+                        "status": "failed",
+                        "reason": format!("the account {uid} was removed before the login completed"),
+                    }))
+                    .into_response();
+                }
                 Err(err) => {
                     return Json(serde_json::json!({
                         "status": "failed",
@@ -523,7 +568,9 @@ pub async fn login_status(
                     }))
                     .into_response();
                 }
-            };
+            }
+            let stored = find(&state.pool, &uid)
+                .map(|entry| summary(&entry, &state.throttles, &state.quotas));
             Json(serde_json::json!({"status": "completed", "account": stored})).into_response()
         }
         Err(err) => {
@@ -941,6 +988,7 @@ pub async fn login_list(State(state): State<AppState>, headers: HeaderMap) -> Re
                 "authUrl": login.auth_url,
                 "realm": login.realm.as_str(),
                 "platform": login.platform,
+                "uid": login.expected_uid,
                 "ageSecs": login.started_at.elapsed().as_secs(),
             })
         })

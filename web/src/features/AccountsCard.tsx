@@ -5,6 +5,7 @@ import {
   Circle,
   Clock,
   GripVertical,
+  LogIn,
   Play,
   Plus,
   RefreshCw,
@@ -35,6 +36,7 @@ import { Button, Chip, IconButton, Switch } from "../components/ui";
 import { type TranslationKey, useI18n } from "../i18n";
 import {
   accountDisplayName,
+  accountNeedsRelogin,
   accountStateLabelKey,
   accountStateTone,
   classifyAccountState,
@@ -90,6 +92,7 @@ export interface AccountsCardProps {
   onToggleEnabled: (account: AccountSummary, enabled: boolean) => void;
   onToggleTasks: (account: AccountSummary, tasksEnabled: boolean) => void;
   onRefreshToken: (account: AccountSummary) => void;
+  onRelogin: (account: AccountSummary) => void;
   onReorderPriorities: (ordered: AccountSummary[]) => void;
   priorityBusy?: boolean;
   onRunWelfare: (account: AccountSummary) => void;
@@ -377,6 +380,7 @@ export function AccountsCard(props: AccountsCardProps) {
           {orderedAccounts.map((account) => {
             const name = accountDisplayName(account);
             const kind = classifyAccountState(account);
+            const reloginNeeded = accountNeedsRelogin(kind);
             const modelCooldowns = account.modelCooldowns ?? [];
             const modelQuotas = account.modelQuotas ?? [];
             const coolingLabel =
@@ -593,6 +597,17 @@ export function AccountsCard(props: AccountsCardProps) {
                         onChange={(next) => props.onToggleTasks(account, next)}
                       />
                     </span>
+                    {reloginNeeded ? (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={isPending}
+                        onClick={() => props.onRelogin(account)}
+                      >
+                        <LogIn size={13} aria-hidden="true" />
+                        {t("accounts.relogin")}
+                      </Button>
+                    ) : null}
                     <IconButton
                       size="sm"
                       label={`${t("accounts.refreshToken")} · ${name}`}
@@ -606,6 +621,13 @@ export function AccountsCard(props: AccountsCardProps) {
                       />
                     </IconButton>
                     <ActionMenu label={`${t("common.more")} · ${name}`}>
+                      <MenuItem
+                        icon={<LogIn size={14} aria-hidden="true" />}
+                        disabled={isPending}
+                        onSelect={() => props.onRelogin(account)}
+                      >
+                        {t("accounts.relogin")}
+                      </MenuItem>
                       <MenuItem
                         icon={<Play size={14} aria-hidden="true" />}
                         disabled={isPending || !account.personalWelfare || !account.tasksEnabled}
@@ -664,6 +686,24 @@ export function AccountsCard(props: AccountsCardProps) {
                         <span className="fact-value">{account.lastActivityReport || "—"}</span>
                       </div>
                     </div>
+
+                    {reloginNeeded ? (
+                      <div className="detail-error" role="note">
+                        <AlertCircle size={14} aria-hidden="true" />
+                        <div>
+                          <span className="detail-error-label">{t("accounts.reloginNeeded")}</span>
+                          <span>{t("accounts.reloginHint")}</span>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={isPending}
+                          onClick={() => props.onRelogin(account)}
+                        >
+                          {t("accounts.relogin")}
+                        </Button>
+                      </div>
+                    ) : null}
 
                     {account.lastError ? (
                       <div className="detail-error" role="note">

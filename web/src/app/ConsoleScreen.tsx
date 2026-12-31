@@ -59,6 +59,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<"device" | "import">("device");
   const [resumeState, setResumeState] = useState<string | null>(null);
+  const [reloginTarget, setReloginTarget] = useState<{ uid: string; name: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AccountSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -86,6 +87,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const closeAddDialog = useCallback(() => {
     setAddOpen(false);
     setResumeState(null);
+    setReloginTarget(null);
     refreshPending();
   }, [refreshPending]);
 
@@ -459,6 +461,13 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     setWelfareTarget({ uid: null, name: "", eligibleCount: eligible });
   };
 
+  const openRelogin = (account: AccountSummary) => {
+    setReloginTarget({ uid: account.uid, name: accountDisplayName(account) });
+    setAddTab("device");
+    setResumeState(null);
+    setAddOpen(true);
+  };
+
   const openDiagnostics = () => {
     logs.setPaused(false);
     setDiagnosticsOpen(true);
@@ -543,6 +552,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           onRefreshTokens: () => void handleRefreshTokens(),
           tokensRefreshing,
           onOpenAddAccount: (tab) => {
+            setReloginTarget(null);
             setAddTab(tab);
             setResumeState(null);
             setAddOpen(true);
@@ -550,6 +560,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           onToggleEnabled: (account, enabled) => void handleToggleEnabled(account, enabled),
           onToggleTasks: (account, tasksEnabled) => void handleToggleTasks(account, tasksEnabled),
           onRefreshToken: (account) => void handleRefreshToken(account),
+          onRelogin: (account) => openRelogin(account),
           onReorderPriorities: (ordered) => void handleReorderPriorities(ordered),
           priorityBusy: prioritySaving,
           onRunWelfare: openWelfareForAccount,
@@ -563,6 +574,10 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
           onCheckTasks: (account) => void handleCheckTasks(account),
           pendingLogins,
           onResumePendingLogin: (state) => {
+            const entry = pendingLogins.find((login) => login.state === state);
+            setReloginTarget(
+              entry?.uid ? { uid: entry.uid, name: accountNames[entry.uid] ?? entry.uid } : null,
+            );
             setAddTab("device");
             setResumeState(state);
             setAddOpen(true);
@@ -598,6 +613,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
         open={addOpen}
         initialTab={addTab}
         resumeState={resumeState}
+        targetAccount={reloginTarget}
         onClose={closeAddDialog}
         onChanged={onAccountDataChanged}
       />

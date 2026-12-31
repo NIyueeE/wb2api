@@ -60,3 +60,8 @@ export function accountStateTone(kind: AccountStateKind): "green" | "neutral" | 
 export function accountDisplayName(account: AccountSummary): string {
   return account.nickname || account.uid;
 }
+
+/** Whether an account state is recoverable only by signing in again. */
+export function accountNeedsRelogin(kind: AccountStateKind): boolean {
+  return kind === "loginExpired" || kind === "tokenExpired";
+}

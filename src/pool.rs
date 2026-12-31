@@ -517,6 +517,18 @@ impl AccountPool {
         self.store()?.upsert(account)
     }
 
+    /// Adds or replaces one account, but only when it already exists.
+    ///
+    /// Used by a targeted re-login: `Ok(false)` means the account was removed
+    /// while the browser prompt was open and nothing was re-added.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the credential file cannot be written.
+    pub fn replace_existing(&self, account: Account) -> Result<bool> {
+        self.store()?.upsert_existing(account)
+    }
+
     /// Applies a mutation to one account and persists it.
     ///
     /// # Errors

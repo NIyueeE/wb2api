@@ -166,8 +166,15 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
             }
             Err(err) => {
                 tracing::debug!("the credit refresh failed for {}: {err}", account.uid);
+                let message = err.summary();
+                let token = account.access_token.clone();
                 let _ = state.pool.update(&account.uid, |stored| {
-                    stored.last_error = err.to_string();
+                    // Only the credential that failed may be labelled: a
+                    // re-login during the sweep replaced it, and a dead
+                    // credential already carries the refresh's own reason.
+                    if stored.access_token == token && !stored.token_expired {
+                        stored.last_error.clone_from(&message);
+                    }
                 });
                 failed += 1;
             }
@@ -222,8 +229,12 @@ pub async fn detail(
                 }
             }
             Err(err) => {
+                let message = err.summary();
+                let token = account.access_token.clone();
                 let _ = state.pool.update(&uid, |stored| {
-                    stored.last_error = err.to_string();
+                    if stored.access_token == token && !stored.token_expired {
+                        stored.last_error.clone_from(&message);
+                    }
                 });
                 return Json(serde_json::json!({
                     "ok": false,

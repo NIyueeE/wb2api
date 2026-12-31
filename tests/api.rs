@@ -1289,6 +1289,50 @@ async fn an_account_without_a_uid_is_refused() {
 }
 
 #[tokio::test]
+async fn a_relogin_for_an_unknown_account_is_refused_before_the_upstream() {
+    let (status, body) = send(
+        admin_app("relogin-unknown"),
+        "POST",
+        "/admin/login",
+        Some(serde_json::json!({"uid": "not-a-real-uid"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("no account with uid"), "{body}");
+}
+
+#[tokio::test]
+async fn an_imported_dead_credential_is_given_a_fresh_start() {
+    // An exported copy can carry the gateway's own local failure state. An
+    // import is a fresh credential, so that state must not re-latch the account
+    // before the upstream has a chance to accept it.
+    let (status, body) = send(
+        admin_app("import-revived"),
+        "POST",
+        "/admin/accounts",
+        Some(serde_json::json!({
+            "uid": "revived-1",
+            "nickname": "revived",
+            "realm": "cn",
+            "product": "workbuddy",
+            "accessToken": "tok",
+            "refreshToken": "ref",
+            "expiresAt": 4_102_444_800i64,
+            "tokenExpired": true,
+            "lastError": "login expired",
+        })),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(parsed["ready"], true, "{body}");
+    assert_eq!(parsed["state"], "ready", "{body}");
+    assert_eq!(parsed["lastError"], "", "{body}");
+}
+
+#[tokio::test]
 async fn disabling_an_account_changes_what_the_pool_can_serve() {
     let app = admin_app("disable");
     let (status, body) = send(

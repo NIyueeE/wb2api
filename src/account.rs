@@ -107,6 +107,12 @@ pub struct Account {
     #[serde(default)]
     pub restricted_set_at: f64,
     /// Whether the last refresh said the credential is dead.
+    ///
+    /// Set only when the upstream refuses the credential itself (a JSON 401 on
+    /// refresh, or a refresh answer without a token) or the account has no
+    /// refresh token. A transient network or proxy failure never sets it. The
+    /// account stays out of dispatch and welfare until a fresh login replaces
+    /// the credential.
     #[serde(default)]
     pub token_expired: bool,
     /// The last credit snapshot, when one has been taken.
@@ -444,7 +450,9 @@ impl Account {
     ///
     /// `started_at` is when the successful attempt began. A restriction or
     /// cooldown installed after that instant belongs to another request and must
-    /// survive this delayed success.
+    /// survive this delayed success. A credential already proven dead by a
+    /// refresh is not revived here: only a refresh, a re-login or an import
+    /// clears that state.
     pub fn note_success(&mut self, started_at: f64) {
         let clears_cooldown = started_at >= self.cooldown_set_at;
         let clears_restriction = started_at >= self.restricted_set_at;
@@ -458,7 +466,6 @@ impl Account {
         }
         if clears_cooldown && clears_restriction {
             self.last_error.clear();
-            self.token_expired = false;
         }
     }
 
@@ -510,6 +517,17 @@ impl Account {
         self.cooldown_until = 0.0;
         self.cooldown_set_at = 0.0;
         self.token_expired = false;
+    }
+
+    /// Marks the credential as dead: only a fresh login recovers it.
+    ///
+    /// The reason is kept in `last_error` so the listing explains why the
+    /// account stopped instead of showing an older, unrelated failure. A
+    /// transient refresh failure (a proxy's HTML 401, a timeout) never reaches
+    /// here; it leaves the account in service until the access token expires.
+    pub fn note_login_expired(&mut self, reason: &str) {
+        self.token_expired = true;
+        self.last_error = reason.chars().take(200).collect();
     }
 
     /// A redacted view for the CLI listing.
@@ -716,7 +734,12 @@ pub(crate) fn normalize_expires_at(value: i64) -> i64 {
 }
 
 /// How long before expiry a token is refreshed, in seconds.
-const REFRESH_MARGIN_SECS: i64 = 300;
+///
+/// An hour, not minutes: a refresh token that was revoked upstream only fails
+/// when renewal is attempted, so entering the window early surfaces a dead
+/// login while the access token still serves traffic instead of at the moment
+/// it starts refusing every request.
+const REFRESH_MARGIN_SECS: i64 = 3600;
 
 /// The desktop user agent for one region, used by the billing header set.
 fn desktop_ua(realm: Realm) -> String {
@@ -1070,6 +1093,40 @@ mod tests {
         let mut near = account();
         near.expires_at = now_secs_i64() + 60;
         assert!(near.needs_refresh());
+    }
+
+    #[test]
+    fn the_renew_window_opens_an_hour_before_expiry() {
+        let mut token = account();
+        token.expires_at = now_secs_i64() + 30 * 60;
+        assert!(token.needs_refresh(), "half an hour before expiry is due");
+        token.expires_at = now_secs_i64() + 2 * 60 * 60;
+        assert!(!token.needs_refresh(), "two hours before expiry is not due");
+    }
+
+    #[test]
+    fn a_dead_credential_explains_itself_and_is_not_ready() {
+        let mut dead = account();
+        dead.note_login_expired("login expired (HTTP 401) — sign in again");
+        assert!(dead.token_expired);
+        assert!(!dead.is_ready());
+        assert!(dead.unavailable_reason().contains("login expired"));
+        assert_eq!(dead.last_error, "login expired (HTTP 401) — sign in again");
+    }
+
+    #[test]
+    fn a_success_does_not_revive_a_credential_proven_dead() {
+        let mut dead = account();
+        dead.note_login_expired("login expired (HTTP 401) — sign in again");
+        dead.note_success(now_secs() + 1.0);
+        assert!(
+            dead.token_expired,
+            "a late success from the same token must not revive a dead credential"
+        );
+        assert!(!dead.is_ready());
+        dead.note_refreshed();
+        assert!(!dead.token_expired);
+        assert!(dead.is_ready());
     }
 
     #[test]

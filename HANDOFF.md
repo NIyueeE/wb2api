@@ -60,7 +60,24 @@ the scope was later extended for the planned control panel:
   /admin/accounts` rejects them and a dropped credential is not dispatchable;
   only device-code or exported OAuth credentials are served.
 
-## Current state (2026-12-21)
+## Current state (2026-12-31)
+
+- **Unreleased work (2026-12-31): login-expiry hardening and the re-login
+  entry.** Token renewal is its own minute pass outside the welfare switch,
+  opens an hour before expiry, and also refreshes an expired-but-refreshable
+  token before dispatch. A refresh the upstream refuses marks the account
+  `login expired` with the reason in `lastError`; a chat `401` whose refresh
+  proves the credential dead records `login expired — sign in again` instead of
+  the raw HTML page and answers a named `401` when no other account can serve.
+  `POST /admin/login` takes an optional `uid`; a completed poll is only accepted
+  for that account (`mismatch: true` otherwise, nothing stored), and the console
+  shows a “Sign in again” action for `login expired` / `token expired` accounts
+  and in every overflow menu. Failure, success and restriction writebacks plus
+  credit-error labels are guarded by the access token the attempt carried; an
+  import starts from a clean local failure state. Tests at this point: **562
+  unit + 117 router + 5 CLI + 44 Bun**; `just verify` and `just check` passed.
+  Version remains `0.1.4`; changelog entries are under `[Unreleased]`; no
+  release tag was cut for this work.
 
 - **v0.1.4 is the current release (2026-12-21).** The state-visibility pass:
   `GET /admin/accounts` carries live account-wide deadlines, per-model cooldowns
@@ -285,8 +302,9 @@ the scope was later extended for the planned control panel:
   night task remains, and reports `failed` when work is unfinished; the
   `/admin/welfare` answer now lists `completed`, `deferred` and `failed`, and
   claiming manual runs write the same progress (`claim: false` does not). Tokens
-  are refreshed at the five-minute expiry margin with a 15-minute retry instead
-  of a 02:00 keepalive hour. Credit stamps, account day checks, log display and
+  are refreshed at the one-hour expiry margin (independently of the welfare
+  switch) with a 15-minute retry instead of a 02:00 keepalive hour. Credit
+  stamps, account day checks, log display and
   throttle times all use the fixed UTC+8 `clock`; no schedule setting was added.
   **Tests: 476 unit + 103 router + 5 CLI.** The old hour-window machinery is
   removed; `SchedulerSettings` no longer exists.
@@ -465,8 +483,23 @@ the scope was later extended for the planned control panel:
   conversation host and `WB_CN_BILLING_UPSTREAM` moves the billing host, which
   lets a local stub cover both conversation and welfare traffic.
 - **A `401` refreshes once before rotating away.** An expired access token is not
-  a dead credential, so the same account is retried after a refresh; only a
-  failed refresh marks it dead.
+  a dead credential, so the same account is retried after a refresh. A refresh
+  the upstream refuses as a credential (a JSON `401`, or an error envelope with no token in the
+  answer) marks the account `token_expired` and records the reason; only a
+  re-login or import replaces it, and a proxy's HTML `401` is transient and
+  never marks the credential dead. Renewal is proactive (a one-hour window,
+  checked every minute, even with welfare off) and the request path also renews
+  an expired-but-refreshable token before selection. Failure, success and
+  restriction writebacks are keyed by the access token the attempt carried, so
+  a late failure from a replaced credential cannot park a re-login.
+- **A re-login is bound to the account it replaces.** `POST /admin/login` takes
+  an optional `uid`: the browser flow proves an account, so a completed poll is
+  only accepted for that uid and anything else answers `mismatch: true` without
+  storing. The console offers the action on `login expired` / `token expired`
+  rows and in every overflow menu; re-login keeps the operator's switches,
+  priority, restriction window and welfare progress while replacing the
+  credential and clearing local failure state. The gateway never opens a login
+  flow on its own — a dead credential needs a human.
 - **A connect failure is the host's network, not the account's.** It is reported
   as `503` with a "check this machine" message and does **not** park the
   account — the two conditions call for opposite investigations.
@@ -563,8 +596,9 @@ the scope was later extended for the planned control panel:
   not counted as failure. Progress is persisted on the account because a
   restart must resume, not repeat or forget; upstream state remains the final
   truth because routines check themselves and are idempotent. A token near
-  expiry is refreshed in the same due pass with its own retry instead of a
-  fixed keepalive hour. Schedule policy stays internal: no `WB_*`, config or
+  expiry is refreshed by its own minute pass (independent of the welfare
+  switch) with its own retry instead of a fixed keepalive hour. Schedule policy
+  stays internal: no `WB_*`, config or
   panel field. This also fixed host-timezone drift in credit stamps, logs and
   throttle reset display by routing them through the same Beijing clock.
 - **Panel state is the primary configuration store; env/config seed it.** The
@@ -738,6 +772,41 @@ the scope was later extended for the planned control panel:
   a real 429 on purpose would mean hammering a paid model until the upstream
   refuses, which is not worth doing to an account somebody owns.
 
+## Reference review (2026-12-31)
+
+The local clones were fetched again; nothing under `reference/` enters the
+repository. The hub clone (`reference/`, `ardeyouxipianyi/workbuddy2api-hub`)
+still does not resolve on GitHub and remains at `7ffba72` (v2.0.8). The
+`reference/hawklithm` clone's `origin/main` is unchanged at `0aa126b`, but two
+newer lines were fetched: `origin/research/loomy-tdid` at `ecf6e47` (2026-12-24,
+including `7f4a951` from 12-22: “Fix WorkBuddy token renewal and pause routing
+for revoked credentials”) and `origin/fix/issue-35-global-flash-effort` at
+`95fc60c` (2026-12-29, account-scoped Global Flash effort resolution and
+catalog-refresh robustness). No newer release tag than `2.0.9` exists.
+
+**Absorbed (in our own Rust shape):** the idea that a revoked credential is a
+distinct state from a transient failure. The reference's `refresh_rejected`
+coalesces concurrent `401` refreshes, compares the rejected `Authorization`
+with the stored token, marks an account login-required only on an explicit
+refusal, excludes those accounts from routing and cooldown status, ignores late
+rejections of a credential a re-login already replaced, clears the state on a
+successful re-login, and exposes a per-account “sign in again” action whose
+completion must match the selected account. We already had single-flight
+refresh and the observed-token writeback guard; this pass adds the independent
+renewal pass and one-hour window, the pre-dispatch refresh, the token-guarded
+failure/restriction/credit writebacks, a compact `lastError` for HTML pages, and
+the targeted re-login flow (`uid` on `POST /admin/login`, uid verification at
+poll time, `mismatch: true`, and the console action).
+
+**Not ported:** the SQLite `workbuddy_relogin` table keyed by credential-file
+mtime/revision (our per-account JSON plus token equality is the natural
+revision), provider routing/cooldown status for Loomy/Trae/Qoder/CodeArts,
+provider fallback ladders and `409` responses, browser popup/sandbox login
+infrastructure, and the diagnostics redaction framework (our logs are
+centralized and never emit auth headers). `95fc60c` is effort/catalog work for
+models this gateway does not route; the `research/loomy-tdid` Loomy/TDID/Harness
+changes are outside the China-only single-provider scope.
+
 ## Reference review (2026-12-21)
 
 The local clones were brought to their newest reachable states without adding
@@ -879,6 +948,41 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2026-12-31 login-expiry hardening)
+
+- **Gates.** `just verify` and `just check` passed (deterministic subset plus
+  the complete local chain): **562 unit + 117 router + 5 CLI + 44 Bun** tests,
+  strict clippy, strict TypeScript and Biome, docs alignment, cargo audit and
+  cargo deny. No live upstream account, welfare run or model call was made in
+  this pass. Version remains `0.1.4`; the changes sit under `[Unreleased]`.
+- **Login-expiry hardening.** The scheduler's token pass is independent of the
+  welfare switch and opens an hour before expiry; a chat request renews an
+  expired-but-refreshable token before selection; a refused credential records
+  `login expired — sign in again` and yields a named `401` when no other
+  account can serve; failure/success/restriction writebacks and credit errors
+  are guarded by the observed access token; imports clear local failure state.
+  `POST /admin/login` accepts an optional `uid` and poll returns
+  `mismatch: true` for a different account; the console adds the row-level and
+  overflow “Sign in again” action with a targeted device-code dialog, plus the
+  new bilingual strings. Covered by unit tests for the renew window, the dead
+  credential, the login match rule, the pre-dispatch predicate, the error
+  summary, two router tests (unknown re-login uid, dead-credential import) and
+  two Bun state tests.
+- **Reference review.** `reference/hawklithm` fetched beyond `main` to
+  `origin/research/loomy-tdid` (`ecf6e47`) and
+  `origin/fix/issue-35-global-flash-effort` (`95fc60c`); the hub clone still
+  does not resolve. The absorbed and rejected parts are recorded in the
+  2026-12-31 reference review above.
+- **Independent review.** A subagent reviewer first audited the login-expiry
+  design against the reference, then the working diff. Its findings were
+  addressed: retry failures carry the refreshed token so the guard keeps the
+  writeback; a success no longer clears a credential proven dead; pre-dispatch
+  refresh is throttled per account and skips parked/restricted accounts;
+  proactive refresh requires a refresh token; a token-less `200` needs an error
+  code to count as a refusal; only an applied restriction contributes to the
+  pool-wide wave hold; and targeted re-login replacement is atomic with the
+  existence check.
 
 ## Verification record (2026-12-21 v0.1.4 preparation)
 

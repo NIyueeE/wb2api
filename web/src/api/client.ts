@@ -275,8 +275,11 @@ export const api = {
   pendingLogins(signal?: AbortSignal): Promise<PendingLoginsResponse> {
     return request<PendingLoginsResponse>("/admin/login", { signal });
   },
-  startLogin(): Promise<LoginStarted> {
-    return request<LoginStarted>("/admin/login", { method: "POST", body: {} });
+  startLogin(uid?: string): Promise<LoginStarted> {
+    return request<LoginStarted>("/admin/login", {
+      method: "POST",
+      body: uid ? { uid } : {},
+    });
   },
   loginStatus(state: string, signal?: AbortSignal): Promise<LoginPollResponse> {
     return request<LoginPollResponse>(`/admin/login/${encodeURIComponent(state)}`, {

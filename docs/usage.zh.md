@@ -228,7 +228,7 @@ curl -s -X POST http://127.0.0.1:8788/admin/login \
 
 ```json
 {"state":"st-…","authUrl":"https://copilot.tencent.com/authorize?state=st-…",
- "realm":"cn","platform":"CLI"}
+ "realm":"cn","platform":"CLI","uid":null}
 ```
 
 在浏览器里打开这个 URL 并确认，然后轮询这个 state：
@@ -255,8 +255,22 @@ curl -s -H 'Authorization: Bearer <token>' \
 压缩都跟着变。
 
 重新加载的面板可以用 `GET /admin/login` 找回已发起的登录：它列出待处理的
-`state`、`authUrl`、`realm`、`platform` 和 `ageSecs`，再按上面的方式轮询
-`GET /admin/login/{state}`。
+`state`、`authUrl`、`realm`、`platform`、目标 `uid`（普通添加账户登录为 null）
+和 `ageSecs`，再按上面的方式轮询 `GET /admin/login/{state}`。
+
+要重新登录一个已有账号，发起登录时带上它的 `uid`：
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/admin/login \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"realm":"cn","platform":"CLI","uid":"demo-uid-0002"}'
+```
+
+这个 `state` 会绑定到该账号：如果浏览器里授权的是别的账号，轮询会返回
+`{"status":"failed","mismatch":true,...}` 且不保存任何东西；等待期间账号被删除
+也会失败。重新登录成功会替换凭证，同时保留运维的启停开关、优先级、风控窗口和
+福利进度。控制台把同一流程做成账号行上的“重新登录”入口：处于“登录过期”状态的
+账号会直接显示按钮，其他账号也可在溢出菜单里找到。
 
 ## 不重启地加账号
 
@@ -418,6 +432,14 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 上游每次成功都会轮换 refresh token，所以返回的一对会写回文件。刷新返回 `401`
 时答案是 `"ok":false` 加 `"tokenExpired":true`，并把凭证标记为已死：只有重新登
 录能救回来。
+
+续期是主动的，不只等调用失败再补救。每分钟的后台循环会刷新所有进入到期前 1
+小时余量的令牌，无论福利是否开启；刷新失败 15 分钟后重试。请求在选账号前也会先
+续期已经过期、但仍有 refresh token 的令牌（每个账号最多每 5 分钟尝试一次）。上游
+明确拒绝凭证本身时（刷新返回 JSON `401`，或带错误码但没有 token 的应答），账号会
+被标成“登录过期”并把原因写进状态，随后
+退出派发和福利，直到重新登录替换凭证；代理返回的 HTML `401` 算临时失败，不会把
+凭证判死；既没有 token 也没有错误码的 `200` 应答同样按临时失败处理。
 
 ## 获取可用模型列表
 
@@ -826,8 +848,9 @@ curl -s -X PATCH localhost:8788/admin/accounts/demo-uid-0001 \
 失败的请求会转向下一个账号，所以一个被限流的凭证不会拖垮整轮——最多试
 `MAX_ATTEMPTS`（4）次。`401` 会先刷新一次令牌（按账号串行；如果别的请求已经刷过
 就复用新令牌）、在同一账号上重试，然后才轮走。失败的账号会被停 60 秒，原因记在
-文件上，`/admin/accounts` 随后显示的就是它。主机没有网络通路被算作这台机器的问
-题，不是账号的问题，所以什么都不停。
+文件上，`/admin/accounts` 随后显示的就是它。如果这次刷新证明凭证已死，该账号会
+退出轮换；当没有其他账号能服务时，客户端得到带账号名的 `401`。主机没有网络通路
+被算作这台机器的问题，不是账号的问题，所以什么都不停。
 
 带上游风控码（`11140`）的 `403` 不一样：凭证被停两小时，这个请求**不**换号重试，
 因为把同一个请求在池子里换个号再打，正是一次限制变成一片的方式。15 分钟内两个不
@@ -1048,8 +1071,9 @@ curl -s -H 'Authorization: Bearer <token>' \
   的北京日会重置进度；错过的整天不会补跑，因为上游已经重置。
 - 成功记录写在账号文件里，重启后继续生效。上游仍然是最终事实来源：例程会检查自己
   的状态或本身幂等，已经领取的奖励按成功处理，不会重复。
-- 令牌进入 5 分钟刷新余量时会在同一次到期扫描里刷新，失败后等 15 分钟重试。福利
-  循环开启时，这覆盖所有账号，包括任务开关关闭的账号。
+- 令牌续期与福利扫描解耦：每分钟循环会刷新进入到期前 1 小时余量的令牌，即使
+  `WB_WELFARE_ENABLED=false` 也运行；失败后等 15 分钟重试。这覆盖所有账号，包括
+  任务开关关闭的账号。
 - 账号之间错开两秒，调用之间保留固定的一秒反爬间隔。
 
 唯一真实的上游时钟窗口是夜间专属成长任务 `black_cat`：只在 23:00–08:00（北京
@@ -1346,7 +1370,7 @@ SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 |------|------|------|
 | `no accounts configured — sign in with POST /admin/login first` | 池子是空的 | `POST /admin/login`，或者导入一个凭证 |
 | `no usable cn account (2 of 2 loaded): …: access token expired` | 访问令牌过期了 | `POST /admin/accounts/{uid}/refresh`；返回 `401` 就只能重新登录 |
-| `…: login expired — sign in again with POST /admin/login` | 上游把凭证作废了 | 重新 `POST /admin/login` |
+| `…: login expired — sign in again with POST /admin/login` | 上游在刷新时拒绝了凭证 | 带该账号的 `uid` 重新 `POST /admin/login`，或在控制台点账号行上的“重新登录” |
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
 | `every cn account is busy (2 in flight)` | 并发超过账号数 × 2 且持续超过固定的 20 秒等位 | 加账号或降低并发 |
 | `too many concurrent chat requests (limit N)` | 全局对话名额都被在飞回复占着 | 重试，或者调大 `WB_MAX_CONCURRENT_CHAT` |

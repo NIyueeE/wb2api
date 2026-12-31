@@ -213,6 +213,27 @@ impl AccountStore {
         Ok(())
     }
 
+    /// Adds or replaces one account, but only when it already exists.
+    ///
+    /// A targeted re-login must not resurrect an account the operator removed
+    /// while the browser prompt was open. The existence check and the write
+    /// share the store lock, so a concurrent removal cannot slip between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the credential file cannot be written.
+    pub fn upsert_existing(&mut self, account: Account) -> Result<bool> {
+        if !self
+            .accounts
+            .iter()
+            .any(|existing| existing.uid == account.uid)
+        {
+            return Ok(false);
+        }
+        self.upsert(account)?;
+        Ok(true)
+    }
+
     /// Rewrites an account that is already in the store.
     ///
     /// # Errors
@@ -515,6 +536,41 @@ mod tests {
             !dir.join("a1.json").exists(),
             "a second file for the same uid must not be created"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_only_upsert_does_not_resurrect_a_removed_account() {
+        let dir = unique_dir("upsert-existing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountStore::open(&dir).unwrap_or_else(|e| panic!("open: {e}"));
+        store
+            .upsert(account("a1"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut fresh = account("a1");
+        fresh.access_token = "new-token".to_owned();
+        assert!(
+            store
+                .upsert_existing(fresh)
+                .unwrap_or_else(|e| panic!("{e}")),
+            "an existing account is replaced"
+        );
+        assert_eq!(
+            store.get("a1").map(|a| a.access_token.as_str()),
+            Some("new-token")
+        );
+
+        // The operator removes it while a browser prompt is still open.
+        store.remove("a1").unwrap_or_else(|e| panic!("{e}"));
+        let mut late = account("a1");
+        late.access_token = "late-token".to_owned();
+        assert!(
+            !store
+                .upsert_existing(late)
+                .unwrap_or_else(|e| panic!("{e}")),
+            "a removed account is not re-added"
+        );
+        assert!(store.get("a1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

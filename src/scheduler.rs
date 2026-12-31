@@ -74,9 +74,11 @@ impl Scheduler {
 
     /// Runs the loop until `shutdown` is cancelled.
     ///
-    /// The welfare rhythm is a Beijing-time due scan; auto mode's credit sweep
-    /// shares the same minute tick so a stale balance is refreshed without
-    /// another task.
+    /// The welfare rhythm is a Beijing-time due scan; token renewal and auto
+    /// mode's credit sweep share the same minute tick so credentials stay
+    /// usable and a stale balance is refreshed without another task. Token
+    /// renewal runs even when welfare is disabled: `WB_WELFARE_ENABLED=false`
+    /// turns off reward claiming, not credential maintenance.
     ///
     /// # Errors
     ///
@@ -90,6 +92,11 @@ impl Scheduler {
             );
         } else {
             tracing::info!("the welfare loop is disabled (WB_WELFARE_ENABLED=false)");
+        }
+        // Renewal is independent of the welfare switch: an API-only process
+        // with no reward claiming still has to keep its tokens alive.
+        if let Err(err) = self.refresh_tokens_if_due().await {
+            tracing::warn!("the initial token refresh failed: {err}");
         }
         // Auto mode's first conversation should not have to guess from a
         // missing snapshot; put the first sweep before the minute wait.
@@ -110,6 +117,9 @@ impl Scheduler {
                 }
                 () = tokio::time::sleep(TICK) => {}
             }
+            if let Err(err) = self.refresh_tokens_if_due().await {
+                tracing::warn!("the token refresh pass failed: {err}");
+            }
             if self.settings.welfare_enabled()
                 && let Err(err) = self.cycle().await
             {
@@ -121,13 +131,47 @@ impl Scheduler {
         }
     }
 
-    /// Runs one due pass over the pool.
+    /// Refreshes every account whose token is inside the renew window.
     ///
-    /// A token near expiry is refreshed first; then each account with due
-    /// routines gets only the still-due subset. The invariant is that every
-    /// call to this method re-derives the work from the current Beijing clock
-    /// and the persisted per-account progress, so a delayed tick, a restart, or
-    /// a long previous cycle cannot lose a day by missing an exact hour.
+    /// This runs on its own minute cadence regardless of the welfare switch,
+    /// so a deployment that only serves API traffic still renews credentials.
+    /// Accounts are staggered by the fixed two-second pace, and a failed
+    /// attempt waits [`FAILED_TOKEN_REFRESH_RETRY`] before the next try.
+    async fn refresh_tokens_if_due(&self) -> Result<()> {
+        let accounts = self.pool.list()?;
+        let live: HashSet<String> = accounts.iter().map(|account| account.uid.clone()).collect();
+        let due: Vec<Account> = accounts
+            .into_iter()
+            .filter(|account| self.token_refresh_due(account))
+            .collect();
+        if due.is_empty() {
+            if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+                attempts.retain(|uid, _| live.contains(uid));
+            }
+            return Ok(());
+        }
+        let client = HttpClient::new()?;
+        let mut worked = false;
+        for mut account in due {
+            if worked {
+                tokio::time::sleep(ACCOUNT_STAGGER).await;
+            }
+            worked = true;
+            self.refresh(&mut account, &client).await;
+        }
+        if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+            attempts.retain(|uid, _| live.contains(uid));
+        }
+        Ok(())
+    }
+
+    /// Runs one due pass over the welfare routines.
+    ///
+    /// Each account with due routines gets only the still-due subset. The
+    /// invariant is that every call to this method re-derives the work from the
+    /// current Beijing clock and the persisted per-account progress, so a
+    /// delayed tick, a restart, or a long previous cycle cannot lose a day by
+    /// missing an exact hour.
     async fn cycle(&self) -> Result<()> {
         let accounts = self.pool.list()?;
         if accounts.is_empty() {
@@ -136,7 +180,7 @@ impl Scheduler {
         let now = clock::beijing_now();
         let has_work = accounts
             .iter()
-            .any(|account| self.token_refresh_due(account) || welfare_work_pending(account, &now));
+            .any(|account| welfare_work_pending(account, &now));
         if !has_work {
             return Ok(());
         }
@@ -144,24 +188,18 @@ impl Scheduler {
         // Re-read under the run lock: a manual welfare call or another tick may
         // have just persisted progress for some accounts.
         let accounts = self.pool.list()?;
-        let live: HashSet<String> = accounts.iter().map(|account| account.uid.clone()).collect();
         let client = HttpClient::new()?;
         let runner = WelfareRunner::with_gap(client.clone(), self.settings.welfare_gap);
         let mut worked = false;
-        for mut account in accounts {
+        for account in accounts {
             let now = clock::beijing_now();
-            let refresh_due = self.token_refresh_due(&account);
-            let due_before_refresh = welfare_work_pending(&account, &now);
-            if !refresh_due && !due_before_refresh {
+            if !welfare_work_pending(&account, &now) {
                 continue;
             }
             if worked {
                 tokio::time::sleep(ACCOUNT_STAGGER).await;
             }
             worked = true;
-            if refresh_due {
-                self.refresh(&mut account, &client).await;
-            }
             let now = clock::beijing_now();
             let day = clock::day_key(&now);
             if !schedule::attempt_window_open(&now) || !account.task_ready() {
@@ -181,15 +219,12 @@ impl Scheduler {
                 outcome.failed
             );
         }
-        if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
-            attempts.retain(|uid, _| live.contains(uid));
-        }
         Ok(())
     }
 
     /// Whether one account's token is near expiry and has no recent attempt.
     fn token_refresh_due(&self, account: &Account) -> bool {
-        if account.token_expired || !account.needs_refresh() {
+        if account.token_expired || account.refresh_token.is_empty() || !account.needs_refresh() {
             return false;
         }
         self.last_token_refresh_attempts
@@ -455,6 +490,15 @@ mod tests {
         let mut account = account();
         account.expires_at = crate::throttle::now_secs() + 60;
         account.token_expired = true;
+        assert!(!scheduler.token_refresh_due(&account));
+    }
+
+    #[test]
+    fn an_account_without_a_refresh_token_is_not_proactively_refreshed() {
+        let scheduler = test_scheduler();
+        let mut account = account();
+        account.expires_at = crate::throttle::now_secs() + 60;
+        account.refresh_token.clear();
         assert!(!scheduler.token_refresh_due(&account));
     }
 

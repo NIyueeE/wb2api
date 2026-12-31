@@ -178,9 +178,9 @@ validates before saving. A pool-mode change clears conversation bindings.
 | `DELETE` | `/admin/accounts/{uid}` | retire and delete the credential; `204` |
 | `POST` | `/admin/accounts/{uid}/refresh` | rotate one account's tokens |
 | `POST` | `/admin/accounts/refresh` | rotate every account that needs it |
-| `GET` | `/admin/login` | pending device-code logins for a reloaded panel |
-| `POST` | `/admin/login` | start a device-code login |
-| `GET` | `/admin/login/{state}` | poll one login (`pending`, `completed`, `expired`, `failed`) |
+| `GET` | `/admin/login` | pending device-code logins for a reloaded panel, with the target `uid` for a re-login |
+| `POST` | `/admin/login` | start a device-code login; an optional `uid` reconnects that existing account |
+| `GET` | `/admin/login/{state}` | poll one login (`pending`, `completed`, `expired`, `failed`; `mismatch: true` when a re-login approves another account) |
 | `DELETE` | `/admin/login/{state}` | cancel one login |
 | `POST` | `/admin/welfare` | run a welfare cycle or selected routines now; reports `completed`, `deferred` and `failed` |
 
@@ -292,7 +292,10 @@ sheet.
   affected model with its remaining window when expanded; a model parked by a
   full upstream quota window shows a “quota exhausted” chip and the affected
   models/reset times in the expanded detail; an account-wide cooldown shows its
-  remaining seconds in the state chip. The
+  remaining seconds in the state chip. An account in the `login expired` or
+  `token expired` state shows a primary “Sign in again” button in the row and a
+  matching notice in the expanded detail; the same action is in the overflow
+  menu for every account. The
   rows are ordered by priority (highest first) and each row carries a
   drag handle: dragging a block above or below another (or focusing a handle
   and pressing ↑/↓) moves it and saves descending integer priorities (+100 at
@@ -308,7 +311,10 @@ sheet.
   starts explicitly, shows the authorization URL with open/copy controls, polls
   every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts
   pasted JSON or a `.json` file; the credential is sent only to the gateway and
-  cleared from the form.
+  cleared from the form. The same dialog handles a targeted re-login: opened
+  with an account, it shows only the device-code pane, posts that `uid`, and
+  reports success as replacing that account; approving a different account
+  reports a mismatch and stores nothing.
 - **Activity tasks**: each task-enabled personal China account shows its
   persistent growth-task ledger inside its expanded detail, and the collapsed
   account row carries a compact summary (not checked, none pending, or

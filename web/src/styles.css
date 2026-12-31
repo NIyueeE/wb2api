@@ -1173,6 +1173,15 @@ pre,
   margin-top: 1px;
 }
 
+.detail-error > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.detail-error > .btn {
+  flex: none;
+}
+
 .detail-error-label {
   display: block;
   margin-bottom: 2px;
