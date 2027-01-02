@@ -239,7 +239,7 @@ the summary.
 |--------|------|---------|
 | `GET` | `/admin/pool` | mode, effective account order, bindings and restriction hold |
 | `PATCH` | `/admin/pool` | set mode, `clearAffinity`, `clearRestrictionHold` |
-| `GET` | `/admin/models` | fresh upstream catalogue with provenance, rates, limits and capabilities |
+| `GET` | `/admin/models` | fresh upstream catalogue with provenance, rates, limits, input types and reasoning controls |
 | `GET` | `/admin/models-config` | advertised-model list plus catalogue preview |
 | `POST` | `/admin/models-config` | replace the advertised-model list |
 | `DELETE` | `/admin/models-config` | advertise everything again |
@@ -360,9 +360,11 @@ sheet.
   note), welfare automation switch and model manager. The model manager loads
   the fresh catalogue and the current list, supports search, preserves stale
   selections, and saves an explicit list or "Show all". Each model shows its
-  context/output limits and vision/tool/reasoning capabilities below the name,
-  with the catalogue source and fetch time at the top; metadata the catalogue
-  omits is not invented.
+  input modalities and thinking-effort controls (selectable levels with the
+  default and whether thinking can be disabled, or a pinned single level) on
+  one line, and its context/output limits with tool/reasoning capabilities on
+  the next, with the catalogue source and fetch time at the top; metadata the
+  catalogue omits is not invented.
 - **Runtime overview**: a compact card below service settings shows since-start
   chat request and failure counts, input/output token totals, in-flight
   requests (including the panel's own polling), uptime, the busiest models by

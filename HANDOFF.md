@@ -66,6 +66,21 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2027-01-02)
 
+- **The model manager surfaces input modalities and thinking-effort controls
+  (unreleased).** A live `/v3/config` read on 2027-01-02 showed all 25
+  advertised CLI models accepting images (`supportsImages: true`) and carrying
+  a per-model `reasoning` object: 21 publish `supportedEfforts` (11×
+  `low/high/max`, 1× `low/high/xhigh`, 5× `low/medium/high/xhigh/max`, 1×
+  `high/xhigh`, 3× `high` only) and 4 publish a pinned `effort`
+  (`fast-model`/`balanced-model`/`deep-model` at `medium`, `mimo-v2.6-pro` at
+  `high`). The catalogue now exposes `input_modalities`, `reasoning_efforts`,
+  `reasoning_default_effort`, `reasoning_fixed_effort` and
+  `reasoning_can_disable` (the reference's field names); `/v1/models` and
+  `/admin/models` carry them, and the console lists the input types plus the
+  thinking-level count/list (with default and whether thinking can be disabled)
+  on the first metadata line. The bundled snapshot supplies the same controls
+  for rows the live catalogue still lists; rows it no longer lists stay unknown
+  rather than guessed.
 - **Login expiry was investigated against the live upstream and the renewal /
   revalidation path hardened (unreleased).** Live probes: a valid refresh
   succeeds with the current request headers; the access token lives 28 days and
@@ -103,7 +118,7 @@ the scope was later extended for the planned control panel:
   manual credit sweeps share the eligibility rule with the snapshot refresh.
   The runtime overview shows the top four models/accounts plus a summed “N
   more not shown” note and explains that account tallies only cover attributed
-  requests. Tests at this point: **575 unit + 119 router + 5 CLI + 58 Bun**;
+  requests. Tests at this point: **579 unit + 119 router + 5 CLI + 61 Bun**;
   `githooks/check-docs`, `bun run check` and the full Rust test suite passed;
   `cargo clippy` and the complete `just check` run still need a final pass on a
   less loaded machine before committing.
@@ -836,7 +851,12 @@ persistent window files, and the SQLite re-login table. Live probes confirmed
 the refresh request shape works unchanged; the reference's extra refresh headers
 (`X-CodeBuddy-Request`, `Accept-Language`, `X-Enterprise-Id`) were not added
 because the probes showed no difference and enterprise accounts remain
-unverified.
+unverified. The same pass absorbed the reference's reasoning-metadata shape:
+`reasoning_efforts`, `reasoning_default_effort`, `reasoning_can_disable`, the
+pinned `reasoning_fixed_effort`, and the field-level merge that treats a live
+bare `effort` as the default when the bundled row knows the model is selectable
+(`merge_reasoning`); input modalities stay `["text"]` plus `image` from
+`supportsImages`/`disabledMultimodal`.
 
 ## Reference review (2026-12-31)
 
@@ -953,6 +973,12 @@ Residual differences are listed under Open threads rather than hidden.
 
 ## Open threads
 
+- **Bundled snapshot rows the live catalogue no longer lists have unknown
+  thinking-effort metadata.** Rows present in the live `/v3/config` on
+  2027-01-02 carry their efforts; older snapshot-only rows (`auto`, `hy4free`,
+  `hy3`, `hy3-x`, `glm-5.2`, `space-bunny`, `kimi-k3-1`, `step-5-preview`) show
+  the thinking level as unknown in the dialog until the upstream publishes them
+  again.
 - **A persistent write failure after a token rotation can still strand a
   credential.** `refresh_for` retries the persist three times and logs an
   explicit error when it still fails, but the upstream has already consumed the
@@ -1060,6 +1086,31 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2027-01-02 model manager metadata)
+
+- **Live catalogue shape.** A live `/v3/config` read with the stored account
+  returned 81 metadata rows; the `cli` agent advertises 25. All 25 have
+  `supportsImages: true`; reasoning controls split into 21 with
+  `supportedEfforts` (11× `low/high/max`, 1× `low/high/xhigh`, 5×
+  `low/medium/high/xhigh/max`, 1× `high/xhigh`, 3× `high` only) and 4 pinned
+  `effort` (`fast-model`/`balanced-model`/`deep-model` at `medium`,
+  `mimo-v2.6-pro` at `high`).
+- **Live API smoke.** A rebuilt gateway over a temporary accounts copy served
+  `/admin/models` with `source: remote` and 25 models; sample entries carried
+  `input_modalities: ["text","image"]`, `reasoning_efforts` (or
+  `reasoning_fixed_effort`), `reasoning_default_effort` and
+  `reasoning_can_disable`, and `/v1/models` exposed the same fields (for example
+  `deepseek-v4.1-flash`: three efforts `low/high/max`, default `high`, can
+  disable; `fast-model`: `reasoning_fixed_effort: "medium"`; `hy4std`:
+  `["high"]`). The smoke only read the catalogue and printed no credentials.
+- **Gates.** `cargo test` passed: **579 unit + 119 router + 5 CLI**. `bun run
+  check` passed: **61 Bun tests** plus strict TypeScript and Biome. `cargo fmt
+  --all -- --check`, `cargo machete`, `githooks/check-docs`, `githooks/check-secrets
+  HEAD`, `cargo audit -n` (one allowed `chrono` unmaintained warning), `cargo
+  deny check` and `cargo clippy --all-targets --all-features -- -D warnings`
+  passed. Not run: a live browser visual check (the dialog's pure summary
+  helpers are covered by Bun tests; the API fields were verified live).
 
 ## Verification record (2027-01-02 login expiry and live console waits)
 

@@ -338,6 +338,17 @@ export interface ModelEntry {
   supports_vision?: boolean;
   supports_tool_calls?: boolean;
   supports_reasoning?: boolean;
+  input_modalities?: string[];
+  modalities?: { input?: string[]; output?: string[] };
+  architecture?: {
+    input_modalities?: string[];
+    output_modalities?: string[];
+    modality?: string;
+  };
+  reasoning_efforts?: string[];
+  reasoning_fixed_effort?: string;
+  reasoning_default_effort?: string;
+  reasoning_can_disable?: boolean;
   capabilities?: {
     vision?: boolean;
     tool_calls?: boolean;

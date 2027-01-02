@@ -476,16 +476,28 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
   "supports_reasoning": true,
   "supports_tool_calls": true,
   "supports_vision": false,
+  "input_modalities": ["text"],
+  "reasoning_efforts": ["low", "high", "max"],
+  "reasoning_default_effort": "high",
+  "reasoning_can_disable": false,
   "context_length": 128000,
   "max_output_tokens": 8192
 }
 ```
 
+`input_modalities` 是 `["text"]` 或 `["text", "image"]`，由目录的
+`supportsImages` 与 `disabledMultimodal` 推出。思考控制来自每个模型的
+`reasoning` 对象：`reasoning_efforts` 列出可选档位（`supportedEfforts`），
+`reasoning_default_effort` 是默认档，`reasoning_fixed_effort` 在没有可选列表时
+给出固定单档（例如 `fast-model` 别名的 `medium`），`reasoning_can_disable` 只在
+目录给出 `canDisableThinking` 时出现。目录三者都没有的模型按未知上报，而不是编造。
+
 `/v1/models` 没有能力字段的标准，所以这些标志按常见客户端会读的各种写法都发了
 一份（`capabilities`、`abilities`、`supports_*`、`input_modalities` 等）。
 
 上游够不着的时候——冷启动没网，或者没有能服务该区域的账号——网关用一次真实抓取
-留下的内置快照（17 个 id，2026-11-10 取的）应答，而不是回一个空列表，免得客户端
+留下的内置快照（17 个 id，2026-11-10 取的；对实时目录仍在列的行，思考控制在
+2027-01-02 重新抓取过）应答，而不是回一个空列表，免得客户端
 以为"这个实例没有模型"直接放弃。快照连倍率和 token 上限一起带，所以冷启动也能给
 模型标价，不只是点名；目录没发布倍率的那一个模型报的是未知，永远不是免费。实时抓
 取永远优先；快照是地板，不是天花板。
@@ -527,6 +539,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
  "models":[{"id":"glm-5.3","context_length":1000000,
             "max_output_tokens":64000,"vision":true,
             "tool_calls":true,"reasoning":true,
+            "input_modalities":["text","image"],
+            "reasoning_efforts":["low","high","max"],
+            "reasoning_default_effort":"high",
+            "reasoning_can_disable":false,
             "credits":"x0.34 credits","creditMultiplier":0.34,
             "isFree":false}],
  "counts":{"models":27,"priced":19,"free":0}}
@@ -540,9 +556,11 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 倍率变化对 `/v1/models` 生效最多等五分钟；`/admin/models` 立即抓，而且因为目录是
 共享的，它会把新鲜答案留在公共路由读的那份缓存里。
 
-同一批条目还带有上游目录里的上下文/输出上限以及图片、工具调用、推理标志（缺失
-字段按项回退到内置快照）。展示模型对话框会在每个模型名下列出这些参数，并在顶部
-标明目录来源与抓取时间；合并后的目录仍然没有的字段会被省略，而不是猜测。
+同一批条目还带有上游目录里的上下文/输出上限、输入类型、工具调用、推理标志（缺失
+字段按项回退到内置快照），以及上面说明的思考控制。展示模型对话框会在第一行列出
+输入类型与思考档位数/档位列表（含默认档和是否可关闭），第二行列上下文/输出上限与
+工具、推理标志，并在顶部标明目录来源与抓取时间；合并后的目录仍然没有的字段会被
+省略，而不是猜测。
 
 ### 选择对外显示哪些模型
 

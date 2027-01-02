@@ -35,6 +35,17 @@ pub struct ModelEntry {
     pub tool_calls: bool,
     /// Whether the model produces a reasoning trace.
     pub reasoning: bool,
+    /// The reasoning effort levels the catalogue says are selectable.
+    ///
+    /// Empty when the catalogue publishes no selectable list; the model is then
+    /// either pinned to [`Self::reasoning_fixed_effort`] or unknown.
+    pub reasoning_efforts: Vec<String>,
+    /// A single effort the model is pinned to when no selectable list exists.
+    pub reasoning_fixed_effort: Option<String>,
+    /// The effort the catalogue names as the default.
+    pub reasoning_default_effort: Option<String>,
+    /// Whether the catalogue says thinking may be disabled.
+    pub reasoning_can_disable: Option<bool>,
     /// The context window in tokens, when known.
     pub context_length: Option<i64>,
     /// The maximum output tokens, when known.
@@ -193,6 +204,7 @@ impl ModelEntry {
         item.insert("supports_reasoning".to_owned(), Value::Bool(self.reasoning));
         item.insert("vision".to_owned(), Value::Bool(self.vision));
         item.insert("multimodal".to_owned(), Value::Bool(self.vision));
+        insert_reasoning_controls(&mut item, self);
         item.insert(
             "abilities".to_owned(),
             serde_json::json!({
@@ -641,6 +653,110 @@ fn walk(node: &Value, out: &mut HashMap<String, Value>) {
     }
 }
 
+/// Reasoning controls merged from a live entry and the bundled row.
+struct ReasoningControls {
+    /// The selectable efforts, when the catalogue publishes a list.
+    efforts: Vec<String>,
+    /// A pinned effort when no selectable list is published.
+    fixed: Option<String>,
+    /// The default effort, when named.
+    default: Option<String>,
+    /// Whether thinking may be disabled, when named.
+    can_disable: Option<bool>,
+}
+
+/// Inserts the reasoning-control fields into a model entry.
+///
+/// The names mirror the reference implementation, so the catalogue, the public
+/// API and the console all speak one spelling for the same upstream facts.
+fn insert_reasoning_controls(item: &mut Map<String, Value>, entry: &ModelEntry) {
+    if !entry.reasoning_efforts.is_empty() {
+        item.insert(
+            "reasoning_efforts".to_owned(),
+            serde_json::json!(&entry.reasoning_efforts),
+        );
+    }
+    if let Some(effort) = &entry.reasoning_fixed_effort {
+        item.insert(
+            "reasoning_fixed_effort".to_owned(),
+            Value::String(effort.clone()),
+        );
+    }
+    if let Some(effort) = &entry.reasoning_default_effort {
+        item.insert(
+            "reasoning_default_effort".to_owned(),
+            Value::String(effort.clone()),
+        );
+    }
+    if let Some(flag) = entry.reasoning_can_disable {
+        item.insert("reasoning_can_disable".to_owned(), Value::Bool(flag));
+    }
+}
+
+/// Reads the reasoning controls from one live entry, falling back to the
+/// bundled row and merging a bare live `effort` the way the reference does.
+fn reasoning_controls(meta: &Value, known: Option<&SnapshotRow>) -> ReasoningControls {
+    // `supportedEfforts` lists selectable levels, while a bare `effort` pins
+    // the model to one level unless the bundled row knows the model is
+    // selectable (the live endpoint sometimes restates only the default). A
+    // model with neither is left unknown rather than guessed.
+    let reasoning_meta = meta.get("reasoning").cloned().unwrap_or(Value::Null);
+    let live_efforts: Vec<String> = reasoning_meta
+        .get("supportedEfforts")
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
+    let live_fixed = text(&reasoning_meta, "effort");
+    let live_default = text(&reasoning_meta, "defaultEffort");
+    let live_can_disable = reasoning_meta
+        .get("canDisableThinking")
+        .and_then(Value::as_bool);
+    let known_efforts: Vec<String> = known.map_or_default(|row| {
+        row.reasoning_efforts
+            .iter()
+            .map(|effort| (*effort).to_owned())
+            .collect()
+    });
+    let known_fixed = known
+        .map(|row| row.reasoning_fixed_effort)
+        .and_then(optional_str);
+    let known_default = known
+        .map(|row| row.reasoning_default_effort)
+        .and_then(optional_str);
+    let known_can_disable = known.and_then(|row| row.reasoning_can_disable);
+    let (efforts, fixed, default) = if !live_efforts.is_empty() {
+        let default = if !live_default.is_empty() {
+            Some(live_default)
+        } else if !live_fixed.is_empty() {
+            Some(live_fixed)
+        } else {
+            known_default
+        };
+        (live_efforts, None, default)
+    } else if !live_fixed.is_empty() {
+        if known_efforts.is_empty() {
+            (Vec::new(), Some(live_fixed), known_default)
+        } else {
+            (known_efforts, None, Some(live_fixed))
+        }
+    } else {
+        (known_efforts, known_fixed, known_default)
+    };
+    ReasoningControls {
+        efforts,
+        fixed,
+        default,
+        can_disable: live_can_disable.or(known_can_disable),
+    }
+}
+
 /// Builds one entry from an id and its metadata.
 fn entry_from(id: &str, meta: &Value) -> ModelEntry {
     let known = BUNDLED_CN.iter().find(|row| row.id == id);
@@ -679,6 +795,12 @@ fn entry_from(id: &str, meta: &Value) -> ModelEntry {
         .and_then(Value::as_bool)
         .or_else(|| known.map(|row| row.reasoning))
         .unwrap_or(false);
+    let ReasoningControls {
+        efforts: reasoning_efforts,
+        fixed: reasoning_fixed_effort,
+        default: reasoning_default_effort,
+        can_disable: reasoning_can_disable,
+    } = reasoning_controls(meta, known);
     let context_length = meta
         .get("maxInputTokens")
         .and_then(Value::as_i64)
@@ -702,6 +824,10 @@ fn entry_from(id: &str, meta: &Value) -> ModelEntry {
         vision,
         tool_calls,
         reasoning,
+        reasoning_efforts,
+        reasoning_fixed_effort,
+        reasoning_default_effort,
+        reasoning_can_disable,
         context_length,
         max_output_tokens,
         // The rate is a string on the catalogue, not a number: `x0.34 credits`.
@@ -718,6 +844,11 @@ fn text(value: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// A non-empty static string as an owned option.
+fn optional_str(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// The live model list, changeable while the gateway runs.
@@ -829,6 +960,14 @@ pub fn bundled(_realm: Realm) -> Vec<ModelEntry> {
             vision: row.vision,
             tool_calls: row.tool_calls,
             reasoning: row.reasoning,
+            reasoning_efforts: row
+                .reasoning_efforts
+                .iter()
+                .map(|effort| (*effort).to_owned())
+                .collect(),
+            reasoning_fixed_effort: optional_str(row.reasoning_fixed_effort),
+            reasoning_default_effort: optional_str(row.reasoning_default_effort),
+            reasoning_can_disable: row.reasoning_can_disable,
             context_length: Some(row.context_length),
             max_output_tokens: Some(row.max_output_tokens),
             // The rate travels with the snapshot: a cold start that can name
@@ -862,9 +1001,21 @@ struct SnapshotRow {
     vision: bool,
     /// Whether the model accepts tool definitions.
     tool_calls: bool,
+    /// The selectable reasoning efforts published for the model.
+    reasoning_efforts: &'static [&'static str],
+    /// A pinned reasoning effort when no selectable list was published.
+    reasoning_fixed_effort: &'static str,
+    /// The default reasoning effort, when published.
+    reasoning_default_effort: &'static str,
+    /// Whether thinking may be disabled, when published.
+    reasoning_can_disable: Option<bool>,
 }
 
 /// The bundled China catalogue, taken from a live fetch on 2026-11-10.
+///
+/// Reasoning-effort controls for the rows the catalogue still lists were
+/// refreshed from a live fetch on 2027-01-02; rows the live catalogue no
+/// longer lists keep them unknown rather than guessed.
 const BUNDLED_CN: &[SnapshotRow] = &[
     SnapshotRow {
         id: "auto",
@@ -875,6 +1026,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "hy4free",
@@ -885,6 +1040,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "hy4std",
@@ -895,6 +1054,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["high"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "hy3",
@@ -905,6 +1068,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "hy3-x",
@@ -915,6 +1082,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "deepseek-v4.1-flash",
@@ -925,6 +1096,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
     },
     SnapshotRow {
         id: "glm-5.3",
@@ -935,6 +1110,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "glm-5.3-flash",
@@ -945,6 +1124,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "glm-5.2",
@@ -955,6 +1138,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "space-bunny",
@@ -965,6 +1152,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "minimax-m3.1-flash",
@@ -975,6 +1166,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "max",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "kimi-k3.1-pro",
@@ -985,6 +1180,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "kimi-k3-1",
@@ -995,6 +1194,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "kimi-k2.8-preview",
@@ -1005,6 +1208,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
     },
     SnapshotRow {
         id: "deepseek-v4-pro",
@@ -1015,6 +1222,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &["high", "xhigh"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
     },
     SnapshotRow {
         id: "step-5-preview",
@@ -1025,6 +1236,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
     SnapshotRow {
         id: "mimo-v2.6-pro",
@@ -1035,6 +1250,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "high",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
     },
 ];
 /// Current Unix time in seconds.
@@ -1115,6 +1334,96 @@ mod tests {
         assert!(enabled.vision);
     }
 
+    #[test]
+    fn reasoning_controls_are_read_from_the_catalogue_metadata() {
+        let payload = serde_json::json!({
+            "data": {
+                "agents": {"cli": {"models": ["m"]}},
+                "models": [{
+                    "id": "m",
+                    "supportsReasoning": true,
+                    "reasoning": {
+                        "supportedEfforts": ["low", "high", "max"],
+                        "defaultEffort": "high",
+                        "canDisableThinking": true,
+                    },
+                }],
+            }
+        });
+        let entries = parse_remote_catalog(&payload);
+        let entry = &entries[0];
+        assert!(entry.reasoning);
+        assert_eq!(entry.reasoning_efforts, ["low", "high", "max"]);
+        assert!(entry.reasoning_fixed_effort.is_none());
+        assert_eq!(entry.reasoning_default_effort.as_deref(), Some("high"));
+        assert_eq!(entry.reasoning_can_disable, Some(true));
+        let json = entry.to_json(0);
+        assert_eq!(
+            json["reasoning_efforts"],
+            serde_json::json!(["low", "high", "max"])
+        );
+        assert_eq!(json["reasoning_default_effort"], "high");
+        assert_eq!(json["reasoning_can_disable"], true);
+        assert!(json.get("reasoning_fixed_effort").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_bare_effort_is_a_pinned_level() {
+        let entry = entry_from(
+            "m",
+            &serde_json::json!({
+                "supportsReasoning": true,
+                "reasoning": {"effort": "medium"},
+            }),
+        );
+        assert_eq!(entry.reasoning_efforts.len(), 0);
+        assert_eq!(entry.reasoning_fixed_effort.as_deref(), Some("medium"));
+        assert!(entry.reasoning_default_effort.is_none());
+        let json = entry.to_json(0);
+        assert_eq!(json["reasoning_fixed_effort"], "medium");
+        assert!(json.get("reasoning_efforts").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_live_bare_effort_keeps_bundled_selectable_levels() {
+        // The desktop endpoint sometimes restates only the default effort for
+        // a model the bundled snapshot knows is selectable; the live effort is
+        // then the default, not a pin.
+        let payload = serde_json::json!({
+            "data": {
+                "agents": {"cli": {"models": ["glm-5.3"]}},
+                "models": [{
+                    "id": "glm-5.3",
+                    "supportsReasoning": true,
+                    "reasoning": {"effort": "low"},
+                }],
+            }
+        });
+        let entries = parse_remote_catalog(&payload);
+        let entry = &entries[0];
+        assert_eq!(entry.reasoning_efforts, ["low", "high", "max"]);
+        assert!(entry.reasoning_fixed_effort.is_none());
+        assert_eq!(entry.reasoning_default_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn bundled_rows_carry_reasoning_controls() {
+        let entries = bundled(Realm::Cn);
+        let deepseek = entries
+            .iter()
+            .find(|entry| entry.id == "deepseek-v4.1-flash")
+            .unwrap_or_else(|| panic!("bundled deepseek row"));
+        assert_eq!(deepseek.reasoning_efforts, ["low", "high", "max"]);
+        assert_eq!(deepseek.reasoning_default_effort.as_deref(), Some("high"));
+        assert_eq!(deepseek.reasoning_can_disable, Some(true));
+        let mimo = entries
+            .iter()
+            .find(|entry| entry.id == "mimo-v2.6-pro")
+            .unwrap_or_else(|| panic!("bundled mimo row"));
+        assert_eq!(mimo.reasoning_efforts.len(), 0);
+        assert_eq!(mimo.reasoning_fixed_effort.as_deref(), Some("high"));
+    }
+
     /// A catalogue with one seeded entry, as a fetch would have left it.
     fn seeded() -> ModelCatalog {
         let catalog = ModelCatalog::default();
@@ -1135,6 +1444,10 @@ mod tests {
                     vision: false,
                     tool_calls: false,
                     reasoning: false,
+                    reasoning_efforts: Vec::new(),
+                    reasoning_fixed_effort: None,
+                    reasoning_default_effort: None,
+                    reasoning_can_disable: None,
                     context_length: None,
                     max_output_tokens: None,
                     credits: None,
@@ -1195,6 +1508,10 @@ mod tests {
             vision: false,
             tool_calls: false,
             reasoning: false,
+            reasoning_efforts: Vec::new(),
+            reasoning_fixed_effort: None,
+            reasoning_default_effort: None,
+            reasoning_can_disable: None,
             context_length: None,
             max_output_tokens: None,
             credits: None,
@@ -1422,7 +1739,11 @@ mod tests {
             description: "desc".to_owned(),
             vision: true,
             tool_calls: true,
-            reasoning: false,
+            reasoning: true,
+            reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
+            reasoning_fixed_effort: None,
+            reasoning_default_effort: Some("high".to_owned()),
+            reasoning_can_disable: Some(true),
             context_length: Some(128_000),
             max_output_tokens: Some(4096),
             credits: None,
@@ -1436,6 +1757,16 @@ mod tests {
         assert_eq!(json["abilities"]["functionCall"], true);
         assert_eq!(json["context_length"], 128_000);
         assert_eq!(json["max_output_tokens"], 4096);
+        assert_eq!(
+            json["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+        assert_eq!(
+            json["reasoning_efforts"],
+            serde_json::json!(["low", "high"])
+        );
+        assert_eq!(json["reasoning_default_effort"], "high");
+        assert_eq!(json["reasoning_can_disable"], true);
     }
 
     #[test]
@@ -1501,6 +1832,9 @@ mod tests {
         assert!(entry.vision, "the bundled row knows vision");
         assert!(entry.tool_calls);
         assert!(entry.reasoning);
+        assert_eq!(entry.reasoning_efforts, ["low", "high", "max"]);
+        assert_eq!(entry.reasoning_default_effort.as_deref(), Some("high"));
+        assert_eq!(entry.reasoning_can_disable, Some(false));
         assert_eq!(entry.context_length, Some(1_000_000));
         assert!(entry.credits.as_ref().is_some_and(|rate| !rate.is_free()));
     }

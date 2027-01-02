@@ -546,10 +546,24 @@ from:
   "supports_reasoning": true,
   "supports_tool_calls": true,
   "supports_vision": false,
+  "input_modalities": ["text"],
+  "reasoning_efforts": ["low", "high", "max"],
+  "reasoning_default_effort": "high",
+  "reasoning_can_disable": false,
   "context_length": 128000,
   "max_output_tokens": 8192
 }
 ```
+
+`input_modalities` is `["text"]` or `["text", "image"]`, derived from the
+catalogue's `supportsImages` and `disabledMultimodal`. The reasoning controls
+come from the per-model `reasoning` object: `reasoning_efforts` lists the
+selectable levels (`supportedEfforts`), `reasoning_default_effort` is the
+default, `reasoning_fixed_effort` names a pinned single level when no selectable
+list exists (for example the `fast-model` alias's `medium`), and
+`reasoning_can_disable` appears when the catalogue names `canDisableThinking`.
+A model whose catalogue carries none of these is reported as unknown rather
+than guessed.
 
 ### What each model costs
 
@@ -591,6 +605,10 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
  "models":[{"id":"glm-5.3","context_length":1000000,
             "max_output_tokens":64000,"vision":true,
             "tool_calls":true,"reasoning":true,
+            "input_modalities":["text","image"],
+            "reasoning_efforts":["low","high","max"],
+            "reasoning_default_effort":"high",
+            "reasoning_can_disable":false,
             "credits":"x0.34 credits","creditMultiplier":0.34,
             "isFree":false}],
  "counts":{"models":27,"priced":19,"free":0}}
@@ -607,10 +625,13 @@ A rate change takes effect for `/v1/models` within five minutes; `/admin/models`
 fetches immediately and, because the catalogue is shared, leaves the fresh
 answer in the cache the public route reads.
 
-The same entries also carry the context/output limits and vision, tool-call and
-reasoning flags from the upstream catalogue (with the bundled snapshot as the
-field-level fallback). The advertised-models dialog shows them under each model
-name and labels the catalogue source and fetch time; fields the merged catalogue
+The same entries also carry the context/output limits, input modalities,
+tool-call and reasoning flags from the upstream catalogue (with the bundled
+snapshot as the field-level fallback), plus the reasoning controls described
+above. The advertised-models dialog shows the input types and the number/list of
+thinking levels (with the default and whether thinking can be disabled) on the
+first metadata line, and the limits with tool/reasoning flags on the second; it
+labels the catalogue source and fetch time, and fields the merged catalogue
 cannot supply are omitted rather than guessed.
 
 ### Choose which models are advertised
@@ -649,7 +670,8 @@ every spelling the common clients read (`capabilities`, `abilities`,
 
 When the upstream cannot be reached — a cold start with no network, or no account
 that can serve the region — the gateway answers from a bundled snapshot of the
-live catalogue (17 ids, taken on 2026-11-10) instead of an empty list, so a
+live catalogue (17 ids, taken on 2026-11-10; reasoning controls for the rows the
+live catalogue still lists were refreshed on 2027-01-02) instead of an empty list, so a
 client never concludes "this instance has no models" and gives up. The snapshot
 carries the rates and token limits the live fetch returned, so a cold start can
 price its models as well as name them — and the one model the catalogue

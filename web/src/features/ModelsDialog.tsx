@@ -15,28 +15,69 @@ const SOURCE_KEYS: Record<string, TranslationKey> = {
   none: "models.source.none",
 };
 
+const MODALITY_KEYS: Record<string, TranslationKey> = {
+  text: "models.modalities.text",
+  image: "models.modalities.image",
+  audio: "models.modalities.audio",
+  video: "models.modalities.video",
+};
+
+interface ModelMeta {
+  primary: string[];
+  secondary: string[];
+}
+
+/** Builds the visible metadata lines; the first carries input and thinking controls. */
 function modelMeta(
   entry: ModelEntry,
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
-): string[] {
-  const parts: string[] = [];
+): ModelMeta {
+  const primary: string[] = [];
+  const secondary: string[] = [];
   const summary = modelSummary(entry);
+  if (summary.inputs.length > 0) {
+    const modalities = summary.inputs
+      .map((modality) => {
+        const key = MODALITY_KEYS[modality];
+        return key ? t(key) : modality;
+      })
+      .join("+");
+    primary.push(t("models.inputs", { modalities }));
+  }
+  if (summary.reasoningEfforts.length > 0) {
+    const count = summary.reasoningEfforts.length;
+    let think = t(count === 1 ? "models.thinkEffortOne" : "models.thinkEfforts", {
+      count,
+      efforts: summary.reasoningEfforts.join("/"),
+    });
+    if (
+      summary.defaultEffort &&
+      (count > 1 || summary.defaultEffort !== summary.reasoningEfforts[0])
+    ) {
+      think += t("models.thinkDefault", { effort: summary.defaultEffort });
+    }
+    if (summary.canDisableThinking) {
+      think += t("models.thinkDisable");
+    }
+    primary.push(think);
+  } else if (summary.fixedEffort) {
+    primary.push(t("models.thinkFixed", { effort: summary.fixedEffort }));
+  } else if (summary.reasoning) {
+    primary.push(t("models.thinkUnknown"));
+  }
   if (summary.context) {
-    parts.push(t("models.context", { tokens: formatTokenCount(summary.context) }));
+    secondary.push(t("models.context", { tokens: formatTokenCount(summary.context) }));
   }
   if (summary.output) {
-    parts.push(t("models.maxOutput", { tokens: formatTokenCount(summary.output) }));
-  }
-  if (summary.vision) {
-    parts.push(t("models.vision"));
+    secondary.push(t("models.maxOutput", { tokens: formatTokenCount(summary.output) }));
   }
   if (summary.tools) {
-    parts.push(t("models.tools"));
+    secondary.push(t("models.tools"));
   }
   if (summary.reasoning) {
-    parts.push(t("models.reasoning"));
+    secondary.push(t("models.reasoning"));
   }
-  return parts;
+  return { primary, secondary };
 }
 
 export interface ModelsDialogProps {
@@ -278,6 +319,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                       : entry.credits !== undefined;
                   const rate = entry.credits ?? null;
                   const meta = modelMeta(entry, t);
+                  const metaTitle = [...meta.primary, ...meta.secondary].join(" · ");
                   return (
                     <label key={entry.id} className={`model-row${checked ? " is-selected" : ""}`}>
                       <input
@@ -296,9 +338,14 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                             <span className="model-id mono">{entry.id}</span>
                           ) : null}
                         </span>
-                        {meta.length > 0 ? (
-                          <span className="model-meta" title={meta.join(" · ")}>
-                            {meta.join(" · ")}
+                        {meta.primary.length > 0 ? (
+                          <span className="model-meta" title={metaTitle}>
+                            {meta.primary.join(" · ")}
+                          </span>
+                        ) : null}
+                        {meta.secondary.length > 0 ? (
+                          <span className="model-meta" title={metaTitle}>
+                            {meta.secondary.join(" · ")}
                           </span>
                         ) : null}
                         {entry.description ? (

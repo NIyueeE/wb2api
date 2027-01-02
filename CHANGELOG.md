@@ -24,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   login; a genuinely dead refresh token is refused again and stays parked.
   “Refresh all tokens” also includes refused credentials and tokens with no
   known expiry, while the per-account refresh action already attempted them.
+- **The model manager shows what a model accepts and how many thinking levels
+  it has.** Catalogue entries now always carry `input_modalities` (`text`, plus
+  `image` when the upstream `supportsImages` is on and `disabledMultimodal` is
+  not) and the reasoning controls from `/v3/config`:
+  `reasoning_efforts` (the selectable levels), `reasoning_default_effort`,
+  `reasoning_fixed_effort` (a pinned single level when no list is published)
+  and `reasoning_can_disable`. The advertised-models dialog shows the input
+  types and the thinking-level count/list (with default and whether thinking
+  can be disabled) on its first metadata line, with limits and tool/reasoning
+  flags on the second. The bundled snapshot carries the same controls for the
+  rows the live catalogue still lists.
 
 ### Fixed
 

@@ -81,7 +81,8 @@ What the crate does:
   adds accounts by device-code login or import, reconnects an expired account
   in place, manages the pool live, creates
   and revokes API keys, edits pool mode, welfare automation and advertised
-  models (showing each model's context/output limits and capabilities), runs
+  models (showing each model's input types, thinking-effort levels,
+  context/output limits and capabilities), runs
   welfare by hand, shows a since-start runtime overview (including per-account
   upstream-reported credit use) and exposes a live log tail with route stats,
   model cooldowns, quota windows and read-only deployment info. Sign-in can
