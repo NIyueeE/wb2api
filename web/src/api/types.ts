@@ -359,7 +359,9 @@ export interface ModelEntry {
 export interface ModelsResponse {
   realm: string;
   source: string;
+  stale?: boolean;
   fetchedAt: number;
+  snapshotDate?: string;
   models: ModelEntry[];
   counts: { models: number; priced: number; free: number };
 }

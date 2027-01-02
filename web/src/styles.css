@@ -2417,6 +2417,46 @@ pre,
   margin-top: 5px;
 }
 
+.models-notice {
+  margin: 2px 0;
+}
+
+.model-stale {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.model-stale-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--warn);
+}
+
+.model-stale-list {
+  max-height: min(24vh, 180px);
+}
+
+.model-row.is-stale {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.model-row.is-stale:not(.is-selected) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.model-row.is-stale:not(.is-selected):hover {
+  background: var(--surface-subtle);
+}
+
 .model-rate {
   display: flex;
   align-items: center;

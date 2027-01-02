@@ -33,6 +33,7 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Err(err) => return admin::server_error(err.to_string()),
     };
     let (source, fetched_at) = state.catalog.provenance(realm).unwrap_or(("none", 0));
+    let is_stale = state.catalog.stale(realm).unwrap_or(false);
     let data: Vec<serde_json::Value> = entries
         .iter()
         .map(|entry| entry.to_json(fetched_at / 1000))
@@ -48,7 +49,9 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
     Json(serde_json::json!({
         "realm": realm.as_str(),
         "source": source,
+        "stale": is_stale,
         "fetchedAt": fetched_at,
+        "snapshotDate": crate::catalog::BUNDLED_SNAPSHOT_DATE,
         "models": data,
         "counts": {
             "models": data.len(),

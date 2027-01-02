@@ -496,11 +496,10 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 一份（`capabilities`、`abilities`、`supports_*`、`input_modalities` 等）。
 
 上游够不着的时候——冷启动没网，或者没有能服务该区域的账号——网关用一次真实抓取
-留下的内置快照（17 个 id，2026-11-10 取的；对实时目录仍在列的行，思考控制在
-2027-01-02 重新抓取过）应答，而不是回一个空列表，免得客户端
-以为"这个实例没有模型"直接放弃。快照连倍率和 token 上限一起带，所以冷启动也能给
-模型标价，不只是点名；目录没发布倍率的那一个模型报的是未知，永远不是免费。实时抓
-取永远优先；快照是地板，不是天花板。
+留下的内置快照（25 个 id，2027-01-02 取的）应答，而不是回一个空列表，免得客户端
+以为"这个实例没有模型"直接放弃。快照连倍率、token 上限和思考控制一起带，所以冷
+启动也能给模型标价、描述，不只是点名；它就是目录当时在列的清单，不再发布的 id 已经
+移除。实时抓取永远优先；快照是地板，不是天花板。
 
 ### 每个模型花多少
 
@@ -509,11 +508,11 @@ curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models
 
 ```bash
 curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models \
-  | grep -A2 deepseek-v4-flash
+  | grep -A2 deepseek-v4.1-flash
 ```
 
 ```json
-{"id":"deepseek-v4-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
+{"id":"deepseek-v4.1-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
 ```
 
 三个键，而第三个要小心读：
@@ -535,23 +534,27 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 ```
 
 ```json
-{"realm":"cn","source":"remote","fetchedAt":1794278917000,
- "models":[{"id":"glm-5.3","context_length":1000000,
+{"realm":"cn","source":"remote","stale":false,
+ "fetchedAt":1798859449000,"snapshotDate":"2027-01-02",
+ "models":[{"id":"glm-5.3","name":"GLM-5.3","context_length":1000000,
             "max_output_tokens":64000,"vision":true,
-            "tool_calls":true,"reasoning":true,
+            "supports_tool_calls":true,"supports_reasoning":true,
             "input_modalities":["text","image"],
             "reasoning_efforts":["low","high","max"],
             "reasoning_default_effort":"high",
             "reasoning_can_disable":false,
-            "credits":"x0.34 credits","creditMultiplier":0.34,
+            "credits":"x0.69","creditMultiplier":0.69,
             "isFree":false}],
- "counts":{"models":27,"priced":19,"free":0}}
+ "counts":{"models":25,"priced":25,"free":1}}
 ```
 
-`source` 说明答案从哪来——上游答了就是 `remote`，没答、由冷启动快照顶上的就是
-`bundled`。内置快照不带倍率，所以由它应答的网关上每个模型都是未标价；这是诚实的
-答案，不是该靠猜测填上的空缺。`counts` 把三种情况汇总，面板不用遍历列表就能显示
-"27 个模型里 19 个有标价"。
+`source` 说明这些行从哪来——上游曾经答过就是 `remote`，本轮没有任何远程答案、由
+冷启动快照顶上的是 `bundled`。`stale` 为 `true` 表示最近一次刷新失败：`source`
+是 `remote` 时这些行是上次成功的实时目录，`fetchedAt` 是当时的抓取时间；由快照
+应答时 `fetchedAt` 是快照的日期。`snapshotDate` 用纯日期写出快照是哪天取的，好让
+面板说明这份兜底有多旧。快照带着那次实时抓取返回的倍率和 token 上限，所以冷启动
+也能标价、不只点名；目录条目没有发布可读倍率的模型仍然报未知，绝不会报成免费。
+`counts` 把三种情况汇总，面板不用遍历列表就能显示“25 个模型里 25 个有标价”。
 
 倍率变化对 `/v1/models` 生效最多等五分钟；`/admin/models` 立即抓，而且因为目录是
 共享的，它会把新鲜答案留在公共路由读的那份缓存里。
@@ -559,24 +562,25 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 同一批条目还带有上游目录里的上下文/输出上限、输入类型、工具调用、推理标志（缺失
 字段按项回退到内置快照），以及上面说明的思考控制。展示模型对话框会在第一行列出
 输入类型与思考档位数/档位列表（含默认档和是否可关闭），第二行列上下文/输出上限与
-工具、推理标志，并在顶部标明目录来源与抓取时间；合并后的目录仍然没有的字段会被
-省略，而不是猜测。
+工具、推理标志，并在顶部标明目录来源与抓取时间；快照应答会显示快照日期和警告，
+不会把快照说成刚刚抓取；刷新失败会说明显示的是上次成功的目录。合并后的目录仍然
+没有的字段会被省略，而不是猜测。
 
 ### 选择对外显示哪些模型
 
 `/v1/models` 列的是目录里的全部。想只显示一部分——因为客户端的选择器里六个条目
-比二十七个好用——就设一份列表：
+比二十五个好用——就设一份列表：
 
 ```bash
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' \
-  -d '{"models":["glm-5.3","deepseek-v4-flash","hy3"]}' \
+  -d '{"models":["glm-5.3","deepseek-v4.1-flash","minimax-m4"]}' \
   http://127.0.0.1:8788/admin/models-config
 ```
 
 ```json
-{"models":["glm-5.3","deepseek-v4-flash","hy3"],"advertising":"listed",
- "shown":3,"total":27}
+{"models":["glm-5.3","deepseek-v4.1-flash","minimax-m4"],"advertising":"listed",
+ "shown":3,"total":25}
 ```
 
 条目是一个精确的模型 id，或者一个以 `*` 结尾的前缀，所以 `glm-5*` 覆盖整个家族，
@@ -587,6 +591,13 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 两件事值得知道。一个什么都没匹配上的列表会显示**空**，所以打错字表现出来的是空的
 选择器，而不是悄悄显示全部。而且这是一个*显示*过滤器：没被显示的模型仍然答得出
 点名它的请求，所以把一个模型从选择器里藏掉，不会弄坏已经知道它 id 的客户端。
+
+以前保存、但当前目录里已经不存在的条目属于已失效选择。它不可能把模型放进
+`/v1/models`——过滤器只保留目录里的条目——对话框会把这些条目单独列在“已失效”区里，
+每条带着原来的勾选框，而不是只给一个计数。取消勾选并保存才是移除它的方式；抓取
+本身不会自动删除已保存的选择。只有目录里实际存在的模型才计入“已选 N / M”。
+`前缀*` 规则会展开显示，并在它匹配的模型全部保持勾选时继续作为规则保存；取消其中
+任何一个后保存，剩下的模型按 id 写出。
 
 `GET /admin/config` 报告这个进程解析出来的、面向运维的设置，密钥只给个数不给值：
 

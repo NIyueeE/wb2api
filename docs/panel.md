@@ -239,7 +239,7 @@ the summary.
 |--------|------|---------|
 | `GET` | `/admin/pool` | mode, effective account order, bindings and restriction hold |
 | `PATCH` | `/admin/pool` | set mode, `clearAffinity`, `clearRestrictionHold` |
-| `GET` | `/admin/models` | fresh upstream catalogue with provenance, rates, limits, input types and reasoning controls |
+| `GET` | `/admin/models` | fresh upstream catalogue with provenance, staleness, snapshot date, rates, limits, input types and reasoning controls |
 | `GET` | `/admin/models-config` | advertised-model list plus catalogue preview |
 | `POST` | `/admin/models-config` | replace the advertised-model list |
 | `DELETE` | `/admin/models-config` | advertise everything again |
@@ -358,12 +358,18 @@ sheet.
   a key is configured.
 - **Service settings**: pool-mode segmented control (with the binding-clearing
   note), welfare automation switch and model manager. The model manager loads
-  the fresh catalogue and the current list, supports search, preserves stale
-  selections, and saves an explicit list or "Show all". Each model shows its
-  input modalities and thinking-effort controls (selectable levels with the
-  default and whether thinking can be disabled, or a pinned single level) on
-  one line, and its context/output limits with tool/reasoning capabilities on
-  the next, with the catalogue source and fetch time at the top; metadata the
+  the fresh catalogue and the current list, supports search, and saves an
+  explicit list or "Show all". Each model shows its input modalities and
+  thinking-effort controls (selectable levels with the default and whether
+  thinking can be disabled, or a pinned single level) on one line, and its
+  context/output limits with tool/reasoning capabilities on the next. The
+  header names the catalogue source and fetch time; a bundled fallback shows the
+  snapshot date and a warning, and a failed refresh says it is showing the last
+  successful list rather than presenting it as fresh. Saved entries that match
+  no model in the current catalogue appear in a separate expired section with
+  their own checkboxes — unchecking and saving removes them — and only
+  current-catalogue models count toward "selected N of M"; a `prefix*` rule is
+  expanded for display and kept while its matches are unchanged. Metadata the
   catalogue omits is not invented.
 - **Runtime overview**: a compact card below service settings shows since-start
   chat request and failure counts, input/output token totals, in-flight

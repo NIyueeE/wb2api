@@ -266,7 +266,16 @@ export const zh = {
   "models.free": "免费",
   "models.paid": "计费",
   "models.unpriced": "未标价",
-  "models.stale": "已选但不在当前目录：{count} 个（保存时会保留）",
+  "models.staleTitle": "已失效的模型（{count}）",
+  "models.staleTitleUnknown": "不在当前目录中的已选模型（{count}）",
+  "models.staleChip": "已失效",
+  "models.staleChipUnknown": "未找到",
+  "models.staleHint":
+    "这些模型已不在官方当前目录中，不会出现在 /v1/models；取消勾选并保存即可移除。",
+  "models.staleHintUnknown":
+    "当前目录不是最新官方目录，无法确认它们是否已失效；它们不会出现在 /v1/models。取消勾选并保存即可移除。",
+  "models.patterns": "通配规则：{entries}",
+  "models.patternLabel": "通配规则",
   "models.emptySelection": "至少选择一个模型；若要展示全部，请点“全部展示”。",
   "models.saved": "展示模型已更新。",
   "models.noCatalogue": "当前没有可用的模型目录。",
@@ -287,6 +296,10 @@ export const zh = {
   "models.tools": "工具调用",
   "models.reasoning": "推理",
   "models.catalogue": "目录：{source} · 抓取于 {time}",
+  "models.catalogueBundled": "目录：内置快照 · 快照日期 {date}",
+  "models.snapshotWarning":
+    "无法从官方 API 获取当前目录；显示的是内置快照（{date}），不代表官方当前状态。",
+  "models.refreshWarning": "无法刷新官方目录；显示的是上次成功获取的目录，可能已过时。",
   "models.source.remote": "实时目录",
   "models.source.bundled": "内置快照",
   "models.source.none": "暂无目录",
@@ -713,7 +726,16 @@ export const en: Record<TranslationKey, string> = {
   "models.free": "Free",
   "models.paid": "Paid",
   "models.unpriced": "Unpriced",
-  "models.stale": "{count} selected models are not in the current catalogue (kept on save)",
+  "models.staleTitle": "Models no longer offered ({count})",
+  "models.staleTitleUnknown": "Selected models not in this catalogue ({count})",
+  "models.staleChip": "No longer offered",
+  "models.staleChipUnknown": "Not found",
+  "models.staleHint":
+    "These models are no longer in the official catalogue and are not advertised in /v1/models; uncheck and save to remove them.",
+  "models.staleHintUnknown":
+    "This catalogue is not a fresh official fetch, so these entries cannot be confirmed as valid or retired. They are not advertised in /v1/models; uncheck and save to remove them.",
+  "models.patterns": "Pattern rules: {entries}",
+  "models.patternLabel": "pattern rule",
   "models.emptySelection": "Select at least one model. To advertise everything, use “Show all”.",
   "models.saved": "Advertised models updated.",
   "models.noCatalogue": "No model catalogue is available.",
@@ -734,6 +756,11 @@ export const en: Record<TranslationKey, string> = {
   "models.tools": "Tool calls",
   "models.reasoning": "Reasoning",
   "models.catalogue": "Catalogue: {source} · fetched {time}",
+  "models.catalogueBundled": "Catalogue: bundled snapshot · snapshot date {date}",
+  "models.snapshotWarning":
+    "The official catalogue could not be fetched; this is the bundled snapshot ({date}), not the official current state.",
+  "models.refreshWarning":
+    "The official catalogue could not be refreshed; showing the last successfully fetched catalogue, which may be out of date.",
   "models.source.remote": "Live catalogue",
   "models.source.bundled": "Bundled snapshot",
   "models.source.none": "No catalogue",

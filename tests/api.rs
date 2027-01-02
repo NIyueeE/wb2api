@@ -2731,27 +2731,39 @@ async fn the_admin_models_route_reports_its_provenance() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     assert_eq!(parsed["source"], "bundled");
+    assert_eq!(parsed["stale"], true, "a bundled answer is a fallback");
     assert_eq!(parsed["realm"], "cn");
-    assert!(
-        parsed["fetchedAt"].as_i64().unwrap_or_default() > 0,
-        "{body}"
+    assert_eq!(parsed["snapshotDate"], "2027-01-02");
+    assert_eq!(
+        parsed["fetchedAt"].as_i64().unwrap_or_default(),
+        1_798_848_000_000,
+        "a bundled answer dates itself to the snapshot, not to now"
     );
     let data = parsed["models"].as_array().map_or(&[][..], Vec::as_slice);
-    assert!(!data.is_empty(), "the bundled snapshot must be advertised");
-    // The snapshot carries the rates a live fetch returned, so a cold start can
-    // price as well as name — and the one model the catalogue published no rate
-    // for is reported as unknown, never as free.
-    assert!(
-        parsed["counts"]["priced"].as_u64().unwrap_or(0) > 0,
-        "{body}"
-    );
-    assert!(parsed["counts"]["free"].as_u64().unwrap_or(0) > 0, "{body}");
-    let auto = data
+    assert_eq!(data.len(), 25, "the snapshot is the current live list");
+    // The snapshot carries the rates the live fetch returned, so a cold start
+    // can price as well as name.
+    assert_eq!(parsed["counts"]["models"].as_u64(), Some(25), "{body}");
+    assert_eq!(parsed["counts"]["priced"].as_u64(), Some(25), "{body}");
+    assert_eq!(parsed["counts"]["free"].as_u64(), Some(1), "{body}");
+    let free = data
         .iter()
-        .find(|entry| entry["id"] == "auto")
-        .unwrap_or_else(|| panic!("auto"));
-    assert!(auto.get("credits").is_none(), "{auto}");
-    assert!(auto.get("isFree").is_none(), "{auto}");
+        .find(|entry| entry["id"] == "hy4.1-flash")
+        .unwrap_or_else(|| panic!("hy4.1-flash"));
+    assert_eq!(free["credits"], "x0.00", "{free}");
+    assert_eq!(free["isFree"], true, "{free}");
+    // Retired ids are not kept in the fallback.
+    assert!(data.iter().all(|entry| entry["id"] != "auto"), "{body}");
+    let fast = data
+        .iter()
+        .find(|entry| entry["id"] == "fast-model")
+        .unwrap_or_else(|| panic!("fast-model"));
+    assert_eq!(fast["reasoning_fixed_effort"], "medium", "{fast}");
+    assert_eq!(
+        fast["input_modalities"],
+        serde_json::json!(["text", "image"]),
+        "{fast}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2787,7 +2799,7 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
         app.clone(),
         "POST",
         "/admin/models-config",
-        Some(serde_json::json!({"models": ["deepseek-v4.1-flash", "hy3"]})),
+        Some(serde_json::json!({"models": ["deepseek-v4.1-flash", "minimax-m4"]})),
         Some(ADMIN_KEY),
     )
     .await;
@@ -2807,7 +2819,40 @@ async fn a_set_list_narrows_what_the_public_route_advertises() {
     // reorder what is left.
     let mut sorted = ids.clone();
     sorted.sort_unstable();
-    assert_eq!(sorted, vec!["deepseek-v4.1-flash", "hy3"], "{ids:?}");
+    assert_eq!(sorted, vec!["deepseek-v4.1-flash", "minimax-m4"], "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_stale_saved_entry_is_not_advertised() {
+    let app = catalogue_app("mc-stale");
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/models-config",
+        Some(serde_json::json!({"models": ["minimax-m4", "hy3"]})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(
+        parsed["models"],
+        serde_json::json!(["minimax-m4", "hy3"]),
+        "the saved list is kept verbatim"
+    );
+    assert_eq!(
+        parsed["shown"].as_u64(),
+        Some(1),
+        "only the entry the catalogue still holds is advertised"
+    );
+    assert_eq!(parsed["total"].as_u64(), Some(25));
+
+    let (_, body) = get(app, "/v1/models", Some("chat-key")).await;
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let ids: Vec<&str> = parsed["data"]
+        .as_array()
+        .map_or_default(|list| list.iter().filter_map(|e| e["id"].as_str()).collect());
+    assert_eq!(ids, vec!["minimax-m4"]);
 }
 
 #[tokio::test]
@@ -2845,7 +2890,7 @@ async fn clearing_the_list_advertises_everything_again() {
         app.clone(),
         "POST",
         "/admin/models-config",
-        Some(serde_json::json!({"models": ["hy3"]})),
+        Some(serde_json::json!({"models": ["minimax-m4"]})),
         Some(ADMIN_KEY),
     )
     .await;
@@ -2877,7 +2922,7 @@ async fn a_hidden_model_still_answers_a_request() {
         app.clone(),
         "POST",
         "/admin/models-config",
-        Some(serde_json::json!({"models": ["hy3"]})),
+        Some(serde_json::json!({"models": ["minimax-m4"]})),
         Some(ADMIN_KEY),
     )
     .await;

@@ -358,7 +358,10 @@ answer where the public route will find it.
 A refresh is single-flight: a burst of cold `/v1/models` calls spends one
 `/v3/config` request. A failed refresh keeps the last remote list instead of
 replacing it with the bundled snapshot; the snapshot is the fallback only when
-no remote list has ever been fetched.
+no remote list has ever been fetched. The cache also records whether the latest
+refresh failed, so `/admin/models` can report `stale` beside the source and
+`fetchedAt`; a bundled answer dates `fetchedAt` to the snapshot day and reports
+`snapshotDate` rather than pretending it was fetched just now.
 
 The rates themselves are the upstream's own figure. A live `x0.00` does not
 downgrade a model the bundled snapshot knows is paid: the known paid rate is

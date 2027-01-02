@@ -1,4 +1,4 @@
-import { AlertCircle, Check, ListChecks, Search, Star } from "lucide-react";
+import { AlertCircle, AlertTriangle, Check, ListChecks, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import type { ModelEntry, ModelsConfig, ModelsResponse } from "../api/types";
@@ -7,7 +7,12 @@ import { Button, Chip, Spinner } from "../components/ui";
 import { type TranslationKey, useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
 import { formatBeijingShort, formatTokenCount } from "../lib/format";
-import { modelSummary } from "../lib/models";
+import {
+  modelEntryMatches,
+  modelSummary,
+  resolveModelSelection,
+  serializeModelSelection,
+} from "../lib/models";
 
 const SOURCE_KEYS: Record<string, TranslationKey> = {
   remote: "models.source.remote",
@@ -94,6 +99,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
   const [config, setConfig] = useState<ModelsConfig | null>(null);
   const [catalogue, setCatalogue] = useState<ModelsResponse | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [staleSelected, setStaleSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -112,8 +118,11 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
       const ids = result.models.models.map((entry) => entry.id);
       if (result.config.advertising === "all" || result.config.models.length === 0) {
         setSelected(new Set(ids));
+        setStaleSelected(new Set());
       } else {
-        setSelected(new Set(result.config.models));
+        const resolved = resolveModelSelection(result.config.models, ids);
+        setSelected(new Set(resolved.selected));
+        setStaleSelected(new Set(resolved.stale));
       }
     } catch (error) {
       setLoadError(errorMessage(error));
@@ -130,6 +139,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     setConfig(null);
     setCatalogue(null);
     setSelected(new Set());
+    setStaleSelected(new Set());
     setLoading(false);
     setLoadError(null);
     setSaving(false);
@@ -152,14 +162,36 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     );
   }, [entries, query]);
 
-  const catalogueIds = useMemo(() => new Set(entries.map((entry) => entry.id)), [entries]);
+  const catalogueIds = useMemo(() => entries.map((entry) => entry.id), [entries]);
+  // The saved list is the source for stale entries and pattern rules; the
+  // checkboxes are the edit in progress and never feed back into it.
+  const savedEntries = useMemo(
+    () => (config?.advertising === "listed" ? config.models : []),
+    [config],
+  );
+  const resolved = useMemo(
+    () => resolveModelSelection(savedEntries, catalogueIds),
+    [savedEntries, catalogueIds],
+  );
+  const staleEntries = resolved.stale;
+  const live = catalogue !== null && catalogue.source === "remote" && catalogue.stale !== true;
   const sourceLabel = catalogue ? t(SOURCE_KEYS[catalogue.source] ?? "models.source.none") : "";
-  const staleIds = useMemo(
-    () => [...selected].filter((id) => !catalogueIds.has(id)),
-    [selected, catalogueIds],
+  const snapshotDate = catalogue?.snapshotDate ?? "—";
+  const staleTitle = live
+    ? t("models.staleTitle", { count: staleEntries.length })
+    : t("models.staleTitleUnknown", { count: staleEntries.length });
+  const staleHint = live ? t("models.staleHint") : t("models.staleHintUnknown");
+  const staleChip = live ? t("models.staleChip") : t("models.staleChipUnknown");
+  const keptPatterns = useMemo(
+    () =>
+      resolved.patterns.filter((entry) => {
+        const matched = catalogueIds.filter((id) => modelEntryMatches(entry, id));
+        return matched.length > 0 && matched.every((id) => selected.has(id));
+      }),
+    [resolved.patterns, catalogueIds, selected],
   );
   const allSelected =
-    entries.length > 0 && selected.size === entries.length && staleIds.length === 0;
+    entries.length > 0 && selected.size === entries.length && staleSelected.size === 0;
 
   const toggle = (id: string) => {
     setValidation(null);
@@ -170,6 +202,20 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
         next.delete(id);
       } else {
         next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleStale = (entry: string) => {
+    setValidation(null);
+    setSaveError(null);
+    setStaleSelected((current) => {
+      const next = new Set(current);
+      if (next.has(entry)) {
+        next.delete(entry);
+      } else {
+        next.add(entry);
       }
       return next;
     });
@@ -207,7 +253,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
       if (allSelected) {
         await onSave(null);
       } else {
-        await onSave([...selected]);
+        await onSave(serializeModelSelection(catalogueIds, selected, savedEntries, staleSelected));
       }
       onClose();
     } catch (error) {
@@ -238,10 +284,12 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
             <p className="dialog-note">{t("models.subtitle")}</p>
             {catalogue ? (
               <p className="section-note models-source">
-                {t("models.catalogue", {
-                  source: sourceLabel,
-                  time: formatBeijingShort(Math.floor(catalogue.fetchedAt / 1000), lang),
-                })}
+                {catalogue.source === "bundled"
+                  ? t("models.catalogueBundled", { date: snapshotDate })
+                  : t("models.catalogue", {
+                      source: sourceLabel,
+                      time: formatBeijingShort(Math.floor(catalogue.fetchedAt / 1000), lang),
+                    })}
               </p>
             ) : null}
           </div>
@@ -249,6 +297,17 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
             {t("common.close")}
           </Button>
         </div>
+
+        {catalogue && (catalogue.source === "bundled" || catalogue.stale === true) ? (
+          <div className="notice notice-warn models-notice" role="status">
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span>
+              {catalogue.source === "bundled"
+                ? t("models.snapshotWarning", { date: snapshotDate })
+                : t("models.refreshWarning")}
+            </span>
+          </div>
+        ) : null}
 
         {loading ? (
           <div className="dialog-loading">
@@ -279,10 +338,10 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                 />
               </label>
               <span className="models-count">
-                {config
+                {catalogue
                   ? t("models.selected", {
                       selected: selected.size,
-                      total: config.total,
+                      total: entries.length,
                     })
                   : null}
               </span>
@@ -300,8 +359,10 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
             {catalogue && allSelected ? (
               <p className="section-note">{t("models.listAllHint")}</p>
             ) : null}
-            {staleIds.length > 0 ? (
-              <p className="section-note">{t("models.stale", { count: staleIds.length })}</p>
+            {keptPatterns.length > 0 ? (
+              <p className="section-note">
+                {t("models.patterns", { entries: keptPatterns.join(" / ") })}
+              </p>
             ) : null}
 
             {entries.length === 0 ? (
@@ -371,6 +432,51 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
                 })}
               </fieldset>
             )}
+
+            {staleEntries.length > 0 ? (
+              <section className="model-stale" aria-label={staleTitle}>
+                <div className="model-stale-head">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span className="model-stale-title">{staleTitle}</span>
+                </div>
+                <p className="section-note">{staleHint}</p>
+                <fieldset className="model-list model-stale-list" aria-label={staleTitle}>
+                  {staleEntries.map((entry) => {
+                    const checked = staleSelected.has(entry);
+                    return (
+                      <label
+                        key={entry}
+                        className={`model-row is-stale${checked ? " is-selected" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          className="model-check-input"
+                          checked={checked}
+                          onChange={() => toggleStale(entry)}
+                        />
+                        <span
+                          className={`model-check${checked ? " is-on" : ""}`}
+                          aria-hidden="true"
+                        >
+                          {checked ? <Check size={12} /> : null}
+                        </span>
+                        <span className="model-text">
+                          <span className="model-name">
+                            <span className="mono">{entry}</span>
+                            {entry.endsWith("*") ? (
+                              <span className="model-id">{t("models.patternLabel")}</span>
+                            ) : null}
+                          </span>
+                        </span>
+                        <span className="model-rate">
+                          <Chip tone="warn">{staleChip}</Chip>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </fieldset>
+              </section>
+            ) : null}
 
             {validation ? (
               <div className="form-error" role="alert">

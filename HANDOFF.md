@@ -78,9 +78,22 @@ the scope was later extended for the planned control panel:
   `reasoning_can_disable` (the reference's field names); `/v1/models` and
   `/admin/models` carry them, and the console lists the input types plus the
   thinking-level count/list (with default and whether thinking can be disabled)
-  on the first metadata line. The bundled snapshot supplies the same controls
-  for rows the live catalogue still lists; rows it no longer lists stay unknown
-  rather than guessed.
+  on the first metadata line. The bundled snapshot was refreshed from the same
+  2027-01-02 live fetch to the 25 models it listed (all priced, one free), so
+  it now carries the same controls for every row it contains.
+- **The model manager reflects the current catalogue and marks stale selections
+  (unreleased).** The advertised-models dialog expands `prefix*` rules and
+  resolves the saved list against the catalogue: entries that match nothing
+  appear in a separate expired section (labelled “no longer offered” against a
+  live fetch, “not found” against a last-known or bundled fallback) with their
+  own checkboxes, so unchecking and saving removes them; “selected N of M”
+  counts only catalogue models. `/admin/models` reports `stale` (the latest
+  refresh failed) and `snapshotDate`; a bundled answer dates `fetchedAt` to the
+  snapshot day instead of now. The 2026-11-10 17-row snapshot, which still
+  listed retired ids such as `auto`, `hy3` and `glm-5.2`, was replaced. The
+  dialog never auto-prunes a saved stale selection; it stays until unchecked,
+  and `/v1/models` keeps intersecting any saved list with the current
+  catalogue, so it can never advertise a model the catalogue does not hold.
 - **Login expiry was investigated against the live upstream and the renewal /
   revalidation path hardened (unreleased).** Live probes: a valid refresh
   succeeds with the current request headers; the access token lives 28 days and
@@ -118,10 +131,9 @@ the scope was later extended for the planned control panel:
   manual credit sweeps share the eligibility rule with the snapshot refresh.
   The runtime overview shows the top four models/accounts plus a summed “N
   more not shown” note and explains that account tallies only cover attributed
-  requests. Tests at this point: **579 unit + 119 router + 5 CLI + 61 Bun**;
-  `githooks/check-docs`, `bun run check` and the full Rust test suite passed;
-  `cargo clippy` and the complete `just check` run still need a final pass on a
-  less loaded machine before committing.
+  requests. Tests at this point: **580 unit + 120 router + 5 CLI + 66 Bun**;
+  `githooks/check-docs`, `bun run check`, the full Rust test suite, `cargo
+  clippy` and the dependency audits passed.
 
 - **v0.1.5 is the current release (2026-12-31).** Login-expiry hardening and
   the re-login entry. Token renewal is its own minute pass outside the welfare switch,
@@ -741,11 +753,11 @@ the scope was later extended for the planned control panel:
   plus a parsed number. A model the catalogue says nothing about gets no `isFree`
   key, because an unknown rate is not a zero rate and reporting it as free would
   understate what a request on it costs. The bundled cold-start snapshot carries
-  no rates at all, so a gateway answering from it reports every model as
-  unpriced — which is the honest answer, and also the likely one until someone
-  confirms the China region populates the field at all. What the field does
-  *not* say is what a request cost: that is the usage row's own number, and the
-  gateway keeps no ledger of them.
+  the rates the live fetch returned, and a model whose entry published none
+  still reports none, so a gateway answering from it prices only what the
+  catalogue published rather than guessing. What the field does *not* say is
+  what a request cost: that is the usage row's own number, and the gateway
+  keeps no ledger of them.
 - **CORS is a configured allowlist, and the default is "off".** A gateway with
   no panel configured answers cross-origin requests exactly as it did before the
   policy existed, so adding the layer cannot widen a deployment's surface on its
@@ -803,9 +815,11 @@ the scope was later extended for the planned control panel:
   sign-in returned 17 models, 16 of them carrying a `credits` string (`x0.00` for
   the free ones, `x1.62` for kimi-k3-1) and only `auto` without one. The rate column
   is therefore real data rather than a mostly-empty field, and the "unknown is not
-  free" rule earns its keep on exactly one model. The bundled snapshot is now
-  the 17 models that live fetch returned on 2026-11-10, including their rates
-  and token limits. It remains a cold-start floor; a live fetch always wins.
+  free" rule earns its keep on exactly one model. The bundled snapshot was the
+  17 models that live fetch returned on 2026-11-10, including their rates and
+  token limits; it was refreshed on 2027-01-02 to the 25 models that day's
+  `/v3/config` listed (all priced, one free). It remains a cold-start floor; a
+  live fetch always wins.
 - **A live sign-in exercised the whole non-conversation surface.** Device-code
   login, the catalogue, token rotation, the credit sweep and its package detail,
   the API-key balance, the throttle registry and the model-list endpoints all ran
@@ -973,12 +987,11 @@ Residual differences are listed under Open threads rather than hidden.
 
 ## Open threads
 
-- **Bundled snapshot rows the live catalogue no longer lists have unknown
-  thinking-effort metadata.** Rows present in the live `/v3/config` on
-  2027-01-02 carry their efforts; older snapshot-only rows (`auto`, `hy4free`,
-  `hy3`, `hy3-x`, `glm-5.2`, `space-bunny`, `kimi-k3-1`, `step-5-preview`) show
-  the thinking level as unknown in the dialog until the upstream publishes them
-  again.
+- **The bundled snapshot is a point-in-time copy and will age again.** It was
+  refreshed to the 25 models the 2027-01-02 live `/v3/config` listed, so the
+  offline fallback matches that day's catalogue; there is no automatic snapshot
+  regeneration, so a later retirement or addition will only show in the live
+  fetch until someone refreshes the table again.
 - **A persistent write failure after a token rotation can still strand a
   credential.** `refresh_for` retries the persist three times and logs an
   explicit error when it still fails, but the upstream has already consumed the
@@ -1086,6 +1099,33 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2027-01-02 model manager catalogue alignment)
+
+- **Snapshot refreshed from the live catalogue.** A rebuilt gateway over a
+  temporary accounts copy fetched `/admin/models` with `source: remote`,
+  `stale: false`, `snapshotDate: 2027-01-02` and 25 models (`priced: 25`,
+  `free: 1`); those rows became the bundled snapshot. The offline gateway
+  (empty account store) then reported `source: bundled`, `stale: true`,
+  `fetchedAt: 1798848000000` (2027-01-02 00:00 UTC) and the same 25 models, so
+  the fallback is the current list rather than the 2026-11-10 17-row table.
+- **Live dialog check (English; Chinese strings checked in the DOM).** With the
+  saved list `["glm-5*","fast-model","hy3"]` the dialog showed “6 of 25
+  selected”, “Pattern rules: glm-5*” and “Models no longer offered (1)” with
+  `hy3`'s checkbox checked; unchecking `hy3` and saving left the stored list
+  `["glm-5*","fast-model"]` (the rule survived) and `/v1/models` advertised
+  the six matching models. Against the offline gateway the dialog showed
+  “Catalogue: bundled snapshot · snapshot date 2027-01-02”, the fallback
+  warning and “Selected models not in this catalogue (1)” with `hy3` marked
+  “Not found”. The Chinese locale carried the same strings in the DOM; the
+  headless screenshot rendered CJK glyphs as missing-font boxes, not a page
+  fault. No credentials were printed; temporary account copies were deleted.
+- **Gates.** `cargo test` passed: **580 unit + 120 router + 5 CLI**. `bun run
+  check` passed: **66 Bun tests** plus strict TypeScript and Biome. `cargo fmt
+  --all -- --check`, `cargo machete`, `githooks/check-docs`,
+  `githooks/check-secrets HEAD`, `cargo audit -n` (one allowed `chrono`
+  unmaintained warning), `cargo deny check` (advisories/bans/licenses/sources
+  ok) and `cargo clippy --all-targets --all-features -- -D warnings` passed.
 
 ## Verification record (2027-01-02 model manager metadata)
 

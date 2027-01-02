@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
-import { modelSummary } from "./models";
+import {
+  modelEntryMatches,
+  modelSummary,
+  resolveModelSelection,
+  serializeModelSelection,
+} from "./models";
 
 describe("model catalogue metadata", () => {
   test("reads limits and capabilities from the canonical catalogue fields", () => {
@@ -85,5 +90,52 @@ describe("model catalogue metadata", () => {
       architecture: { input_modalities: ["text", "image", "image"] },
     });
     expect(fromArchitecture.inputs).toEqual(["text", "image"]);
+  });
+});
+
+describe("advertised model selection", () => {
+  const catalogue = ["glm-5.3", "glm-5.4", "fast-model", "hy4std"];
+
+  test("an exact id or a prefix rule covers catalogue ids the way the backend does", () => {
+    expect(modelEntryMatches("glm-5.3", "glm-5.3")).toBe(true);
+    expect(modelEntryMatches("glm-5.3", "glm-5.3-flash")).toBe(false);
+    expect(modelEntryMatches("glm-5*", "glm-5.4")).toBe(true);
+    expect(modelEntryMatches("glm-5*", "fast-model")).toBe(false);
+    expect(modelEntryMatches("*", "fast-model")).toBe(true);
+  });
+
+  test("a saved list separates current selections from stale entries", () => {
+    const resolved = resolveModelSelection(["glm-5*", "fast-model", "hy3", "old*"], catalogue);
+    expect(resolved.selected).toEqual(["glm-5.3", "glm-5.4", "fast-model"]);
+    expect(resolved.stale).toEqual(["hy3", "old*"]);
+    expect(resolved.patterns).toEqual(["glm-5*"]);
+  });
+
+  test("saving keeps untouched pattern rules and keeps stale entries only while checked", () => {
+    const saved = ["glm-5*", "fast-model", "hy3"];
+    const allSelected = ["glm-5.3", "glm-5.4", "fast-model", "hy4std"];
+    expect(serializeModelSelection(catalogue, allSelected, saved, ["hy3"])).toEqual([
+      "glm-5*",
+      "fast-model",
+      "hy4std",
+      "hy3",
+    ]);
+    expect(serializeModelSelection(catalogue, allSelected, saved, [])).toEqual([
+      "glm-5*",
+      "fast-model",
+      "hy4std",
+    ]);
+  });
+
+  test("changing one model under a pattern expands the rule into explicit ids", () => {
+    expect(
+      serializeModelSelection(catalogue, ["glm-5.3", "fast-model"], ["glm-5*", "fast-model"], []),
+    ).toEqual(["glm-5.3", "fast-model"]);
+  });
+
+  test("a model covered by a kept pattern is not listed twice", () => {
+    expect(serializeModelSelection(catalogue, ["glm-5.3", "glm-5.4"], ["glm-5*"], [])).toEqual([
+      "glm-5*",
+    ]);
   });
 });

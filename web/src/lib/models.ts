@@ -50,3 +50,81 @@ export function modelSummary(entry: ModelEntry): ModelSummary {
     canDisableThinking: entry.reasoning_can_disable === true,
   };
 }
+
+/** A saved advertised-model list resolved against the current catalogue. */
+export interface ResolvedModelSelection {
+  /** Catalogue ids the saved list currently covers, in catalogue order. */
+  selected: string[];
+  /** Saved entries that cover no model in the current catalogue. */
+  stale: string[];
+  /** Saved `prefix*` rules that still match at least one catalogue model. */
+  patterns: string[];
+}
+
+/** Whether a configured entry (an exact id or a `prefix*` rule) covers a model. */
+export function modelEntryMatches(entry: string, id: string): boolean {
+  return entry.endsWith("*") ? id.startsWith(entry.slice(0, -1)) : entry === id;
+}
+
+/** Resolves the saved advertised-model list against the current catalogue. */
+export function resolveModelSelection(
+  saved: readonly string[],
+  catalogueIds: readonly string[],
+): ResolvedModelSelection {
+  const selected = catalogueIds.filter((id) => saved.some((entry) => modelEntryMatches(entry, id)));
+  const stale = saved.filter((entry) => !catalogueIds.some((id) => modelEntryMatches(entry, id)));
+  const patterns = saved.filter(
+    (entry) => entry.endsWith("*") && catalogueIds.some((id) => modelEntryMatches(entry, id)),
+  );
+  return { selected, stale, patterns };
+}
+
+/**
+ * Builds the list to save from the current checkboxes.
+ *
+ * A saved `prefix*` rule that still covers all of its matches is kept as a
+ * rule; once one of them is unchecked the rule is dropped and the remaining
+ * models are saved by id. Stale entries are kept only while `keptStale` still
+ * names them, so removing one is an explicit uncheck.
+ */
+export function serializeModelSelection(
+  catalogueIds: readonly string[],
+  selected: Iterable<string>,
+  saved: readonly string[],
+  keptStale: Iterable<string>,
+): string[] {
+  const picked = new Set(selected);
+  const kept = new Set(keptStale);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (entry: string) => {
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      out.push(entry);
+    }
+  };
+  const covered = new Set<string>();
+  for (const entry of saved) {
+    if (!entry.endsWith("*")) {
+      continue;
+    }
+    const matched = catalogueIds.filter((id) => modelEntryMatches(entry, id));
+    if (matched.length > 0 && matched.every((id) => picked.has(id))) {
+      push(entry);
+      for (const id of matched) {
+        covered.add(id);
+      }
+    }
+  }
+  for (const id of catalogueIds) {
+    if (picked.has(id) && !covered.has(id)) {
+      push(id);
+    }
+  }
+  for (const entry of saved) {
+    if (kept.has(entry) && !catalogueIds.some((id) => modelEntryMatches(entry, id))) {
+      push(entry);
+    }
+  }
+  return out;
+}

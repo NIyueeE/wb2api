@@ -572,11 +572,11 @@ The catalogue publishes a credit multiplier per model, as a string like
 
 ```bash
 curl -s -H 'Authorization: Bearer key-one' http://127.0.0.1:8788/v1/models \
-  | grep -A2 deepseek-v4-flash
+  | grep -A2 deepseek-v4.1-flash
 ```
 
 ```json
-{"id":"deepseek-v4-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
+{"id":"deepseek-v4.1-flash","credits":"x0.11","creditMultiplier":0.11,"isFree":false}
 ```
 
 Three keys, and the third one is the one to read carefully:
@@ -601,25 +601,31 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/models
 ```
 
 ```json
-{"realm":"cn","source":"remote","fetchedAt":1794278917000,
- "models":[{"id":"glm-5.3","context_length":1000000,
+{"realm":"cn","source":"remote","stale":false,
+ "fetchedAt":1798859449000,"snapshotDate":"2027-01-02",
+ "models":[{"id":"glm-5.3","name":"GLM-5.3","context_length":1000000,
             "max_output_tokens":64000,"vision":true,
-            "tool_calls":true,"reasoning":true,
+            "supports_tool_calls":true,"supports_reasoning":true,
             "input_modalities":["text","image"],
             "reasoning_efforts":["low","high","max"],
             "reasoning_default_effort":"high",
             "reasoning_can_disable":false,
-            "credits":"x0.34 credits","creditMultiplier":0.34,
+            "credits":"x0.69","creditMultiplier":0.69,
             "isFree":false}],
- "counts":{"models":27,"priced":19,"free":0}}
+ "counts":{"models":25,"priced":25,"free":1}}
 ```
 
-`source` says where the answer came from — `remote` when the upstream answered,
-`bundled` when it did not and the cold-start snapshot is serving instead. The
-bundled snapshot carries no rates, so a gateway answering from it reports every
-model as unpriced; that is the honest answer, not a gap to fill with guesses.
-`counts` totals the three cases so a panel can show "19 of 27 models priced"
-without walking the list.
+`source` says where the rows came from — `remote` when the upstream has answered
+at some point, `bundled` when no remote answer is available for this run and the
+cold-start snapshot is serving instead. `stale` is `true` when the latest
+refresh attempt failed: with `source: remote` the rows are the last successful
+live list and `fetchedAt` is that earlier fetch time, while a bundled answer
+dates `fetchedAt` to the day the snapshot was taken. `snapshotDate` names that
+day as a plain date so a panel can say how old the fallback is. The snapshot
+carries the rates and token limits the live fetch returned, so a cold start can
+price as well as name its models; a model whose entry publishes no readable rate
+still reports none, never free. `counts` totals the three cases so a panel can
+show "25 of 25 models priced" without walking the list.
 
 A rate change takes effect for `/v1/models` within five minutes; `/admin/models`
 fetches immediately and, because the catalogue is shared, leaves the fresh
@@ -631,25 +637,27 @@ snapshot as the field-level fallback), plus the reasoning controls described
 above. The advertised-models dialog shows the input types and the number/list of
 thinking levels (with the default and whether thinking can be disabled) on the
 first metadata line, and the limits with tool/reasoning flags on the second; it
-labels the catalogue source and fetch time, and fields the merged catalogue
-cannot supply are omitted rather than guessed.
+labels the catalogue source and fetch time. A bundled answer shows the snapshot
+date and a warning instead of presenting the snapshot as freshly fetched, and a
+failed refresh says it is showing the last successful list. Fields the merged
+catalogue cannot supply are omitted rather than guessed.
 
 ### Choose which models are advertised
 
 `/v1/models` lists whatever the catalogue holds. To advertise a shorter list —
 because a client's picker is easier to read with six entries than with
-twenty-seven — set one:
+twenty-five — set one:
 
 ```bash
 curl -s -X POST -H 'Authorization: Bearer <token>' \
   -H 'Content-Type: application/json' \
-  -d '{"models":["glm-5.3","deepseek-v4-flash","hy3"]}' \
+  -d '{"models":["glm-5.3","deepseek-v4.1-flash","minimax-m4"]}' \
   http://127.0.0.1:8788/admin/models-config
 ```
 
 ```json
-{"models":["glm-5.3","deepseek-v4-flash","hy3"],"advertising":"listed",
- "shown":3,"total":27}
+{"models":["glm-5.3","deepseek-v4.1-flash","minimax-m4"],"advertising":"listed",
+ "shown":3,"total":25}
 ```
 
 An entry is an exact model id or a prefix ending in `*`, so `glm-5*` covers the
@@ -664,19 +672,28 @@ is a *display* filter: a model that is not advertised still answers a request
 that names it, so hiding one from a picker cannot break a client that already
 knows its id.
 
+A saved entry that matches no model in the current catalogue is an expired
+selection. It cannot put a model into `/v1/models` — the filter only keeps
+catalogue entries — and the dialog lists such entries in a separate expired
+section, each with its saved checkbox, instead of hiding them behind a count.
+Unchecking one and saving is how it is removed; a fetch never deletes a saved
+selection on its own. Only models the catalogue actually holds count toward
+"selected N of M". A `prefix*` rule is expanded for display and kept as a rule
+while all of its matches stay selected; unchecking one of them saves the
+remaining models by id.
+
 `/v1/models` has no standard for capabilities, so the flags are emitted under
 every spelling the common clients read (`capabilities`, `abilities`,
 `supports_*`, `input_modalities`, …).
 
 When the upstream cannot be reached — a cold start with no network, or no account
 that can serve the region — the gateway answers from a bundled snapshot of the
-live catalogue (17 ids, taken on 2026-11-10; reasoning controls for the rows the
-live catalogue still lists were refreshed on 2027-01-02) instead of an empty list, so a
+live catalogue (25 ids, taken on 2027-01-02) instead of an empty list, so a
 client never concludes "this instance has no models" and gives up. The snapshot
-carries the rates and token limits the live fetch returned, so a cold start can
-price its models as well as name them — and the one model the catalogue
-published no rate for is reported as unknown, never as free. A live fetch always wins;
-the snapshot is a floor, not a ceiling.
+carries the rates, token limits and reasoning controls the live fetch returned,
+so a cold start can price and describe its models as well as name them; it is
+the catalogue's current list, with the ids it no longer publishes removed. A
+live fetch always wins; the snapshot is a floor, not a ceiling.
 
 `GET /admin/config` reports the operator-facing settings this process resolved,
 with keys shown as counts rather than values:

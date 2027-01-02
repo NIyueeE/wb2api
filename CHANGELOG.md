@@ -33,11 +33,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `reasoning_can_disable`. The advertised-models dialog shows the input
   types and the thinking-level count/list (with default and whether thinking
   can be disabled) on its first metadata line, with limits and tool/reasoning
-  flags on the second. The bundled snapshot carries the same controls for the
-  rows the live catalogue still lists.
+  flags on the second. The bundled snapshot carries the same controls for every
+  row it lists, from the same live fetch.
 
 ### Fixed
 
+- **The advertised-models dialog now reflects the current catalogue instead of
+  hiding stale selections.** A saved model the current catalogue no longer
+  lists appears in a separate expired section (labelled "no longer offered"
+  against a live fetch, "not found" against a last-known or bundled fallback)
+  with its own checkbox, so unchecking and saving removes it; only catalogue
+  models count toward "selected N of M". Prefix rules (`glm-5*`) expand for
+  display and are kept while their matches are unchanged. `GET /admin/models`
+  now reports `stale` and `snapshotDate`: a failed refresh no longer looks like
+  a fresh answer, and a bundled fallback shows its snapshot date instead of
+  being dated now. The bundled snapshot was refreshed from the 2027-01-02 live
+  `/v3/config` — 25 current models, replacing the 2026-11-10 rows that included
+  ids the catalogue had retired.
 - **Token renewal no longer hinges on one brief window.** The proactive renewal
   margin opens a day before access-token expiry instead of an hour, so a
   process that is down or failing to renew when the old window opened still has

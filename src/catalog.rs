@@ -275,6 +275,9 @@ struct CacheEntry {
     entries: Vec<ModelEntry>,
     /// Where the entries came from.
     source: &'static str,
+    /// Whether the latest refresh failed and these entries are the last
+    /// successful answer (or the bundled fallback), not a fresh fetch.
+    stale: bool,
 }
 
 /// The catalogue, cached per region with a single in-flight fetch.
@@ -332,17 +335,17 @@ impl ModelCatalog {
             .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
             .get(&realm)
             .cloned();
-        let (entries, source, fetched_at) = match fetch_remote(settings, realm).await {
-            Some(entries) => (entries, "remote", now_millis()),
+        let (entries, source, fetched_at, stale) = match fetch_remote(settings, realm).await {
+            Some(entries) => (entries, "remote", now_millis(), false),
             None => match previous {
                 Some(entry) if entry.source == "remote" => {
                     tracing::warn!(
                         "catalogue refresh failed; keeping the last remote list fetched at {}",
                         entry.fetched_at
                     );
-                    (entry.entries, "remote", entry.fetched_at)
+                    (entry.entries, "remote", entry.fetched_at, true)
                 }
-                _ => (bundled(realm), "bundled", now_millis()),
+                _ => (bundled(realm), "bundled", BUNDLED_TAKEN_AT_MS, true),
             },
         };
         if let Ok(mut cache) = self.cache.lock() {
@@ -353,6 +356,7 @@ impl ModelCatalog {
                     fetched_at,
                     entries,
                     source,
+                    stale,
                 },
             );
         }
@@ -414,6 +418,25 @@ impl ModelCatalog {
             .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
             .get(&realm)
             .map_or(("none", 0), |entry| (entry.source, entry.fetched_at)))
+    }
+
+    /// Whether the latest refresh failed and the current entries are a fallback.
+    ///
+    /// A `remote` answer with `stale` set is the last successful live list; a
+    /// `bundled` answer is the cold-start snapshot. Either way the rows are not
+    /// the result of a fetch made for the current read, and a reader that shows
+    /// them as current would be overstating what is known.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cache lock is poisoned.
+    pub fn stale(&self, realm: Realm) -> Result<bool> {
+        Ok(self
+            .cache
+            .lock()
+            .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?
+            .get(&realm)
+            .is_some_and(|entry| entry.stale))
     }
 
     /// The entries as `/v1/models` data.
@@ -1011,37 +1034,62 @@ struct SnapshotRow {
     reasoning_can_disable: Option<bool>,
 }
 
-/// The bundled China catalogue, taken from a live fetch on 2026-11-10.
+/// The date the bundled snapshot was taken from a live fetch.
 ///
-/// Reasoning-effort controls for the rows the catalogue still lists were
-/// refreshed from a live fetch on 2027-01-02; rows the live catalogue no
-/// longer lists keep them unknown rather than guessed.
+/// It is the one honest label for a cold-start answer: the rows carry that
+/// day’s rates, limits and reasoning controls, not today’s.
+pub const BUNDLED_SNAPSHOT_DATE: &str = "2027-01-02";
+
+/// The bundled snapshot’s date as epoch milliseconds, for the provenance
+/// field a reader shows as an age.
+const BUNDLED_TAKEN_AT_MS: i64 = 1_798_848_000_000;
+
+/// The bundled China catalogue, taken from a live fetch on 2027-01-02.
+///
+/// It lists the 25 models the `cli` agent advertised on that day, with the
+/// rates, token limits and reasoning controls that fetch published. The live
+/// catalogue always wins; this is only the cold-start fallback, so the date
+/// above is the date it should be refreshed from.
 const BUNDLED_CN: &[SnapshotRow] = &[
     SnapshotRow {
-        id: "auto",
-        name: "Auto",
-        credits: "",
-        context_length: 256_000,
-        max_output_tokens: 32_000,
+        id: "fast-model",
+        name: "快速",
+        credits: "x0.15",
+        context_length: 300_000,
+        max_output_tokens: 48_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
         reasoning_efforts: &[],
-        reasoning_fixed_effort: "",
+        reasoning_fixed_effort: "medium",
         reasoning_default_effort: "",
         reasoning_can_disable: None,
     },
     SnapshotRow {
-        id: "hy4free",
-        name: "Hy4",
-        credits: "x0.00",
-        context_length: 960_000,
-        max_output_tokens: 64_000,
+        id: "balanced-model",
+        name: "均衡",
+        credits: "x0.50",
+        context_length: 300_000,
+        max_output_tokens: 48_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
         reasoning_efforts: &[],
-        reasoning_fixed_effort: "",
+        reasoning_fixed_effort: "medium",
+        reasoning_default_effort: "",
+        reasoning_can_disable: None,
+    },
+    SnapshotRow {
+        id: "deep-model",
+        name: "极致",
+        credits: "x1.00",
+        context_length: 300_000,
+        max_output_tokens: 48_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &[],
+        reasoning_fixed_effort: "medium",
         reasoning_default_effort: "",
         reasoning_can_disable: None,
     },
@@ -1060,32 +1108,32 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: Some(false),
     },
     SnapshotRow {
-        id: "hy3",
-        name: "Hy3",
+        id: "hy4.1-flash",
+        name: "Hy4.1 flash",
         credits: "x0.00",
-        context_length: 192_000,
+        context_length: 960_000,
         max_output_tokens: 64_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
-        reasoning_efforts: &[],
+        reasoning_efforts: &["high"],
         reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
-        id: "hy3-x",
-        name: "Hy3",
-        credits: "x0.05",
-        context_length: 192_000,
+        id: "hy4.1-flash-paid",
+        name: "Hy4.1 flash",
+        credits: "x0.03",
+        context_length: 960_000,
         max_output_tokens: 64_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
-        reasoning_efforts: &[],
+        reasoning_efforts: &["high"],
         reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "deepseek-v4.1-flash",
@@ -1093,6 +1141,104 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         credits: "x0.11",
         context_length: 1_000_000,
         max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
+    },
+    SnapshotRow {
+        id: "deepseek-v4.1-flash-paid",
+        name: "Deepseek-V4.1-Flash",
+        credits: "x0.11",
+        context_length: 1_000_000,
+        max_output_tokens: 393_216,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
+    },
+    SnapshotRow {
+        id: "glm-5.3-flash",
+        name: "GLM-5.3-Flash",
+        credits: "x0.08",
+        context_length: 1_000_000,
+        max_output_tokens: 131_072,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "glm-5.3-flash-paid",
+        name: "GLM-5.3-Flash",
+        credits: "x0.08",
+        context_length: 1_000_000,
+        max_output_tokens: 131_072,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "kimi-k3.2-flash",
+        name: "Kimi-K3.2-Flash",
+        credits: "x0.10",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "minimax-m4",
+        name: "MiniMax-M4",
+        credits: "x0.35",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "qwen4-max",
+        name: "Qwen4-Max",
+        credits: "x0.53",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "xhigh"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "glm-5.4",
+        name: "GLM-5.4",
+        credits: "x0.69",
+        context_length: 1_000_000,
+        max_output_tokens: 32_768,
         reasoning: true,
         vision: true,
         tool_calls: true,
@@ -1116,9 +1262,9 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: Some(false),
     },
     SnapshotRow {
-        id: "glm-5.3-flash",
-        name: "GLM-5.3-Flash",
-        credits: "x0.08",
+        id: "glm-5.3-flashx",
+        name: "GLM-5.3-FlashX",
+        credits: "x0.19",
         context_length: 1_000_000,
         max_output_tokens: 131_072,
         reasoning: true,
@@ -1130,32 +1276,18 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: Some(false),
     },
     SnapshotRow {
-        id: "glm-5.2",
-        name: "GLM-5.2",
-        credits: "x0.79",
-        context_length: 1_000_000,
-        max_output_tokens: 64_000,
-        reasoning: true,
-        vision: true,
-        tool_calls: true,
-        reasoning_efforts: &[],
-        reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
-    },
-    SnapshotRow {
-        id: "space-bunny",
-        name: "Space-Bunny",
-        credits: "x0.08",
+        id: "minimax-m4-highspeed",
+        name: "MiniMax-M4-Highspeed",
+        credits: "x0.70",
         context_length: 1_000_000,
         max_output_tokens: 128_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
-        reasoning_efforts: &[],
+        reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
         reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "minimax-m3.1-flash",
@@ -1169,6 +1301,20 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
         reasoning_fixed_effort: "",
         reasoning_default_effort: "max",
+        reasoning_can_disable: Some(false),
+    },
+    SnapshotRow {
+        id: "kimi-k3.1-pro-highspeed",
+        name: "Kimi-K3.1-Pro-Highspeed",
+        credits: "x1.56",
+        context_length: 1_000_000,
+        max_output_tokens: 32_000,
+        reasoning: true,
+        vision: true,
+        tool_calls: true,
+        reasoning_efforts: &["low", "high", "max"],
+        reasoning_fixed_effort: "",
+        reasoning_default_effort: "high",
         reasoning_can_disable: Some(false),
     },
     SnapshotRow {
@@ -1186,7 +1332,7 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: Some(false),
     },
     SnapshotRow {
-        id: "kimi-k3-1",
+        id: "kimi-k3-2",
         name: "Kimi-K3",
         credits: "x1.62",
         context_length: 1_000_000,
@@ -1194,10 +1340,10 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning: true,
         vision: true,
         tool_calls: true,
-        reasoning_efforts: &[],
+        reasoning_efforts: &["low", "high", "max"],
         reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(true),
     },
     SnapshotRow {
         id: "kimi-k2.8-preview",
@@ -1228,18 +1374,18 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: Some(true),
     },
     SnapshotRow {
-        id: "step-5-preview",
-        name: "Step-5-Preview",
+        id: "step-5",
+        name: "Step-5",
         credits: "x0.33",
         context_length: 1_000_000,
         max_output_tokens: 64_000,
         reasoning: true,
         vision: true,
         tool_calls: true,
-        reasoning_efforts: &[],
+        reasoning_efforts: &["low", "medium", "high", "xhigh", "max"],
         reasoning_fixed_effort: "",
-        reasoning_default_effort: "",
-        reasoning_can_disable: None,
+        reasoning_default_effort: "high",
+        reasoning_can_disable: Some(false),
     },
     SnapshotRow {
         id: "mimo-v2.6-pro",
@@ -1256,6 +1402,7 @@ const BUNDLED_CN: &[SnapshotRow] = &[
         reasoning_can_disable: None,
     },
 ];
+
 /// Current Unix time in seconds.
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -1453,6 +1600,7 @@ mod tests {
                     credits: None,
                 }],
                 source: "seeded",
+                stale: false,
             },
         );
         drop(cache);
@@ -1498,6 +1646,48 @@ mod tests {
         );
         let (source, _) = catalog.provenance(realm).unwrap_or(("none", 0));
         assert_eq!(source, "bundled");
+        assert!(
+            catalog.stale(realm).unwrap_or(false),
+            "a bundled fallback is not a fresh fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_last_live_list_and_marks_it_stale() {
+        let catalog = ModelCatalog::default();
+        let realm = Realm::Cn;
+        {
+            let mut cache = catalog
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(
+                realm,
+                CacheEntry {
+                    at: Instant::now(),
+                    fetched_at: 1_700_000_000_000,
+                    entries: vec![entry("last-live")],
+                    source: "remote",
+                    stale: false,
+                },
+            );
+        }
+        let entries = catalog
+            .entries_fresh(&offline(), realm)
+            .await
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "last-live", "the last live list is kept");
+        let (source, fetched_at) = catalog.provenance(realm).unwrap_or(("none", 0));
+        assert_eq!(source, "remote");
+        assert_eq!(
+            fetched_at, 1_700_000_000_000,
+            "the original fetch time stays visible"
+        );
+        assert!(
+            catalog.stale(realm).unwrap_or(false),
+            "a retained list is stale"
+        );
     }
 
     fn entry(id: &str) -> ModelEntry {
@@ -1671,27 +1861,28 @@ mod tests {
 
     #[test]
     fn the_bundled_snapshot_publishes_its_rates() {
-        // The snapshot carries the rates a live fetch returned, so a cold start
-        // can price as well as name. The one model the catalogue published no
-        // rate for reports none — which is not the same as free.
+        // The snapshot carries the rates the live fetch returned, so a cold
+        // start can price as well as name. It is the current catalogue's list,
+        // not the older rows the upstream has since retired.
         let entries = bundled(Realm::Cn);
+        assert_eq!(entries.len(), 25, "the snapshot is the current live list");
+        assert_eq!(BUNDLED_SNAPSHOT_DATE, "2027-01-02");
         let priced = entries
             .iter()
             .filter(|entry| entry.credits.is_some())
             .count();
-        assert_eq!(priced, 16, "every model but `auto` was priced");
-        let auto = entries
-            .iter()
-            .find(|entry| entry.id == "auto")
-            .unwrap_or_else(|| panic!("auto"));
-        assert!(auto.credits.is_none(), "{auto:?}");
-        let hy4free = entries
-            .iter()
-            .find(|entry| entry.id == "hy4free")
-            .unwrap_or_else(|| panic!("hy4free"));
+        assert_eq!(priced, 25, "every bundled model is priced");
         assert!(
-            hy4free.credits.as_ref().is_some_and(CreditRate::is_free),
-            "hy4free is the free tier"
+            entries.iter().all(|entry| entry.id != "auto"),
+            "retired ids are not kept"
+        );
+        let free = entries
+            .iter()
+            .find(|entry| entry.id == "hy4.1-flash")
+            .unwrap_or_else(|| panic!("hy4.1-flash"));
+        assert!(
+            free.credits.as_ref().is_some_and(CreditRate::is_free),
+            "hy4.1-flash is the free tier"
         );
     }
 
@@ -1799,9 +1990,9 @@ mod tests {
     fn a_live_zero_rate_does_not_downgrade_a_known_paid_model() {
         let payload = serde_json::json!({
             "data": {
-                "agents": {"cli": {"models": ["kimi-k3-1"]}},
+                "agents": {"cli": {"models": ["kimi-k3-2"]}},
                 "models": [{
-                    "id": "kimi-k3-1",
+                    "id": "kimi-k3-2",
                     "name": "Kimi-K3",
                     "credits": "x0.00",
                     "supportsReasoning": true,
