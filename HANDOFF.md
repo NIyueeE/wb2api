@@ -52,7 +52,11 @@ the scope was later extended for the planned control panel:
   releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
-  database. One process owns an accounts directory.
+  database. One process owns an accounts directory, and that directory must be
+  writable: the refresh token is single-use and rotates on every refresh, so a
+  second process (or a desktop client still refreshing the same login) can
+  revoke the session, and a persistent write failure after a rotation strands
+  the credential.
 - The two reference projects under `reference/` are local and git-ignored.
   Borrow WorkBuddy protocol and reliability ideas only; their review is
   recorded below.
@@ -60,7 +64,49 @@ the scope was later extended for the planned control panel:
   /admin/accounts` rejects them and a dropped credential is not dispatchable;
   only device-code or exported OAuth credentials are served.
 
-## Current state (2026-12-31)
+## Current state (2027-01-02)
+
+- **Login expiry was investigated against the live upstream and the renewal /
+  revalidation path hardened (unreleased).** Live probes: a valid refresh
+  succeeds with the current request headers; the access token lives 28 days and
+  the refresh token is a sliding 30-day Keycloak `Offline` token (new `iat/exp`
+  = refresh time + 30 days); a dead refresh token is refused as HTTP 401 JSON
+  (`code 12153`, `invalid_grant`); a dead access token is refused as APISIX HTML
+  401 with `WWW-Authenticate: Bearer realm="copilot", error="invalid_token"`.
+  A continuously running process therefore renews around day 27 and keeps a
+  healthy login alive; the old “登录过期” was most plausibly a missed historical
+  renewal (v0.1.4 refreshed only inside the welfare-enabled cycle with a
+  five-minute margin and had no pre-dispatch renewal), after which the flag was
+  sticky and its reason was overwritten. Changes: 24-hour renewal margin;
+  six-hour re-check of a refused credential (first check at startup) so a stale
+  or false refusal recovers without a login, logged when accepted again;
+  credentials with no known expiry renewed on that bounded interval; refusal
+  reasons (upstream `code`/`msg` or the `WWW-Authenticate` challenge) kept in
+  `lastError` and no longer overwritten by later failures, `Error::summary` or
+  the chat 401 handler; token-less `200` refused only when auth-shaped
+  (401/12153/`invalid_grant`/…), numeric-string codes parsed; rotated
+  credentials persisted with retries and an explicit error when they cannot be;
+  “Refresh all tokens” and the console's refresh actions cover refused and
+  unknown-expiry accounts; `GET /admin/accounts` exposes `hasRefreshToken` and
+  the expanded detail warns when it is missing.
+- **Console waits tick live and hidden state bugs were fixed.** Quota resets,
+  model and account cooldowns, welfare retry due state, the pool restriction
+  hold and diagnostics throttles/quotas count down every second from a shared
+  clock (`web/src/hooks/useNow.ts`, `web/src/lib/quota.ts`); `重置于 HH:MM`
+  became a sentence naming the wait plus the Beijing time, with due and unknown
+  states. Quota windows with a missing or past reset are dropped and a later
+  report clears a stale full row; quota parsing accepts numeric/string reset and
+  percent fields. Failed polls after first data show a stale notice, and quotas
+  and pending logins join the stale bar. Manual welfare skips login-expired,
+  restricted or cooling accounts (explicit `uid` answers `400`) instead of
+  spending requests on refusals, and the row action is disabled for them;
+  manual credit sweeps share the eligibility rule with the snapshot refresh.
+  The runtime overview shows the top four models/accounts plus a summed “N
+  more not shown” note and explains that account tallies only cover attributed
+  requests. Tests at this point: **575 unit + 119 router + 5 CLI + 58 Bun**;
+  `githooks/check-docs`, `bun run check` and the full Rust test suite passed;
+  `cargo clippy` and the complete `just check` run still need a final pass on a
+  less loaded machine before committing.
 
 - **v0.1.5 is the current release (2026-12-31).** Login-expiry hardening and
   the re-login entry. Token renewal is its own minute pass outside the welfare switch,
@@ -772,6 +818,26 @@ the scope was later extended for the planned control panel:
   a real 429 on purpose would mean hammering a paid model until the upstream
   refuses, which is not worth doing to an account somebody owns.
 
+## Reference review (2027-01-02)
+
+The login-expiry review re-read the local reference clones at their current
+heads (root `7ffba72`; hawklithm `0aa126b` plus `research/loomy-tdid`'s
+`7f4a951` and `fix/issue-35-global-flash-effort`'s `95fc60c`). **Absorbed:**
+the reference's daily keepalive re-checks a credential the upstream refused
+(`wb_scheduler.py` calls `refresh()` without filtering `token_expired`, and
+`refresh()` clears the flag), the `WWW-Authenticate` `invalid_token` challenge
+that separates a dead token from a proxy HTML page (`_auth_failure_text` /
+`auth_challenge`), and the `hasRefreshToken` summary field. **Not ported:** the
+reference's 48-hour keepalive lead (our minute loop with a 24-hour margin keeps
+a day of slack without depending on a daily run), `note_success` clearing
+`token_expired` (we keep the flag until a refresh proves the credential alive; a
+chat success only proves the access token), active quota-window probing and
+persistent window files, and the SQLite re-login table. Live probes confirmed
+the refresh request shape works unchanged; the reference's extra refresh headers
+(`X-CodeBuddy-Request`, `Accept-Language`, `X-Enterprise-Id`) were not added
+because the probes showed no difference and enterprise accounts remain
+unverified.
+
 ## Reference review (2026-12-31)
 
 The local clones were fetched again; nothing under `reference/` enters the
@@ -887,6 +953,52 @@ Residual differences are listed under Open threads rather than hidden.
 
 ## Open threads
 
+- **A persistent write failure after a token rotation can still strand a
+  credential.** `refresh_for` retries the persist three times and logs an
+  explicit error when it still fails, but the upstream has already consumed the
+  old refresh token; until a re-login/import replaces the credential the next
+  refresh attempt presents the consumed token. Keep `accounts/` writable (see
+  Working agreements) and watch for the “could not be saved” error log. A
+  recovery sidecar or an in-memory rotated-pair cache is the next step if this
+  is observed in practice.
+- **One process per accounts directory is a rule, not enforced.** A second
+  gateway process (old container during a deploy, host binary beside a
+  container, or another tool refreshing the same login) can race the single-use
+  refresh token; Keycloak reuse detection may then revoke the whole session.
+  There is no advisory lock file yet. Check running processes/containers before
+  diagnosing a sudden `login expired`.
+- **Pre-dispatch renewal is serial.** `refresh_expired_accounts` walks every
+  expired account before selection with a fresh `HttpClient`; a cold start with
+  several expired accounts and a flaky auth host can delay the first chat by N ×
+  timeout. Bound it (concurrency/overall timeout, or refresh only the account
+  the lease needs) if it is ever observed.
+- **A failed welfare routine can schedule a retry past the 23:30 cutoff.**
+  `schedule.rs` sets `next_at = now + backoff` directly, so a failure at 23:25
+  with a 15-minute backoff lands at 23:40 while the scheduler waits for the
+  00:05 guard; the console can show “due” before the scheduler may act. Clamp
+  routine retries through the same next-attempt helper used by task scans.
+- **Credit package expiry edge cases.** A package the upstream marks
+  `isExpired: true` with an unparseable/empty deadline is still treated as
+  spendable by auto-mode ranking, and the detail view does not recompute package
+  state from its deadline while open. Respect `is_expired` when no deadline
+  parses if live data shows this shape.
+- **`token_expired` is cleared by a successful refresh, never by a chat
+  success.** This is deliberate: a chat success proves the access token, not the
+  refresh token, and the six-hour re-check plus manual refresh cover recovery.
+  Do not relax it without revisiting how a revoked-but-still-valid access token
+  would be surfaced.
+- **Refresh headers do not mirror the reference exactly.** Our refresh request
+  omits `X-CodeBuddy-Request`, `Accept-Language` and (enterprise)
+  `X-Enterprise-Id`, and sends the three-part desktop UA instead of the billing
+  UA. Live probes with the current headers succeeded and the extra headers made
+  no difference for bogus tokens; enterprise accounts are unverified. Revisit
+  only with an enterprise failing case.
+- **An unknown refusal shape on a token-less `200` is treated as transient.**
+  Only auth-shaped codes/messages (401, 12153, `invalid_grant`, `invalid_token`,
+  an expired/revoked refresh token) mark the credential dead. The live refusal
+  is a JSON `401`; if a new token-less refusal appears, the account stays
+  available until the access token lapses and the pre-dispatch path
+  retries — add the new code/message when observed.
 - **Rate-limit, quota and affinity state is process-local.** Cooldowns, quota
   windows and conversation bindings are deliberately not persisted; a restart
   can spend one extra request on a cooled model and cold-starts a conversation's
@@ -948,6 +1060,39 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2027-01-02 login expiry and live console waits)
+
+- **Live upstream probes (no credentials in output).** A valid refresh through
+  `POST /admin/accounts/{uid}/refresh` on a temporary copy of the stored account
+  succeeded (HTTP 200, `ok:true`, `ready:true`); token claims showed the access
+  token at +28 days and the rotated refresh token sliding to +30 days. A bogus
+  refresh token on the refresh endpoint returned HTTP 401 JSON `code 12153`
+  (`invalid_grant` / token format error); a bogus access token on
+  `/v2/chat/completions` returned the APISIX HTML 401 with
+  `WWW-Authenticate: Bearer realm="copilot", error="invalid_token"`. The
+  current refresh request shape works unchanged; adding the reference's extra
+  refresh headers made no difference to those probes.
+- **Live recovery smoke test.** A temporary accounts directory held a copy of
+  the real account flagged `tokenExpired: true` plus a synthetic account with a
+  bogus refresh token. Starting the rebuilt gateway with
+  `WB_WELFARE_ENABLED=false` revalidated both at startup: the flagged copy was
+  accepted again (log `the previously refused credential … was accepted again`,
+  state `ready`, `lastError` cleared, `hasRefreshToken: true`) while the bogus
+  one stayed `login expired` with
+  `login expired — refresh refused (HTTP 401): code 12153: … token format error`.
+  The rotated copy was written back to the local credential file.
+- **Gates.** `cargo test` passed: **575 unit + 119 router + 5 CLI**. `bun run
+  check` / `just web-check` passed: **58 Bun tests** plus strict TypeScript and
+  Biome. `cargo fmt --all -- --check`, `cargo machete`, `githooks/check-docs`,
+  `githooks/check-secrets HEAD`, `cargo audit -n` (one allowed `chrono`
+  unmaintained warning), `cargo deny check` (advisories/bans/licenses/sources
+  ok) and `cargo clippy --all-targets --all-features -- -D warnings` passed.
+  Not run: the complete `just check` wrapper (the same gates were run
+  individually), a network `cargo audit` refresh (the advisory DB fetch stalled
+  under load; the local DB was used), and a live browser visual check.
+- **No release action.** Version remains `0.1.5`; all changes are under
+  `[Unreleased]`. No tag was created.
 
 ## Verification record (2026-12-31 v0.1.5 preparation)
 

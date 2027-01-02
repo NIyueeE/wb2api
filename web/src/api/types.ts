@@ -70,6 +70,7 @@ export interface AccountSummary {
   modelCooldowns: ThrottleRow[];
   modelQuotas: QuotaRow[];
   expiresAt: number;
+  hasRefreshToken: boolean;
   lastCheckin: string;
   lastActivityReport: string;
   lastError: string;

@@ -493,21 +493,29 @@ fn seeded_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("wb2api-admin-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-    std::fs::write(
-        dir.join("seeded.json"),
-        r#"{"uid":"seeded-1","nickname":"seeded","realm":"cn","product":"workbuddy",
-            "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800}"#,
-    )
-    .unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(dir.join("seeded.json"), SEEDED_CREDENTIAL)
+        .unwrap_or_else(|e| panic!("write: {e}"));
     dir
 }
+
+/// The credential every default admin-route test starts from.
+const SEEDED_CREDENTIAL: &str = r#"{"uid":"seeded-1","nickname":"seeded","realm":"cn","product":"workbuddy",
+            "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800}"#;
 
 /// The admin key the admin-route tests present.
 const ADMIN_KEY: &str = "admin-key";
 
 /// Builds the router over a seeded accounts directory.
 fn admin_app(tag: &str) -> axum::Router {
-    let dir = seeded_dir(tag);
+    admin_app_with_account(tag, SEEDED_CREDENTIAL)
+}
+
+/// Builds the router over an accounts directory seeded with one custom file.
+fn admin_app_with_account(tag: &str, credential: &str) -> axum::Router {
+    let dir = std::env::temp_dir().join(format!("wb2api-admin-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(dir.join("seeded.json"), credential).unwrap_or_else(|e| panic!("write: {e}"));
     router(AppState::new(
         Arc::new(Settings {
             accounts_dir: dir.clone(),
@@ -1272,6 +1280,49 @@ async fn an_imported_account_joins_the_pool_without_a_restart() {
         .as_array()
         .map_or_default(|list| list.iter().filter_map(|e| e["uid"].as_str()).collect());
     assert!(uids.contains(&"hot-added"), "{uids:?}");
+}
+
+#[tokio::test]
+async fn the_account_list_reports_whether_a_refresh_token_is_present() {
+    // A credential imported without a refresh token can serve only until its
+    // access token expires. The console needs to say so before that happens.
+    let app = admin_app("has-refresh-token");
+    let (status, body) = get(app.clone(), "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let seeded = &parsed["data"][0];
+    assert_eq!(seeded["uid"], "seeded-1", "{body}");
+    assert_eq!(seeded["hasRefreshToken"], true, "{body}");
+    assert!(!body.contains("refreshToken\""), "{body}");
+
+    let (status, body) = send(
+        app.clone(),
+        "POST",
+        "/admin/accounts",
+        Some(serde_json::json!({
+            "uid": "no-refresh",
+            "nickname": "no-refresh",
+            "realm": "cn",
+            "product": "workbuddy",
+            "accessToken": "tok2",
+            "expiresAt": 4_102_444_800i64,
+        })),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let imported: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert_eq!(imported["hasRefreshToken"], false, "{body}");
+
+    let (status, body) = get(app, "/admin/accounts", Some(ADMIN_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let listed = parsed["data"]
+        .as_array()
+        .and_then(|list| list.iter().find(|entry| entry["uid"] == "no-refresh"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(listed["hasRefreshToken"], false, "{body}");
 }
 
 #[tokio::test]
@@ -2470,6 +2521,30 @@ async fn manual_welfare_refuses_a_task_disabled_account() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("tasksEnabled"), "{body}");
+}
+
+#[tokio::test]
+async fn manual_welfare_refuses_a_login_expired_account_without_calling_upstream() {
+    let app = admin_app_with_account(
+        "welfare-login-expired",
+        r#"{"uid":"dead-1","nickname":"dead","realm":"cn","product":"workbuddy",
+            "accessToken":"tok","refreshToken":"ref","expiresAt":4102444800,
+            "tokenExpired":true,"lastError":"login expired — refresh refused (HTTP 401)"}"#,
+    );
+    let (status, body) = send(
+        app,
+        "POST",
+        "/admin/welfare",
+        Some(serde_json::json!({"uid": "dead-1", "routine": "checkin"})),
+        Some(ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("login expired"), "{body}");
+    assert!(
+        !body.contains("\"logs\""),
+        "a refused credential must not run any routine: {body}"
+    );
 }
 
 // ---------------------------------------------------------------------------

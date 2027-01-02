@@ -329,6 +329,25 @@ pub fn sweep_lock() -> &'static tokio::sync::Mutex<()> {
     &SWEEP
 }
 
+/// Whether a credit refresh may contact the upstream for this account.
+///
+/// A ready account qualifies; so does one whose access token expired but still
+/// has a refresh token, because the billing call will renew it first. Parked
+/// states (disabled for dispatch, login expired, restricted, cooling unless the
+/// caller allows it) are not the sweep's to wake. This is the shared eligibility
+/// rule for the snapshot refresh and the manual sweep.
+#[must_use]
+pub fn refreshable(account: &Account, allow_cooling: bool) -> bool {
+    let token_usable = !account.token_expired
+        && !account.access_token.is_empty()
+        && !is_api_key(&account.access_token)
+        && (!account.is_expired() || !account.refresh_token.is_empty());
+    account.enabled
+        && token_usable
+        && !account.restriction_active()
+        && (allow_cooling || !account.cooldown_active())
+}
+
 /// Refreshes and persists one account's credit snapshot.
 ///
 /// The account is re-read from the pool; only the credit snapshot is written
@@ -354,15 +373,7 @@ pub async fn refresh_account_snapshot(
         .get(uid)
         .cloned()
         .ok_or_else(|| Error::NoAccount(format!("account {uid} is not loaded")))?;
-    let token_usable = !account.token_expired
-        && !account.access_token.is_empty()
-        && !is_api_key(&account.access_token)
-        && (!account.is_expired() || !account.refresh_token.is_empty());
-    if !account.enabled
-        || !token_usable
-        || account.restriction_active()
-        || (!allow_cooling && account.cooldown_active())
-    {
+    if !refreshable(&account, allow_cooling) {
         return Err(Error::NoAccount(format!(
             "account {uid} cannot refresh credits right now"
         )));
@@ -1000,6 +1011,44 @@ mod tests {
 
     fn package(raw: &serde_json::Value) -> CreditPackage {
         parse_package(raw)
+    }
+
+    fn sweep_account() -> Account {
+        Account::from_json(&serde_json::json!({
+            "uid": "u1",
+            "realm": "cn",
+            "accessToken": "tok",
+            "refreshToken": "ref",
+            "expiresAt": 4_102_444_800_i64,
+        }))
+    }
+
+    #[test]
+    fn only_ready_or_renewable_accounts_are_swept() {
+        let now = crate::throttle::now_secs_f64();
+        assert!(refreshable(&sweep_account(), false));
+        let mut disabled = sweep_account();
+        disabled.enabled = false;
+        assert!(!refreshable(&disabled, false));
+        let mut expired = sweep_account();
+        expired.expires_at = 1;
+        assert!(
+            refreshable(&expired, false),
+            "an expired token with a refresh token is renewed by the billing call"
+        );
+        let mut expired_without_refresh = expired.clone();
+        expired_without_refresh.refresh_token.clear();
+        assert!(!refreshable(&expired_without_refresh, false));
+        let mut dead = sweep_account();
+        dead.token_expired = true;
+        assert!(!refreshable(&dead, false));
+        let mut restricted = sweep_account();
+        restricted.restricted_until = now + 3600.0;
+        assert!(!refreshable(&restricted, false));
+        let mut cooling = sweep_account();
+        cooling.cooldown_until = now + 60.0;
+        assert!(!refreshable(&cooling, false));
+        assert!(refreshable(&cooling, true));
     }
 
     #[test]

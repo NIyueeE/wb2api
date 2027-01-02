@@ -355,6 +355,8 @@ curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:8788/admin/accounts
 "为什么不能服务"的解释——`ready`、`disabled`、`access token expired`、
 `login expired — sign in again with POST /admin/login`、`cooling down for Ns`、
 `restricted by upstream for Ns`，或者对静态 `ck_`/`pt_` Key 的明确拒绝。
+`hasRefreshToken` 表示凭证能否自行续期；没有它的账号在访问令牌到期前还能用，之后
+就需要重新登录，控制台会在展开详情里给出警告。
 
 就地改一个，不用碰文件：
 
@@ -429,17 +431,23 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 {"ok":true,"uid":"demo-uid-0001","expiresAt":4102444800,"ready":true}
 ```
 
-上游每次成功都会轮换 refresh token，所以返回的一对会写回文件。刷新返回 `401`
-时答案是 `"ok":false` 加 `"tokenExpired":true`，并把凭证标记为已死：只有重新登
-录能救回来。
+上游每次成功都会轮换 refresh token（离线令牌从刷新时刻起再滑到 30 天，而访问令牌
+有效 28 天），所以返回的一对会写回文件。刷新返回 `401` 时答案是 `"ok":false` 加
+`"tokenExpired":true`，并把上游原因写进 `lastError`；账号会被标记为“登录过期”，
+退出派发和福利，直到一次成功刷新、重新登录或导入替换凭证。
 
-续期是主动的，不只等调用失败再补救。每分钟的后台循环会刷新所有进入到期前 1
+续期是主动的，不只等调用失败再补救。每分钟的后台循环会刷新所有进入到期前 24
 小时余量的令牌，无论福利是否开启；刷新失败 15 分钟后重试。请求在选账号前也会先
 续期已经过期、但仍有 refresh token 的令牌（每个账号最多每 5 分钟尝试一次）。上游
-明确拒绝凭证本身时（刷新返回 JSON `401`，或带错误码但没有 token 的应答），账号会
-被标成“登录过期”并把原因写进状态，随后
-退出派发和福利，直到重新登录替换凭证；代理返回的 HTML `401` 算临时失败，不会把
-凭证判死；既没有 token 也没有错误码的 `200` 应答同样按临时失败处理。
+明确拒绝凭证本身时——刷新返回 JSON `401`、`401` 的 `WWW-Authenticate` 挑战写明
+`invalid_token`，或没有 token 但错误码/消息指明认证失败的错误信封——账号会被标成
+“登录过期”并把原因写进状态，随后退出派发和福利；没有该挑战的代理 HTML `401`、
+忙碌/服务器类信封，以及既没有 token 也没有错误码的 `200` 应答都算临时失败，不会把
+凭证判死。仍有 refresh token 的被拒凭证每 6 小时复核一次（启动后第一次立即到期），
+所以过期的误判无需手动登录即可恢复；`POST /admin/accounts/refresh` 和控制台的
+“刷新全部令牌”也会覆盖被拒凭证。到期时间未知的令牌按同样的 6 小时周期续期，
+而不是等到 `401`。刷新成功后轮换出的凭证如果写盘失败会重试；持续写不进去时会记录
+错误，并注明旧 refresh token 已经在上游被消费。
 
 ## 获取可用模型列表
 
@@ -891,8 +899,10 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8788/admin/throttles
 路由读的是派发器正在使用的同一张表，所以它显示的就是派发在照做的窗口。同一批行
 也会作为每个账号的 `modelCooldowns` 出现在 `GET /admin/accounts` 中，控制台把它
 显示在账号旁，而不会把整份凭证标成不可用。上游声明已满的配额窗口会以
-`modelQuotas` 跟着同一个账号返回，所以派发跳过该模型这件事也能看到。因为上游后来
-改主意的头而挂上的窗口，可以不重启就解除：
+`modelQuotas` 跟着同一个账号返回，所以派发跳过该模型这件事也能看到。上报的重置时刻
+缺失或已经过去的配额窗口会被丢弃，同一账号/模型的新报告也会替换掉陈旧的全满行；
+控制台会实时倒计时剩余等待（重置时刻未知时明确写出，而不是显示一个假的钟点）。
+因为上游后来改主意的头而挂上的窗口，可以不重启就解除：
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
@@ -1071,9 +1081,9 @@ curl -s -H 'Authorization: Bearer <token>' \
   的北京日会重置进度；错过的整天不会补跑，因为上游已经重置。
 - 成功记录写在账号文件里，重启后继续生效。上游仍然是最终事实来源：例程会检查自己
   的状态或本身幂等，已经领取的奖励按成功处理，不会重复。
-- 令牌续期与福利扫描解耦：每分钟循环会刷新进入到期前 1 小时余量的令牌，即使
-  `WB_WELFARE_ENABLED=false` 也运行；失败后等 15 分钟重试。这覆盖所有账号，包括
-  任务开关关闭的账号。
+- 令牌续期与福利扫描解耦：每分钟循环会刷新进入到期前 24 小时余量的令牌，即使
+  `WB_WELFARE_ENABLED=false` 也运行；失败后等 15 分钟重试，被拒凭证每 6 小时复核。
+  这覆盖所有账号，包括任务开关关闭的账号。
 - 账号之间错开两秒，调用之间保留固定的一秒反爬间隔。
 
 唯一真实的上游时钟窗口是夜间专属成长任务 `black_cat`：只在 23:00–08:00（北京
@@ -1095,8 +1105,10 @@ deferred 不算失败。官方的
 `tasksEnabled` 决定哪些账号参与福利，`enabled` 只管 API 派发；所以被移出派发的
 账号只要任务开关还开着，照样会跑每日福利。企业号和静态 API Key 没有个人福利体
 系，会被跳过。后台循环和手动的 `POST /admin/welfare` 共用一把进程内运行锁；手动
-跑也会在账号之间错开、在执行前刷新临近过期的令牌，并对显式 `uid` 指向的非个人或
-关闭了 `tasksEnabled` 的账号回 `400`。
+跑也会在账号之间错开、在执行前刷新临近过期的令牌、跳过调度器同样会跳过的账号
+（登录过期、受限、冷却中），而不是继续向它们发请求；显式 `uid` 指向非个人、关闭
+了 `tasksEnabled` 或当前无法运行的账号时会回 `400`。只是过期但还有 refresh token
+的账号仍会先续期。
 
 实时 `GET /v2/activity/growth/tasks` 列表才是当前活动是否运行的权威；`welfare::tasks`
 只保留已知 code 的事件构造与人工动作知识，目录里的名称和奖励只作为上游缺字段时的
@@ -1370,7 +1382,7 @@ SDK 把密钥放在 `x-api-key` 里发送，网关和 bearer 一样接受。
 |------|------|------|
 | `no accounts configured — sign in with POST /admin/login first` | 池子是空的 | `POST /admin/login`，或者导入一个凭证 |
 | `no usable cn account (2 of 2 loaded): …: access token expired` | 访问令牌过期了 | `POST /admin/accounts/{uid}/refresh`；返回 `401` 就只能重新登录 |
-| `…: login expired — sign in again with POST /admin/login` | 上游在刷新时拒绝了凭证 | 带该账号的 `uid` 重新 `POST /admin/login`，或在控制台点账号行上的“重新登录” |
+| `…: login expired — sign in again with POST /admin/login` | 上游在刷新时拒绝了凭证（`lastError` 里有上游自己的原因，例如 `code 12153`、`invalid_grant`） | 服务每 6 小时会复核被拒凭证；也可以 `POST /admin/accounts/{uid}/refresh` 强制复核，或带该账号的 `uid` 重新 `POST /admin/login` / 点控制台的“重新登录” |
 | `…: cooling down for 40s` | 这个账号上一次请求失败了 | 等；原因写在文件上 |
 | `every cn account is busy (2 in flight)` | 并发超过账号数 × 2 且持续超过固定的 20 秒等位 | 加账号或降低并发 |
 | `too many concurrent chat requests (limit N)` | 全局对话名额都被在飞回复占着 | 重试，或者调大 `WB_MAX_CONCURRENT_CHAT` |

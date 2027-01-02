@@ -204,13 +204,20 @@ impl Error {
     ///
     /// A proxy or edge can answer with an HTML page; storing that verbatim puts
     /// a whole document in the account listing. An HTML `Upstream` error is
-    /// reduced to its status, and everything else keeps the normal display text
-    /// trimmed to a readable length.
+    /// reduced to its status, unless the response's `WWW-Authenticate`
+    /// challenge names the token as invalid — that is the difference between a
+    /// dead credential and an anonymous proxy page. Everything else keeps the
+    /// normal display text trimmed to a readable length.
     #[must_use]
     pub fn summary(&self) -> String {
         match self {
             Self::Upstream { status, detail } if detail.trim_start().starts_with('<') => {
-                format!("upstream HTTP {status} (HTML error page)")
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("invalid_token") || lower.contains("invalid-token") {
+                    format!("upstream HTTP {status} (invalid_token)")
+                } else {
+                    format!("upstream HTTP {status} (HTML error page)")
+                }
             }
             other => other.to_string().chars().take(200).collect(),
         }
@@ -259,5 +266,20 @@ mod tests {
             detail: r#"{"code":401}"#.to_owned(),
         };
         assert!(json.summary().contains(r#"{"code":401}"#));
+    }
+
+    #[test]
+    fn a_summary_keeps_the_invalid_token_verdict() {
+        let named = Error::Upstream {
+            status: 401,
+            detail: r#"<html>401</html> [www-authenticate: Bearer realm="copilot", error="invalid_token"]"#
+                .to_owned(),
+        };
+        assert_eq!(named.summary(), "upstream HTTP 401 (invalid_token)");
+        let plain = Error::Upstream {
+            status: 401,
+            detail: "<html>401</html> [www-authenticate: Basic realm=\"staging\"]".to_owned(),
+        };
+        assert_eq!(plain.summary(), "upstream HTTP 401 (HTML error page)");
     }
 }

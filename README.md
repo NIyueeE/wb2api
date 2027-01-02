@@ -49,10 +49,11 @@ What the crate does:
   endpoints, with refresh-token rotation and JSON credential files on disk.
   Started and polled over HTTP (`POST /admin/login`,
   `GET /admin/login/{state}`), because the service stays up. Access tokens are
-  renewed proactively an hour before expiry (even when welfare is disabled),
-  and a credential the upstream refuses is marked `login expired` and can be
-  reconnected from the console or by starting a login with its `uid`. Static
-  `ck_` / `pt_` API keys are not supported.
+  renewed proactively a day before expiry (even when welfare is disabled); a
+  credential the upstream refuses is marked `login expired` with the upstream's
+  reason and re-validated every six hours, so a stale refusal recovers on its
+  own, while a dead login can be reconnected from the console or by starting a
+  login with its `uid`. Static `ck_` / `pt_` API keys are not supported.
 - **Automated welfare**: daily check-in, activity reporting, growth tasks,
   cat travel, buddy boxes and the streak butler, driven by a Beijing-time due
   scheduler with persisted per-account progress, backoff retries and an

@@ -478,6 +478,20 @@ impl WorkBuddyChannel {
             .unwrap_or(false)
     }
 
+    /// The readable reason the stored credential was refused.
+    ///
+    /// `refresh_for` already wrote the upstream's own message into `lastError`
+    /// before this handler runs; recording the generic fallback over it would
+    /// throw that evidence away.
+    fn login_expired_detail(&self, uid: &str) -> String {
+        self.pool
+            .store()
+            .ok()
+            .and_then(|store| store.get(uid).map(|account| account.last_error.clone()))
+            .filter(|error| !error.is_empty())
+            .unwrap_or_else(|| LOGIN_EXPIRED_DETAIL.to_owned())
+    }
+
     /// The body of [`ChatChannel::chat`], boxed by the trait method.
     async fn chat_inner(&self, request: &ChatRequest) -> Result<ChatStream> {
         let realm = request.realm.unwrap_or_default();
@@ -591,7 +605,7 @@ impl WorkBuddyChannel {
             // The header is read before the body is consumed: reading the body
             // moves the response.
             let wait = retry_after(response.headers());
-            let detail = response.text().await.unwrap_or_default();
+            let detail = error_detail(response).await;
             tracing::debug!("attempt {attempt}: upstream {status} from {uid}");
             self.classify_failure(
                 &UpstreamFailure {
@@ -641,7 +655,8 @@ impl WorkBuddyChannel {
             Retry::Sent(response, token) => After401::Retry(response, token),
             Retry::NotRefreshed => {
                 if self.account_needs_login(uid) {
-                    self.note_failure(uid, &account.access_token, LOGIN_EXPIRED_DETAIL);
+                    let detail = self.login_expired_detail(uid);
+                    self.note_failure(uid, &account.access_token, &detail);
                     self.pool.demote_session(&request.session_key, Some(uid));
                     After401::Skip(Error::TokenExpired(format!(
                         "account {uid} needs a new login"
@@ -965,6 +980,17 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     let seconds: u64 = value.trim().parse().ok()?;
     Some(Duration::from_secs(seconds))
+}
+
+/// Reads a failed response's body with its `WWW-Authenticate` challenge folded in.
+///
+/// Chat traffic builds its own request instead of going through `HttpClient`,
+/// so the challenge has to be read here too. Without it a dead token's HTML 401
+/// loses the `invalid_token` reason the upstream put in the header.
+async fn error_detail(response: reqwest::Response) -> String {
+    let challenge = crate::http::auth_challenge(response.headers());
+    let body = response.text().await.unwrap_or_default();
+    crate::http::compose_error_detail(challenge.as_deref(), &body)
 }
 
 /// Reports the shortest rate-limit window observed during one turn.

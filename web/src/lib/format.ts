@@ -144,6 +144,45 @@ export function formatUptime(seconds: number, lang: Lang): string {
   return `${secs}s`;
 }
 
+/**
+ * Formats a remaining wait so a live countdown stays readable: the largest
+ * present unit is followed by every smaller unit down to seconds, so the text
+ * visibly ticks each second. Non-finite and negative inputs clamp to zero.
+ */
+export function formatRemaining(seconds: number, lang: Lang): string {
+  const total = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (lang === "zh") {
+    const parts: string[] = [];
+    if (days > 0) {
+      parts.push(`${days} 天`);
+    }
+    if (days > 0 || hours > 0) {
+      parts.push(`${hours} 小时`);
+    }
+    if (days > 0 || hours > 0 || minutes > 0) {
+      parts.push(`${minutes} 分`);
+    }
+    parts.push(`${secs} 秒`);
+    return parts.join(" ");
+  }
+  const parts: string[] = [];
+  if (days > 0) {
+    parts.push(`${days}d`);
+  }
+  if (days > 0 || hours > 0) {
+    parts.push(`${hours}h`);
+  }
+  if (days > 0 || hours > 0 || minutes > 0) {
+    parts.push(`${minutes}m`);
+  }
+  parts.push(`${secs}s`);
+  return parts.join(" ");
+}
+
 export function shortUid(uid: string): string {
   if (uid.length <= 14) {
     return uid;

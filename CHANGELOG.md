@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Quota and cooldown waits tick live in the console.** The account row, its
+  expanded detail and the diagnostics sheet now count down the remaining time
+  until a model quota window resets (and how long a model or account cooldown
+  has left) every second between the slower polls. The ambiguous
+  `重置于 HH:MM` is replaced by a sentence that names the wait and keeps the
+  Beijing reset time as secondary information; a passed reset reads “resets
+  now” and an unknown reset instant is named instead of showing a clock.
+- **A credential the upstream refused is re-validated automatically.** The
+  minute loop re-checks a `login expired` credential that still has a refresh
+  token every six hours (immediately after startup), and logs when it is
+  accepted again. A stale or false refusal from an older build, or one recorded
+  while the upstream was misbehaving, therefore recovers without a manual
+  login; a genuinely dead refresh token is refused again and stays parked.
+  “Refresh all tokens” also includes refused credentials and tokens with no
+  known expiry, while the per-account refresh action already attempted them.
+
+### Fixed
+
+- **Token renewal no longer hinges on one brief window.** The proactive renewal
+  margin opens a day before access-token expiry instead of an hour, so a
+  process that is down or failing to renew when the old window opened still has
+  time to recover before the 30-day refresh token lapses. Credentials without a
+  known expiry (an opaque token or a missing `expiresAt`) are renewed on the
+  same bounded interval instead of waiting for a `401`.
+- **A refused refresh explains itself and keeps its reason.** The last error now
+  carries the upstream's own `code`/`msg` (for example `code 12153`,
+  `invalid_grant`) or the gateway's `WWW-Authenticate` challenge. The
+  `invalid_token` verdict is read from that header for both the shared HTTP
+  client and chat traffic, survives `Error::summary`, and is no longer replaced
+  by a generic HTML-page label or by a later failure on the same dead
+  credential. A refresh failure that cannot be persisted after a successful
+  rotation is retried and, if still unsaved, logged with its consequence.
+- **A transient token-less refresh answer no longer kills a live login.** A
+  `200` answer without a token marks the credential dead only when its code or
+  message names an authentication failure (401, 12153, `invalid_grant`,
+  `invalid_token`, an expired or revoked refresh token); a busy/server-style
+  envelope stays transient. Numeric-string codes are parsed as well.
+- **An imported credential without a refresh token is called out.**
+  `GET /admin/accounts` now reports `hasRefreshToken`, and the expanded account
+  detail warns that such an account cannot renew itself when its access token
+  expires. See [Usage](docs/usage.md#sign-an-account-in) for the import rule.
+- **Manual welfare and credit sweeps no longer spend requests on parked
+  accounts.** A manual `POST /admin/welfare` skips accounts the scheduler would
+  skip (login expired, restricted or cooling) and answers an explicit `uid`
+  that cannot run with `400` plus the reason; the row action is disabled for
+  those accounts. A manual `POST /admin/credits` sweep shares the snapshot
+  refresh's eligibility rule instead of visiting disabled, refused, restricted
+  or cooling credentials just because their token happens to be expired.
+- **Quota windows with a missing or past reset no longer stick.** A reported
+  reset instant of zero or one already in the past is dropped, and a later
+  report for the same account and model clears a stale full window, so dispatch
+  and the “quota exhausted” chip stop disagreeing. Numeric (as well as
+  numeric-string) reset and percent fields are accepted, and the quota block is
+  recorded even on a frame without token counts.
+- **A failed poll is visible once data has loaded.** The diagnostics sections
+  show a stale-data notice next to the last known values instead of hiding the
+  error, and quotas and pending logins now join the top stale bar. The pool
+  restriction-hold bar counts its remaining seconds down every second from the
+  last poll instead of freezing between five-second refreshes.
+- **The runtime overview no longer drops rows silently.** The top four models
+  and accounts are listed and everything beyond them is summed in an “N more
+  not shown” note; the account heading explains that only requests attributed
+  to an account are counted, which is why that tally can be smaller than the
+  chat total.
+
 ## [0.1.5] - 2026-12-31
 
 ### Added

@@ -408,7 +408,10 @@ shape. `state` is the
 account's own explanation of why it cannot serve —
 `ready`, `disabled`, `access token expired`, `login expired — sign in again
 with POST /admin/login`, `cooling down for Ns`, `restricted by upstream for Ns`,
-or the explicit rejection of a static `ck_`/`pt_` key.
+or the explicit rejection of a static `ck_`/`pt_` key. `hasRefreshToken` says
+whether the credential can renew itself; an account without one works until its
+access token expires and then needs a fresh sign-in, and the console warns about
+that in the expanded detail.
 
 Change one in place, without touching the file:
 
@@ -484,22 +487,34 @@ curl -s -X POST -H 'Authorization: Bearer <token>' \
 {"ok":true,"uid":"demo-uid-0001","expiresAt":4102444800,"ready":true}
 ```
 
-The upstream rotates the refresh token on every success, so the returned pair is
-written back to the file. A refresh that comes back `401` answers
-`"ok":false` with `"tokenExpired":true` and marks the credential dead: only a
-fresh login recovers it.
+The upstream rotates the refresh token on every success (the offline token
+slides to 30 days from the refresh while the access token lasts 28 days), so the
+returned pair is written back to the file. A refresh that comes back `401`
+answers `"ok":false` with `"tokenExpired":true` and records the upstream's
+reason in `lastError`; the account is marked `login expired` and stays out of
+dispatch and welfare until a successful refresh, a fresh login or an import
+replaces the credential.
 
 Renewal is proactive, not only a reaction to a failed call. The minute loop
-refreshes every account whose token is within an hour of expiry, whether or not
+refreshes every account whose token is within 24 hours of expiry, whether or not
 welfare is enabled, and retries a failed attempt after 15 minutes. A request
 also renews an already-expired token that still has a refresh token before
 choosing an account (at most one attempt per account every five minutes). When
-the upstream refuses the credential itself (a JSON `401` on refresh, or an
-error envelope with no token), the account is marked
-`login expired`, its state records the reason, and it stays out of dispatch and
-welfare until a fresh login replaces it; a proxy's HTML `401` is a transient
-failure and does not kill the credential, and a `200` refresh answer with
-neither a token nor an error code is treated as transient too.
+the upstream refuses the credential itself — a JSON `401` on refresh, a `401`
+whose `WWW-Authenticate` challenge names `invalid_token`, or a token-less error
+envelope whose code or message names an authentication failure — the account is
+marked `login expired`, its state records the reason, and it stays out of
+dispatch and welfare. A proxy's HTML `401` without that challenge, a
+busy/server-style envelope and a `200` refresh answer with neither a token nor
+an error code are transient and do not kill the credential. A refused credential
+that still has a refresh token is re-checked every six hours (the first check is
+due right after startup), so a stale refusal recovers without a manual login;
+`POST /admin/accounts/refresh` and the console's “Refresh all tokens” include
+refused credentials too. A token whose expiry is unknown is renewed on the same
+bounded interval instead of waiting for a `401`. If the rotated pair cannot be
+written to disk after a successful refresh, the write is retried; a persistent
+failure is logged with the fact that the old refresh token is already consumed
+upstream.
 
 ## List the available models
 
@@ -1035,7 +1050,11 @@ later changed its mind about can be lifted without a restart. The same rows
 travel as each account's `modelCooldowns` on `GET /admin/accounts`, and the
 console shows them next to that account without marking the whole credential
 unavailable. A quota window the upstream declared full travels with the same
-account as `modelQuotas`, so dispatch skipping that model is visible too:
+account as `modelQuotas`, so dispatch skipping that model is visible too. A
+window whose reported reset instant is missing or already past is dropped, and a
+later report for the same account and model replaces a stale full row; the
+console counts the remaining wait down every second (and names an unknown reset
+instant instead of showing a clock):
 
 ```bash
 curl -s -X DELETE -H 'Authorization: Bearer <token>' \
@@ -1244,9 +1263,10 @@ Daily scheduling works like this:
   still the final truth: routines check their own state or are idempotent, so an
   already claimed reward counts as success rather than a duplicate.
 - Token renewal is independent of the welfare pass: the minute loop refreshes a
-  token that enters its one-hour refresh margin even when
-  `WB_WELFARE_ENABLED=false`, with a 15-minute retry after a failure. That
-  covers every account, including one whose task switch is off.
+  token that enters its 24-hour refresh margin even when
+  `WB_WELFARE_ENABLED=false`, with a 15-minute retry after a failure and a
+  six-hour re-check of a refused credential. That covers every account,
+  including one whose task switch is off.
 - Each account is staggered by two seconds and upstream calls are spaced by the
   fixed one-second anti-bot gap.
 
@@ -1276,8 +1296,11 @@ dispatch only, so a dispatch-disabled account can still run its daily welfare
 when its task switch is on. Enterprise accounts and static API keys have no
 personal welfare system and are skipped. The background loop and a manual
 `POST /admin/welfare` share one process-local run lock; manual runs also stagger
-their accounts, refresh near-expiry tokens before running, and refuse an
-explicit `uid` that is not a personal task-enabled account with `400`.
+their accounts, refresh near-expiry tokens before running, skip accounts the
+scheduler would skip (login expired, restricted or cooling) instead of spending
+requests on refusals, and refuse an explicit `uid` that is not a personal
+task-enabled account or cannot run right now with `400`. A merely expired token
+with a refresh token is still renewed first.
 
 The live `GET /v2/activity/growth/tasks` list is the authority on which
 campaigns run; `welfare::tasks` keeps the event-building and manual-action
@@ -1615,7 +1638,7 @@ Use an account you own, not a primary account.
 |---------|-------|-----|
 | `no accounts configured — sign in with POST /admin/login first` | the pool is empty | `POST /admin/login`, or import a credential |
 | `no usable cn account (2 of 2 loaded): …: access token expired` | the access token lapsed | `POST /admin/accounts/{uid}/refresh`; a `401` means sign in again |
-| `…: login expired — sign in again with POST /admin/login` | the upstream refused the credential on refresh | `POST /admin/login` with that account's `uid` to reconnect it, or use the row's “Sign in again” action in the console |
+| `…: login expired — sign in again with POST /admin/login` | the upstream refused the credential on refresh (see `lastError` for its own reason, e.g. `code 12153`, `invalid_grant`) | the server re-checks a refused credential every six hours; force it with `POST /admin/accounts/{uid}/refresh`, or reconnect with `POST /admin/login` and that account's `uid` / the row's “Sign in again” action |
 | `…: cooling down for 40s` | the last request through that account failed | wait; the reason is on the file |
 | `every cn account is busy (2 in flight)` | more concurrency than accounts × 2 for longer than the fixed 20s slot wait | add accounts or reduce concurrency |
 | `too many concurrent chat requests (limit N)` | the global chat cap is held by in-flight replies | retry, or raise `WB_MAX_CONCURRENT_CHAT` |

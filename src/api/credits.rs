@@ -145,7 +145,9 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
         if index > 0 {
             tokio::time::sleep(state.settings.welfare_gap).await;
         }
-        if !account.is_ready() && (account.refresh_token.is_empty() || !account.is_expired()) {
+        // One eligibility rule with `refresh_account_snapshot`: ready accounts
+        // plus expired-but-renewable ones, never a parked credential.
+        if !credits::refreshable(&account, false) {
             continue;
         }
         match credits::fetch(

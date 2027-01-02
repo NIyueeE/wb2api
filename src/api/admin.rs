@@ -452,6 +452,10 @@ pub async fn refresh_account(
 }
 
 /// `POST /admin/accounts/refresh`: rotate every account that needs it.
+///
+/// This covers both accounts inside the renew window and credentials the
+/// upstream earlier refused: an operator asking to refresh should be able to
+/// re-validate a false refusal without a re-login.
 pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &state) {
         return deny();
@@ -459,7 +463,7 @@ pub async fn refresh_accounts(State(state): State<AppState>, headers: HeaderMap)
     let targets: Vec<Account> = list(&state.pool)
         .unwrap_or_default()
         .into_iter()
-        .filter(|account| account.needs_refresh() && !account.refresh_token.is_empty())
+        .filter(Account::refresh_due_for_operator)
         .collect();
     let mut results = Vec::with_capacity(targets.len());
     for (index, account) in targets.into_iter().enumerate() {
@@ -598,7 +602,10 @@ pub async fn login_cancel(
 /// welfare, staggered, exactly as the background scheduler does — including the
 /// part where each routine swallows its own errors. `routine` narrows the cycle
 /// to the named routines, which is how an operator re-runs the check-in alone
-/// after a partial failure instead of the whole sequence.
+/// after a partial failure instead of the whole sequence. Accounts the
+/// scheduler would skip (login expired, restricted or cooling) are skipped here
+/// too instead of spending upstream requests on refusals; a merely expired
+/// token with a refresh token is renewed first, as before.
 pub async fn welfare(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -646,29 +653,47 @@ pub async fn welfare(
                     "welfare tasks are disabled for account {uid}; enable tasksEnabled first"
                 ));
             }
+            Some(account) if !account.welfare_run_candidate() => {
+                return bad_request(format!(
+                    "account {uid} cannot run welfare right now: {}",
+                    welfare_refusal_reason(&account)
+                ));
+            }
             Some(account) => vec![account],
             None => return not_found(format!("no account with uid {uid}")),
         },
         None => list(&state.pool)
             .unwrap_or_default()
             .into_iter()
-            .filter(|account| account.has_personal_welfare() && account.tasks_enabled)
+            .filter(Account::welfare_run_candidate)
             .collect(),
     };
     if targets.is_empty() {
         return Json(serde_json::json!({
             "data": [],
-            "note": "no task-enabled China account with personal welfare — add or sign in one first",
+            "note": "no eligible China account with personal welfare — add or sign in one first (login expired, restricted or cooling accounts are skipped)",
         }))
         .into_response();
     }
 
+    let explicit = body.uid.is_some();
     let mut results = Vec::with_capacity(targets.len());
     for (index, account) in targets.into_iter().enumerate() {
         if index > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         let account = refresh_before_welfare(&state, account).await;
+        if !account.task_ready() {
+            let reason = welfare_refusal_reason(&account);
+            if explicit {
+                return bad_request(format!(
+                    "account {} cannot run welfare right now: {reason}",
+                    account.uid
+                ));
+            }
+            tracing::info!("skipping {} for manual welfare: {reason}", account.uid);
+            continue;
+        }
         results.push(run_one(&state.pool, &state.welfare, account, &plan).await);
     }
     Json(serde_json::json!({
@@ -680,6 +705,32 @@ pub async fn welfare(
             .collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+/// Why an account cannot take part in a manual welfare run, in welfare terms.
+///
+/// Dispatch-disabled accounts may still run welfare when tasks are enabled, so
+/// the dispatch `unavailable_reason` (which says `disabled` first) would point
+/// the operator at the wrong switch.
+fn welfare_refusal_reason(account: &Account) -> String {
+    if account.token_expired {
+        return "login expired — sign in again".to_owned();
+    }
+    if account.access_token.is_empty() {
+        return "no access token".to_owned();
+    }
+    if account.is_expired() {
+        return "access token expired and the refresh did not recover it".to_owned();
+    }
+    if account.restriction_active() {
+        let left = account.restricted_until - crate::throttle::now_secs_f64();
+        return format!("restricted by upstream for {:.0}s", left.max(0.0));
+    }
+    if account.cooldown_active() {
+        let left = account.cooldown_until - crate::throttle::now_secs_f64();
+        return format!("cooling down for {:.0}s", left.max(0.0));
+    }
+    account.unavailable_reason()
 }
 
 /// Refreshes a near-expiry token before a manual welfare cycle.
@@ -1227,6 +1278,7 @@ fn summary(
         "modelCooldowns": throttles.for_account(&account.uid),
         "modelQuotas": quotas.exhausted_for_account(&account.uid),
         "expiresAt": account.expires_at,
+        "hasRefreshToken": !account.refresh_token.is_empty(),
         "lastCheckin": account.last_checkin,
         "lastActivityReport": account.last_activity_report,
         "lastError": account.last_error,

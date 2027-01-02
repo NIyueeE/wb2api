@@ -38,6 +38,15 @@ const ACCOUNT_STAGGER: Duration = Duration::from_secs(2);
 const FAILED_REFRESH_RETRY: Duration = Duration::from_mins(15);
 /// How soon a failed background token refresh may be retried.
 const FAILED_TOKEN_REFRESH_RETRY: Duration = Duration::from_mins(15);
+/// How often a credential the upstream refused is re-checked.
+///
+/// A refusal is authoritative for the refresh token it presented, but the
+/// `tokenExpired` flag is sticky: an account flagged by an older build (back
+/// when a token-less answer was treated as death), or refused while the
+/// upstream was misbehaving, would otherwise stay out of service until a human
+/// re-login. One bounded re-check per window recovers those; a genuinely dead
+/// refresh token is refused again and stays parked.
+const EXPIRED_TOKEN_RECHECK: Duration = Duration::from_hours(6);
 
 /// The background welfare loop.
 #[derive(Debug)]
@@ -136,7 +145,10 @@ impl Scheduler {
     /// This runs on its own minute cadence regardless of the welfare switch,
     /// so a deployment that only serves API traffic still renews credentials.
     /// Accounts are staggered by the fixed two-second pace, and a failed
-    /// attempt waits [`FAILED_TOKEN_REFRESH_RETRY`] before the next try.
+    /// attempt waits [`FAILED_TOKEN_REFRESH_RETRY`] before the next try. A
+    /// credential the upstream refused is re-checked every
+    /// [`EXPIRED_TOKEN_RECHECK`], so a stale or false refusal recovers without
+    /// a manual login.
     async fn refresh_tokens_if_due(&self) -> Result<()> {
         let accounts = self.pool.list()?;
         let live: HashSet<String> = accounts.iter().map(|account| account.uid.clone()).collect();
@@ -224,15 +236,22 @@ impl Scheduler {
 
     /// Whether one account's token is near expiry and has no recent attempt.
     fn token_refresh_due(&self, account: &Account) -> bool {
-        if account.token_expired || account.refresh_token.is_empty() || !account.needs_refresh() {
+        if account.refresh_token.is_empty() {
             return false;
         }
+        let wait = if account.token_expired || account.expires_at == 0 {
+            EXPIRED_TOKEN_RECHECK
+        } else if account.needs_refresh() {
+            FAILED_TOKEN_REFRESH_RETRY
+        } else {
+            return false;
+        };
         self.last_token_refresh_attempts
             .lock()
             .is_ok_and(|attempts| {
                 attempts
                     .get(&account.uid)
-                    .is_none_or(|at| at.elapsed() >= FAILED_TOKEN_REFRESH_RETRY)
+                    .is_none_or(|at| at.elapsed() >= wait)
             })
     }
 
@@ -340,6 +359,7 @@ impl Scheduler {
     /// Refreshes one account's token, persisting the rotation.
     async fn refresh(&self, account: &mut Account, client: &HttpClient) {
         let uid = account.uid.clone();
+        let was_refused = account.token_expired;
         if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
             attempts.insert(uid.clone(), Instant::now());
         }
@@ -349,9 +369,18 @@ impl Scheduler {
             .await
         {
             Ok(updated) => {
-                tracing::info!("refreshed the token of {uid}");
+                if was_refused {
+                    tracing::info!("the previously refused credential of {uid} was accepted again");
+                } else {
+                    tracing::info!("refreshed the token of {uid}");
+                }
                 *account = updated;
-                if let Ok(mut attempts) = self.last_token_refresh_attempts.lock() {
+                // An opaque token can still carry no expiry after a refresh; keep
+                // its attempt timestamp so the next renewal waits for the
+                // re-check interval instead of firing on every tick.
+                if account.expires_at > 0
+                    && let Ok(mut attempts) = self.last_token_refresh_attempts.lock()
+                {
                     attempts.remove(&uid);
                 }
             }
@@ -485,12 +514,56 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_credential_is_not_refreshed_forever() {
+    fn a_dead_credential_is_rechecked_on_a_bounded_interval() {
         let scheduler = test_scheduler();
         let mut account = account();
         account.expires_at = crate::throttle::now_secs() + 60;
         account.token_expired = true;
+        assert!(
+            scheduler.token_refresh_due(&account),
+            "the first re-check is due immediately"
+        );
+        if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
+            attempts.insert(account.uid.clone(), Instant::now());
+        }
+        assert!(
+            !scheduler.token_refresh_due(&account),
+            "a refused credential is not retried on the next minute"
+        );
+        if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
+            let past = Instant::now()
+                .checked_sub(EXPIRED_TOKEN_RECHECK + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            attempts.insert(account.uid.clone(), past);
+        }
+        assert!(scheduler.token_refresh_due(&account));
+        account.refresh_token.clear();
+        assert!(
+            !scheduler.token_refresh_due(&account),
+            "a credential without a refresh token cannot be re-checked"
+        );
+    }
+
+    #[test]
+    fn an_unknown_expiry_credential_is_renewed_on_a_bounded_interval() {
+        let scheduler = test_scheduler();
+        let mut account = account();
+        account.expires_at = 0;
+        assert!(
+            scheduler.token_refresh_due(&account),
+            "an opaque token with no known expiry is renewed rather than ignored"
+        );
+        if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
+            attempts.insert(account.uid.clone(), Instant::now());
+        }
         assert!(!scheduler.token_refresh_due(&account));
+        if let Ok(mut attempts) = scheduler.last_token_refresh_attempts.lock() {
+            let past = Instant::now()
+                .checked_sub(EXPIRED_TOKEN_RECHECK + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            attempts.insert(account.uid.clone(), past);
+        }
+        assert!(scheduler.token_refresh_due(&account));
     }
 
     #[test]

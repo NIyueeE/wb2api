@@ -53,6 +53,25 @@ export interface AccountUsage {
   creditsUsed: number | null;
 }
 
+export interface UsageTail {
+  count: number;
+  requests: number;
+  totalTokens: number;
+}
+
+/** Sums the rows after `limit`, so the overview can say what it left out. */
+export function usageTail(
+  rows: ReadonlyArray<{ requests: number; totalTokens?: number }>,
+  limit: number,
+): UsageTail {
+  const tail = rows.slice(limit);
+  return {
+    count: tail.length,
+    requests: tail.reduce((sum, row) => sum + row.requests, 0),
+    totalTokens: tail.reduce((sum, row) => sum + (row.totalTokens ?? 0), 0),
+  };
+}
+
 /** Accounts with the most upstream-reported credit use first. */
 export function accountUsage(stats: Stats, limit = 4): AccountUsage[] {
   return Object.entries(stats.accounts)

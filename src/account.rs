@@ -228,6 +228,17 @@ impl Account {
         self.expires_at > 0 && now_secs_i64() >= self.expires_at - REFRESH_MARGIN_SECS
     }
 
+    /// Whether an explicit "refresh tokens" request should include this account.
+    ///
+    /// A token inside the renew window is refreshed proactively, and a
+    /// credential the upstream refused is re-validated: an operator asking to
+    /// refresh should be able to recover a false refusal without a re-login.
+    #[must_use]
+    pub fn refresh_due_for_operator(&self) -> bool {
+        !self.refresh_token.is_empty()
+            && (self.needs_refresh() || self.token_expired || self.expires_at == 0)
+    }
+
     /// Whether an upstream restriction window is still active.
     #[must_use]
     pub fn restriction_active(&self) -> bool {
@@ -281,6 +292,23 @@ impl Account {
             && !self.access_token.is_empty()
             && now_secs() >= self.cooldown_until
             && now_secs() >= self.restricted_until
+    }
+
+    /// Whether a manual welfare run should consider this account.
+    ///
+    /// A token that is merely expired still has a refresh token, so it stays
+    /// eligible for the refresh-before-welfare step; a refused, restricted or
+    /// cooling credential is not, and a manual run must not spend requests on a
+    /// credential the scheduler would skip.
+    #[must_use]
+    pub fn welfare_run_candidate(&self) -> bool {
+        self.has_personal_welfare()
+            && self.tasks_enabled
+            && !self.token_expired
+            && !self.access_token.is_empty()
+            && !self.restriction_active()
+            && !self.cooldown_active()
+            && (!self.is_expired() || !self.refresh_token.is_empty())
     }
 
     /// A human-readable reason this account cannot serve traffic.
@@ -441,7 +469,12 @@ impl Account {
     /// Marks a failure: records the reason and parks the account for `cooldown`.
     pub fn note_failure(&mut self, message: &str, cooldown: std::time::Duration) {
         let now = now_secs();
-        self.last_error = message.chars().take(200).collect();
+        // A refused credential's own reason is the useful diagnosis; a later
+        // failure from an already dead credential must not replace it with a
+        // generic upstream page. An empty reason is still filled in.
+        if !self.token_expired || self.last_error.is_empty() {
+            self.last_error = message.chars().take(200).collect();
+        }
         self.cooldown_until = now + cooldown.as_secs_f64();
         self.cooldown_set_at = now;
     }
@@ -735,11 +768,13 @@ pub(crate) fn normalize_expires_at(value: i64) -> i64 {
 
 /// How long before expiry a token is refreshed, in seconds.
 ///
-/// An hour, not minutes: a refresh token that was revoked upstream only fails
-/// when renewal is attempted, so entering the window early surfaces a dead
-/// login while the access token still serves traffic instead of at the moment
-/// it starts refusing every request.
-const REFRESH_MARGIN_SECS: i64 = 3600;
+/// A day, not minutes: the refresh token is a 30-day `Offline` token while the
+/// access token lives 28 days, so a process that is down or failing to renew
+/// when the old one-hour window opens only has about two days before the login
+/// is permanently gone. Entering the window a day early both widens that
+/// recovery window and surfaces a revoked refresh token while the access token
+/// still serves traffic, instead of at the moment it starts refusing requests.
+const REFRESH_MARGIN_SECS: i64 = 24 * 60 * 60;
 
 /// The desktop user agent for one region, used by the billing header set.
 fn desktop_ua(realm: Realm) -> String {
@@ -1096,12 +1131,40 @@ mod tests {
     }
 
     #[test]
-    fn the_renew_window_opens_an_hour_before_expiry() {
+    fn the_renew_window_opens_a_day_before_expiry() {
         let mut token = account();
-        token.expires_at = now_secs_i64() + 30 * 60;
-        assert!(token.needs_refresh(), "half an hour before expiry is due");
-        token.expires_at = now_secs_i64() + 2 * 60 * 60;
-        assert!(!token.needs_refresh(), "two hours before expiry is not due");
+        token.expires_at = now_secs_i64() + 12 * 60 * 60;
+        assert!(token.needs_refresh(), "half a day before expiry is due");
+        token.expires_at = now_secs_i64() + 2 * 24 * 60 * 60;
+        assert!(!token.needs_refresh(), "two days before expiry is not due");
+    }
+
+    #[test]
+    fn an_operator_refresh_covers_the_window_and_refused_credentials() {
+        let mut token = account();
+        token.expires_at = now_secs_i64() + 10 * 24 * 60 * 60;
+        token.token_expired = true;
+        assert!(
+            token.refresh_due_for_operator(),
+            "a refused credential is re-validated on an explicit refresh"
+        );
+        token.token_expired = false;
+        assert!(
+            !token.refresh_due_for_operator(),
+            "a healthy far-from-expiry token is left alone"
+        );
+        token.refresh_token.clear();
+        token.expires_at = now_secs_i64() + 60;
+        assert!(
+            !token.refresh_due_for_operator(),
+            "a credential without a refresh token cannot be refreshed"
+        );
+        let mut opaque = account();
+        opaque.expires_at = 0;
+        assert!(
+            opaque.refresh_due_for_operator(),
+            "a token without a known expiry has no window to wait for"
+        );
     }
 
     #[test]
@@ -1112,6 +1175,26 @@ mod tests {
         assert!(!dead.is_ready());
         assert!(dead.unavailable_reason().contains("login expired"));
         assert_eq!(dead.last_error, "login expired (HTTP 401) — sign in again");
+    }
+
+    #[test]
+    fn a_login_expired_reason_survives_a_later_failure() {
+        let mut dead = account();
+        dead.note_login_expired("login expired — refresh refused (HTTP 401): invalid_grant");
+        dead.note_failure(
+            "HTTP 502 (upstream failed)",
+            std::time::Duration::from_secs(60),
+        );
+        assert!(dead.token_expired);
+        assert!(
+            dead.last_error.contains("invalid_grant"),
+            "the refusal reason must stay readable: {}",
+            dead.last_error
+        );
+        assert!(
+            dead.unavailable_reason().contains("login expired"),
+            "the account still explains why it cannot serve"
+        );
     }
 
     #[test]
@@ -1127,6 +1210,31 @@ mod tests {
         dead.note_refreshed();
         assert!(!dead.token_expired);
         assert!(dead.is_ready());
+    }
+
+    #[test]
+    fn a_manual_welfare_run_skips_parked_credentials() {
+        let mut candidate = account();
+        assert!(candidate.welfare_run_candidate());
+        candidate.note_login_expired("login expired — refresh refused");
+        assert!(
+            !candidate.welfare_run_candidate(),
+            "a refused login must not receive manual welfare requests"
+        );
+        let mut restricted = account();
+        restricted.note_restricted("403", std::time::Duration::from_hours(2));
+        assert!(!restricted.welfare_run_candidate());
+        let mut cooling = account();
+        cooling.note_failure("502", std::time::Duration::from_secs(60));
+        assert!(!cooling.welfare_run_candidate());
+        let mut expired = account();
+        expired.expires_at = 1;
+        assert!(
+            expired.welfare_run_candidate(),
+            "an expired token with a refresh token can be renewed first"
+        );
+        expired.refresh_token.clear();
+        assert!(!expired.welfare_run_candidate());
     }
 
     #[test]

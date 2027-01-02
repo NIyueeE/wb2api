@@ -216,21 +216,33 @@ completed is claimed on a later run instead (see
 [Usage](usage.md#growth-tasks-automated-and-manual)).
 
 Token renewal is not part of the welfare pass. The minute loop refreshes every
-token that enters its one-hour refresh margin, whether or not welfare is
+token that enters its 24-hour refresh margin, whether or not welfare is
 enabled, with a 15-minute retry backoff after a failure and the two-second
-account stagger. The request path renews an already-expired token before
-selection when its refresh token is still present. A refresh the upstream
-refuses as a credential (a JSON `401`, or an error envelope without a token) marks the
-account `token_expired`, records the reason and keeps it out of dispatch and
-welfare until a fresh login replaces it; a proxy's HTML `401` and a `200`
-answer with neither a token nor an error code are transient and do not mark it
-dead. The pre-dispatch attempt is bounded to one per account per five minutes.
-Failure writebacks are keyed to the access token the
-attempt carried, so a late failure from a credential a re-login has already
-replaced cannot park the new one. A manual `POST /admin/welfare` bypasses the daily schedule and
-still respects the night window; it refreshes a near-expiry token first, and an
-explicit `uid` for an account without personal welfare or with `tasksEnabled`
-off is refused with `400`. A claiming run writes the same progress, while
+account stagger. A token with no known expiry is renewed on a bounded six-hour
+re-check instead of waiting for a `401`. The request path renews an
+already-expired token before selection when its refresh token is still present.
+A refresh the upstream refuses as a credential — a JSON `401`, a `401` whose
+`WWW-Authenticate` challenge names `invalid_token`, or a token-less error
+envelope whose code or message names an authentication failure — marks the
+account `token_expired`, records the upstream reason in `lastError` and keeps
+it out of dispatch and welfare until a successful refresh, a fresh login or an
+import replaces it. A proxy's HTML `401` without such a challenge, a
+busy/server-style envelope and a `200` answer with neither a token nor an error
+code are transient and do not mark it dead. A refused credential that still has
+a refresh token is re-checked every six hours (the first check is due right
+after startup), so a stale refusal recovers without a manual login; an operator
+refresh and `POST /admin/accounts/refresh` cover refused credentials too. The
+pre-dispatch attempt is bounded to one per account per five minutes. Failure
+writebacks are keyed to the access token the attempt carried, so a late failure
+from a credential a re-login has already replaced cannot park the new one. A
+rotated pair that cannot be persisted after a successful refresh is retried; a
+persistent write failure is logged with the fact that the previous refresh
+token is already consumed upstream. A manual `POST /admin/welfare` bypasses the
+daily schedule and still respects the night window; it refreshes a near-expiry
+token first, skips accounts the scheduler would skip (login expired, restricted
+or cooling) instead of spending requests on them, and an explicit `uid` for an
+account without personal welfare, with `tasksEnabled` off or otherwise unable
+to run is refused with `400`. A claiming run writes the same progress, while
 `claim: false` skips reward claims (check-in, travel claim, box opening, gift/
 tier/lottery, growth claims) and does not mark routine progress done. Progress
 reporting such as activity events, travel departure and make-up-card use still
@@ -545,7 +557,8 @@ own module. None has a `WB_*` variable, a `config.json` key or an
   15 minutes), disabled in manual mode;
 - the welfare schedule policy: Beijing time, the 00:05 reset guard, the 23:30
   daily cutoff, the 5m/15m/30m/1h/2h retry backoff, the 23:00–08:00 night window
-  for night-only growth tasks, and the 15-minute token-refresh retry; daily
+  for night-only growth tasks, the 24-hour token-renewal margin, the 15-minute
+  token-refresh retry and the six-hour re-check of a refused credential; daily
   progress is stored on the account file, not in configuration.
 
 The reference project exposed most of these as knobs; this gateway treats them
@@ -625,8 +638,8 @@ it survives restarts, refreshes and re-logins, and only a real success or its
 expiry clears it. A refresh writes back only the credential fields it changed,
 so an operator edit made while the refresh was in flight is not overwritten.
 `tokenExpired` records that the upstream refused the credential on refresh; the
-account stays out of dispatch and welfare, and only a fresh login or import
-replaces it.
+account stays out of dispatch and welfare, and a successful refresh (including
+the automatic six-hour re-check), a fresh login or an import clears it.
 A failure recorded while the refresh was in flight also keeps its cooldown and
 reason; only a cooldown that already existed when the refresh began is replaced
 by the refreshed snapshot.

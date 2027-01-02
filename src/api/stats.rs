@@ -101,17 +101,27 @@ pub fn note_quota_value(
     let Some(usage) = usage.filter(|usage| usage.is_object()) else {
         return;
     };
-    if crate::stats::token_counts(usage).is_none() {
-        return;
-    }
-    let Some(quota) = usage.get("quota") else {
+    let Some(quota) = usage.get("quota").filter(|quota| quota.is_object()) else {
         return;
     };
-    let percent = quota.get("percent").and_then(serde_json::Value::as_f64);
-    let reset_at = quota
-        .get("reset_at")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|at| at.parse::<i64>().ok());
+    // The upstream normally sends the reset as a numeric string; accept a JSON
+    // number as well, and let percent be a numeric string, so a schema tweak
+    // does not silently drop the window. The quota block is recorded even when
+    // the frame carried no token counts.
+    let percent = quota.get("percent").and_then(|value| {
+        value.as_f64().or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<f64>().ok())
+        })
+    });
+    let reset_at = quota.get("reset_at").and_then(|value| {
+        value.as_i64().or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+        })
+    });
     if let (Some(percent), Some(reset_at)) = (percent, reset_at) {
         // The upstream names the *family* the quota belongs to, which is not
         // always the model the client asked for; the window is recorded under
@@ -216,5 +226,21 @@ mod tests {
         });
         note_quota_value(&quotas, "u1", "requested-model", &payload);
         assert_eq!(quotas.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn a_numeric_quota_reset_is_recorded_without_token_counts() {
+        let quotas = crate::throttle::Quotas::default();
+        let reset_at = crate::throttle::now_secs() + 60;
+        let payload = serde_json::json!({
+            "usage": {
+                "quota": {"percent": "80.5", "reset_at": reset_at}
+            }
+        });
+        note_quota_value(&quotas, "u1", "requested-model", &payload);
+        let rows = quotas.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["resetAt"], reset_at);
+        assert_eq!(rows[0]["percent"], 80.5);
     }
 }

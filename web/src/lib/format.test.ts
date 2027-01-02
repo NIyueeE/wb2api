@@ -5,6 +5,7 @@ import {
   formatBeijingShort,
   formatBeijingTime,
   formatNumber,
+  formatRemaining,
   formatTokenCount,
   formatUptime,
   shortUid,
@@ -52,6 +53,26 @@ describe("number, uptime and identifier formatting", () => {
     expect(formatUptime(4872, "zh")).toBe("1 小时 21 分");
     expect(formatUptime(12, "en")).toBe("12s");
     expect(formatUptime(-1, "en")).toBe("—");
+  });
+
+  test("remaining waits keep seconds visible so a countdown ticks", () => {
+    expect(formatRemaining(0, "en")).toBe("0s");
+    expect(formatRemaining(9, "en")).toBe("9s");
+    expect(formatRemaining(61, "en")).toBe("1m 1s");
+    expect(formatRemaining(3600, "en")).toBe("1h 0m 0s");
+    expect(formatRemaining(3723, "en")).toBe("1h 2m 3s");
+    expect(formatRemaining(90061, "en")).toBe("1d 1h 1m 1s");
+    expect(formatRemaining(0, "zh")).toBe("0 秒");
+    expect(formatRemaining(59, "zh")).toBe("59 秒");
+    expect(formatRemaining(61, "zh")).toBe("1 分 1 秒");
+    expect(formatRemaining(3723, "zh")).toBe("1 小时 2 分 3 秒");
+    expect(formatRemaining(90061, "zh")).toBe("1 天 1 小时 1 分 1 秒");
+  });
+
+  test("remaining waits clamp negative and non-finite values to zero", () => {
+    expect(formatRemaining(-12, "en")).toBe("0s");
+    expect(formatRemaining(Number.NaN, "zh")).toBe("0 秒");
+    expect(formatRemaining(Number.POSITIVE_INFINITY, "en")).toBe("0s");
   });
 
   test("uids keep their head and tail when shortened", () => {

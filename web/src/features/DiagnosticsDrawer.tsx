@@ -5,9 +5,11 @@ import type { Config, QuotasResponse, Stats, ThrottlesResponse } from "../api/ty
 import { Dialog } from "../components/Dialog";
 import { Button, Chip, IconButton, Spinner } from "../components/ui";
 import type { LogTail } from "../hooks/useLogTail";
+import { useNow } from "../hooks/useNow";
 import { useI18n } from "../i18n";
 import { errorMessage } from "../lib/errors";
-import { formatBeijingTime, poolModeLabel, shortUid } from "../lib/format";
+import { poolModeLabel, shortUid } from "../lib/format";
+import { quotaResetLabel, remainingSeconds } from "../lib/quota";
 
 type LevelFilter = "ALL" | "INFO" | "WARN" | "ERROR";
 
@@ -41,6 +43,7 @@ export function DiagnosticsDrawer({
   onLiftThrottles,
 }: DiagnosticsDrawerProps) {
   const { t, lang } = useI18n();
+  const nowSecs = useNow(open);
   const titleId = useId();
   const [level, setLevel] = useState<LevelFilter>("ALL");
   const [query, setQuery] = useState("");
@@ -228,6 +231,11 @@ export function DiagnosticsDrawer({
           <aside className="diag-side">
             <section className="diag-section">
               <h3>{t("diag.stats")}</h3>
+              {statsError && stats ? (
+                <p className="diag-error" title={statsError}>
+                  {t("errors.stale")}
+                </p>
+              ) : null}
               {statsError && !stats ? (
                 <p className="diag-error">{statsError}</p>
               ) : stats ? (
@@ -277,6 +285,11 @@ export function DiagnosticsDrawer({
                   </Button>
                 ) : null}
               </div>
+              {throttlesError && throttles ? (
+                <p className="diag-error" title={throttlesError}>
+                  {t("errors.stale")}
+                </p>
+              ) : null}
               {throttlesError && !throttles ? (
                 <p className="diag-error">{throttlesError}</p>
               ) : throttles === null ? (
@@ -293,7 +306,9 @@ export function DiagnosticsDrawer({
                       <span className="mono">{shortUid(row.uid)}</span>
                       <span className="throttle-model">{row.model}</span>
                       <span className="muted">
-                        {t("diag.throttleRemaining", { seconds: row.secondsLeft })}
+                        {t("diag.throttleRemaining", {
+                          seconds: remainingSeconds(row.expiresAt, row.secondsLeft, nowSecs),
+                        })}
                       </span>
                     </div>
                   ))}
@@ -336,6 +351,11 @@ export function DiagnosticsDrawer({
 
             <section className="diag-section">
               <h3>{t("diag.quotas")}</h3>
+              {quotasError && quotas ? (
+                <p className="diag-error" title={quotasError}>
+                  {t("errors.stale")}
+                </p>
+              ) : null}
               {quotasError && !quotas ? (
                 <p className="diag-error">{quotasError}</p>
               ) : quotas === null ? (
@@ -358,13 +378,7 @@ export function DiagnosticsDrawer({
                         </div>
                         <div className="quota-percent">
                           <span>{t("diag.quotaPercent", { percent: Math.round(percent) })}</span>
-                          <span className="muted">
-                            {row.resetAt > 0
-                              ? t("diag.quotaReset", {
-                                  time: formatBeijingTime(row.resetAt, lang),
-                                })
-                              : ""}
-                          </span>
+                          <span className="muted">{quotaResetLabel(row, nowSecs, lang, t)}</span>
                         </div>
                         <div className="progress-track" aria-hidden="true">
                           <span className="progress-fill" style={{ width: `${percent}%` }} />
@@ -378,6 +392,11 @@ export function DiagnosticsDrawer({
 
             <section className="diag-section">
               <h3>{t("diag.deployment")}</h3>
+              {configError && config ? (
+                <p className="diag-error" title={configError}>
+                  {t("errors.stale")}
+                </p>
+              ) : null}
               {configError && !config ? (
                 <p className="diag-error">{configError}</p>
               ) : config === null ? (

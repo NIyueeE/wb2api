@@ -4,7 +4,10 @@ import type { Stats } from "../api/types";
 import { Spinner } from "../components/ui";
 import { useI18n } from "../i18n";
 import { formatNumber, formatUptime, shortUid } from "../lib/format";
-import { accountUsage, chatTotals, tokenTotals, topModels } from "../lib/stats";
+import { accountUsage, chatTotals, tokenTotals, topModels, usageTail } from "../lib/stats";
+
+/** The overview keeps the card compact; everything beyond is summed below it. */
+const OVERVIEW_ROWS = 4;
 
 export interface OverviewCardProps {
   stats: Stats | null;
@@ -18,8 +21,12 @@ export function OverviewCard({ stats, statsError, accountNames }: OverviewCardPr
 
   const chat = stats ? chatTotals(stats) : null;
   const tokens = stats ? tokenTotals(stats) : null;
-  const models = stats ? topModels(stats) : [];
-  const accounts = stats ? accountUsage(stats) : [];
+  const allModels = stats ? topModels(stats, Number.MAX_SAFE_INTEGER) : [];
+  const allAccounts = stats ? accountUsage(stats, Number.MAX_SAFE_INTEGER) : [];
+  const models = allModels.slice(0, OVERVIEW_ROWS);
+  const accounts = allAccounts.slice(0, OVERVIEW_ROWS);
+  const modelTail = usageTail(allModels, OVERVIEW_ROWS);
+  const accountTail = usageTail(allAccounts, OVERVIEW_ROWS);
   const maxTokens = models.reduce((max, row) => Math.max(max, row.totalTokens), 1);
   const maxCredits = accounts.reduce((max, row) => Math.max(max, row.creditsUsed ?? 0), 0);
 
@@ -73,7 +80,7 @@ export function OverviewCard({ stats, statsError, accountNames }: OverviewCardPr
           </div>
 
           <div className="overview-models">
-            <h3>{t("overview.models")}</h3>
+            <h3 title={t("overview.modelsHint")}>{t("overview.models")}</h3>
             {models.length === 0 ? (
               <p className="section-note">{t("overview.noModels")}</p>
             ) : (
@@ -103,10 +110,19 @@ export function OverviewCard({ stats, statsError, accountNames }: OverviewCardPr
                 ))}
               </div>
             )}
+            {modelTail.count > 0 ? (
+              <p className="section-note">
+                {t("overview.moreModels", {
+                  count: modelTail.count,
+                  requests: formatNumber(modelTail.requests, lang, 0),
+                  tokens: formatNumber(modelTail.totalTokens, lang, 0),
+                })}
+              </p>
+            ) : null}
           </div>
 
           <div className="overview-models">
-            <h3 title={t("overview.creditsHint")}>{t("overview.accounts")}</h3>
+            <h3 title={t("overview.accountsHint")}>{t("overview.accounts")}</h3>
             {accounts.length === 0 ? (
               <p className="section-note">{t("overview.noAccounts")}</p>
             ) : (
@@ -144,6 +160,14 @@ export function OverviewCard({ stats, statsError, accountNames }: OverviewCardPr
                 })}
               </div>
             )}
+            {accountTail.count > 0 ? (
+              <p className="section-note">
+                {t("overview.moreAccounts", {
+                  count: accountTail.count,
+                  requests: formatNumber(accountTail.requests, lang, 0),
+                })}
+              </p>
+            ) : null}
           </div>
         </div>
       )}

@@ -186,6 +186,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     statsRes,
     throttlesRes,
     poolRes,
+    quotasRes,
+    pendingRes,
   ].some((resource) => resource.data !== null && resource.error !== null);
 
   if (!coreReady) {

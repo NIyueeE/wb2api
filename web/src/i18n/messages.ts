@@ -153,6 +153,9 @@ export const zh = {
   "accounts.relogin": "重新登录",
   "accounts.reloginNeeded": "需要重新登录",
   "accounts.reloginHint": "凭据已失效，重新登录后会替换该账号的凭据并恢复服务。",
+  "accounts.noRefreshTokenTitle": "无法自动续期",
+  "accounts.noRefreshToken":
+    "此账号没有 refresh token，访问令牌到期后将无法自动续期，只能重新登录。",
   "accounts.runWelfare": "运行福利…",
   "accounts.delete": "删除账户",
   "accounts.uidCopy": "复制 UID",
@@ -337,7 +340,9 @@ export const zh = {
   "diag.quotas": "配额窗口",
   "diag.noQuotas": "暂无配额窗口",
   "diag.quotaFull": "已满",
-  "diag.quotaReset": "重置于 {time}",
+  "diag.quotaReset": "将在 {duration}后重置（{time}）",
+  "diag.quotaResetDue": "即将重置",
+  "diag.quotaResetUnknown": "重置时间未知",
   "diag.quotaPercent": "{percent}% 已用",
   "diag.deployment": "部署信息",
   "diag.version": "版本",
@@ -357,12 +362,17 @@ export const zh = {
   "overview.chatHint": "只统计 chat、messages、responses；不含控制台轮询",
   "overview.inFlightHint": "包含控制台自身的轮询请求",
   "overview.models": "按模型",
+  "overview.modelsHint": "按 Token 总量排序；显示前 4 名，其余在下方汇总",
   "overview.noModels": "还没有调用统计",
   "overview.modelUsage": "{requests} 次 · {tokens} tokens",
+  "overview.moreModels": "另有 {count} 个模型未显示：{requests} 次 · {tokens} tokens",
   "overview.accounts": "按账号",
+  "overview.accountsHint":
+    "积分消耗来自上游返回的 usage.credit，只统计已归属到账号的请求；显示前 4 名，其余在下方汇总",
   "overview.noAccounts": "还没有账号调用",
   "overview.accountUsage": "{requests} 次 · {credits} 积分",
   "overview.accountUsageNoCredit": "{requests} 次 · 未报告积分",
+  "overview.moreAccounts": "另有 {count} 个账号未显示：{requests} 次",
   "overview.creditsHint": "积分消耗来自上游返回的 usage.credit，自本次启动累计",
 
   "addAccount.title": "添加账户",
@@ -576,6 +586,9 @@ export const en: Record<TranslationKey, string> = {
   "accounts.reloginNeeded": "Sign-in required",
   "accounts.reloginHint":
     "The credential was rejected. Signing in again replaces this account's credential and restores service.",
+  "accounts.noRefreshTokenTitle": "Cannot renew automatically",
+  "accounts.noRefreshToken":
+    "This account has no refresh token, so it cannot renew itself; it will need a sign-in when the access token expires.",
   "accounts.runWelfare": "Run welfare…",
   "accounts.delete": "Remove account",
   "accounts.uidCopy": "Copy UID",
@@ -767,7 +780,9 @@ export const en: Record<TranslationKey, string> = {
   "diag.quotas": "Quota windows",
   "diag.noQuotas": "No quota windows reported",
   "diag.quotaFull": "Full",
-  "diag.quotaReset": "Resets {time}",
+  "diag.quotaReset": "Resets in {duration} ({time})",
+  "diag.quotaResetDue": "Resets now",
+  "diag.quotaResetUnknown": "Reset time unknown",
   "diag.quotaPercent": "{percent}% used",
   "diag.deployment": "Deployment",
   "diag.version": "Version",
@@ -787,12 +802,18 @@ export const en: Record<TranslationKey, string> = {
   "overview.chatHint": "Counts chat, messages and responses only; console polling is excluded",
   "overview.inFlightHint": "Includes the panel's own polling requests",
   "overview.models": "By model",
+  "overview.modelsHint":
+    "Ranked by total tokens; the top four are shown and the rest are summed below",
   "overview.noModels": "No usage recorded yet",
   "overview.modelUsage": "{requests} calls · {tokens} tokens",
+  "overview.moreModels": "{count} more models not shown: {requests} calls · {tokens} tokens",
   "overview.accounts": "By account",
+  "overview.accountsHint":
+    "Credits come from the upstream's usage.credit; only requests attributed to an account are counted. The top four are shown and the rest are summed below",
   "overview.noAccounts": "No account usage yet",
   "overview.accountUsage": "{requests} calls · {credits} credits",
   "overview.accountUsageNoCredit": "{requests} calls · credits not reported",
+  "overview.moreAccounts": "{count} more accounts not shown: {requests} calls",
   "overview.creditsHint":
     "Credits used are the upstream-reported usage.credit since this process started",
 

@@ -198,12 +198,17 @@ impl Quotas {
         } else {
             reset_at
         };
-        if reset_at > 0 && reset_at <= now {
+        let key = (uid.to_owned(), model.to_owned());
+        if reset_at <= now {
+            // A window with no usable reset instant (0 or already past) cannot
+            // be scheduled. Dropping any existing row for the key also clears
+            // a stale full window once the upstream reports its successor, so
+            // dispatch and the account summary stop disagreeing about it.
+            self.lock().remove(&key);
             return;
         }
-        let key = (uid.to_owned(), model.to_owned());
         let mut guard = self.lock();
-        guard.retain(|_, window| window.reset_at == 0 || window.reset_at > now);
+        guard.retain(|_, window| window.reset_at > now);
         if !guard.contains_key(&key) && guard.len() >= MAX_ENTRIES {
             return;
         }
@@ -262,7 +267,7 @@ impl Quotas {
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let now = now_secs();
         let mut guard = self.lock();
-        guard.retain(|_, window| window.reset_at == 0 || window.reset_at > now);
+        guard.retain(|_, window| window.reset_at > now);
         let mut rows: Vec<serde_json::Value> = guard
             .iter()
             .map(|((uid, model), window)| {
@@ -563,6 +568,30 @@ mod tests {
         let quotas = Quotas::default();
         quotas.note("u1", "m", 100.0, crate::throttle::now_secs() - 10);
         assert!(quotas.exhausted("u1", "m").is_none());
+    }
+
+    #[test]
+    fn a_window_with_an_unknown_reset_is_not_recorded_or_blocking() {
+        let quotas = Quotas::default();
+        quotas.note("u1", "m", 100.0, 0);
+        assert_eq!(quotas.snapshot().len(), 0);
+        assert!(quotas.exhausted("u1", "m").is_none());
+        assert_eq!(quotas.exhausted_for_account("u1").len(), 0);
+    }
+
+    #[test]
+    fn a_report_after_the_reset_clears_a_stale_full_window() {
+        let quotas = Quotas::default();
+        let now = crate::throttle::now_secs();
+        quotas.note("u1", "m", 100.0, now + 600);
+        assert!(quotas.exhausted("u1", "m").is_some());
+        assert_eq!(quotas.exhausted_for_account("u1").len(), 1);
+        // The upstream has rolled over to a new window: the old full row must
+        // not keep the model parked or shown as exhausted.
+        quotas.note("u1", "m", 10.0, now - 1);
+        assert!(quotas.exhausted("u1", "m").is_none());
+        assert_eq!(quotas.snapshot().len(), 0);
+        assert_eq!(quotas.exhausted_for_account("u1").len(), 0);
     }
 
     #[test]

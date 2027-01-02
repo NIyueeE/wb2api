@@ -314,10 +314,9 @@ impl AuthFlow {
             Ok(payload) => payload,
             Err(err) => {
                 if refresh_refused(&err) {
-                    account.note_login_expired("login expired (HTTP 401) — sign in again");
-                    return Err(Error::TokenExpired(
-                        "login expired (HTTP 401) — sign in again".to_owned(),
-                    ));
+                    let reason = refresh_refusal_reason(&err);
+                    account.note_login_expired(&reason);
+                    return Err(Error::TokenExpired(reason));
                 }
                 return Err(err);
             }
@@ -331,16 +330,22 @@ impl AuthFlow {
             .unwrap_or(serde_json::Value::Null);
         let token = json_str(&data, "accessToken");
         if token.is_empty() {
-            let reason = format!("refresh returned no token ({})", json_str(&payload, "msg"));
+            let summary = envelope_summary(&payload);
+            let detail = if summary.is_empty() {
+                "refresh returned no token".to_owned()
+            } else {
+                format!("refresh returned no token ({summary})")
+            };
             if !refresh_answer_is_refusal(&payload) {
                 // A token-less 200 with no explicit error code is not evidence
                 // the credential is dead; keep the account in service until the
                 // access token actually expires.
                 return Err(Error::Upstream {
                     status: 200,
-                    detail: reason,
+                    detail,
                 });
             }
+            let reason = format!("login expired — {detail}");
             account.note_login_expired(&reason);
             return Err(Error::TokenExpired(reason));
         }
@@ -399,16 +404,31 @@ impl AuthFlow {
         }
         match self.refresh(&mut latest).await {
             Ok(()) => {
-                if let Err(err) = pool.update(uid, |stored| {
-                    // A re-login/import may have rotated the credential while
-                    // this refresh was in flight. Only this caller's observed
-                    // token may be replaced; otherwise the old pair would
-                    // clobber the newer one and strand the account.
-                    if stored.access_token == observed_access_token {
-                        stored.copy_refreshed_state(&latest, refresh_started);
+                let mut persisted = Ok(());
+                for attempt in 1..=3u8 {
+                    persisted = pool.update(uid, |stored| {
+                        // A re-login/import may have rotated the credential while
+                        // this refresh was in flight. Only this caller's observed
+                        // token may be replaced; otherwise the old pair would
+                        // clobber the newer one and strand the account.
+                        if stored.access_token == observed_access_token {
+                            stored.copy_refreshed_state(&latest, refresh_started);
+                        }
+                    });
+                    if persisted.is_ok() {
+                        break;
                     }
-                }) {
-                    tracing::warn!("cannot persist the refreshed token of {uid}: {err}");
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                    }
+                }
+                if let Err(err) = persisted {
+                    // The upstream has already rotated: the old refresh token is
+                    // consumed. A later retry with it would look like a dead
+                    // login, so say plainly that the pair was lost.
+                    tracing::error!(
+                        "the rotated credential of {uid} could not be saved; its previous refresh token is already consumed upstream: {err}"
+                    );
                     return Err(err);
                 }
                 Ok(pool.store()?.get(uid).cloned().unwrap_or(latest))
@@ -506,12 +526,67 @@ fn urlencode(value: &str) -> String {
 /// A proxy or gateway in front of the refresh endpoint can answer a 401 HTML
 /// page. Treating every string containing "401" as a dead credential would mark
 /// a healthy account as expired; only a 401 whose body is the upstream's JSON
-/// envelope is taken as the credential being refused.
+/// envelope is taken as the credential being refused, plus a 401 whose
+/// `WWW-Authenticate` challenge names the token as invalid (APISIX writes
+/// `error="invalid_token"` in the header and serves an HTML page).
 fn refresh_refused(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::Upstream { status: 401, detail } if detail.trim_start().starts_with('{')
-    )
+    let Error::Upstream {
+        status: 401,
+        detail,
+    } = err
+    else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    detail.trim_start().starts_with('{')
+        || lower.contains("invalid_token")
+        || lower.contains("invalid-token")
+}
+
+/// A compact, operator-readable reason for a refused refresh.
+///
+/// The upstream's own message is kept when it sent a JSON envelope (for example
+/// `code 12153: ...invalid_grant: Invalid refresh token`), and a gateway's
+/// `WWW-Authenticate` challenge is used when the answer was an HTML page. The
+/// reason lands in `lastError`, so the panel explains *why* a login expired.
+fn refresh_refusal_reason(err: &Error) -> String {
+    let Error::Upstream { status, detail } = err else {
+        return format!("login expired — {err}");
+    };
+    match detail_refusal_reason(detail) {
+        Some(reason) => format!("login expired — refresh refused (HTTP {status}): {reason}"),
+        None => format!("login expired — refresh refused (HTTP {status})"),
+    }
+}
+
+/// Reads the reason out of a refusal detail: an upstream JSON envelope or the
+/// gateway's `WWW-Authenticate` challenge appended by the HTTP client.
+fn detail_refusal_reason(detail: &str) -> Option<String> {
+    let body = detail
+        .split(" [www-authenticate: ")
+        .next()
+        .unwrap_or(detail);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        let summary = envelope_summary(&value);
+        if !summary.is_empty() {
+            return Some(summary);
+        }
+    }
+    let (_, challenge) = detail.split_once("[www-authenticate: ")?;
+    let challenge = challenge.trim_end_matches(']').trim();
+    (!challenge.is_empty()).then(|| challenge.chars().take(160).collect())
+}
+
+/// A compact description of an upstream error envelope's code and message.
+fn envelope_summary(payload: &serde_json::Value) -> String {
+    let code = payload.get("code").and_then(serde_json::Value::as_i64);
+    let msg = json_str(payload, "msg");
+    match (code, msg.is_empty()) {
+        (Some(code), false) => format!("code {code}: {msg}"),
+        (Some(code), true) => format!("code {code}"),
+        (None, false) => msg,
+        (None, true) => String::new(),
+    }
 }
 
 /// Whether a token-less `200` refresh answer is an explicit refusal.
@@ -522,10 +597,37 @@ fn refresh_refused(err: &Error) -> bool {
 /// it stays a transient failure and the access token keeps working until its
 /// own expiry.
 fn refresh_answer_is_refusal(payload: &serde_json::Value) -> bool {
-    payload
-        .get("code")
-        .and_then(serde_json::Value::as_i64)
-        .is_some_and(|code| code != 0)
+    let code = payload.get("code").and_then(|value| {
+        value.as_i64().or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+        })
+    });
+    if code.is_none_or(|code| code == 0) {
+        return false;
+    }
+    // A token-less 200 is not the normal auth-refusal shape (the refresh
+    // endpoint answers a dead token with a JSON 401). Mark the credential dead
+    // only when the answer names an auth failure; a transient envelope such as
+    // a server-busy code must not latch the account as login-expired.
+    let msg = json_str(payload, "msg").to_ascii_lowercase();
+    matches!(code, Some(401 | 12153))
+        || [
+            "invalid_grant",
+            "invalid_token",
+            "invalid-token",
+            "token expired",
+            "refresh token",
+            "refresh_token",
+            "unauthorized",
+            "revoked",
+            "登录已过期",
+            "凭证已失效",
+            "凭证失效",
+        ]
+        .iter()
+        .any(|marker| msg.contains(marker))
 }
 
 /// Whether a completed login may be committed to the account that started it.
@@ -567,14 +669,26 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_failure_is_dead_only_for_a_json_401() {
+    fn a_refresh_failure_is_dead_for_a_json_401_or_invalid_token_challenge() {
         assert!(refresh_refused(&Error::Upstream {
             status: 401,
             detail: r#"{"code":401,"msg":"token expired"}"#.to_owned(),
         }));
+        assert!(
+            refresh_refused(&Error::Upstream {
+                status: 401,
+                detail: r#"<html>401</html> [www-authenticate: Bearer realm="copilot", error="invalid_token"]"#
+                    .to_owned(),
+            }),
+            "a gateway challenge naming the token is evidence the credential is dead"
+        );
         assert!(!refresh_refused(&Error::Upstream {
             status: 401,
             detail: "<html><body>401 Unauthorized</body></html>".to_owned(),
+        }));
+        assert!(!refresh_refused(&Error::Upstream {
+            status: 401,
+            detail: r#"<html>401</html> [www-authenticate: Basic realm="staging"]"#.to_owned(),
         }));
         assert!(!refresh_refused(&Error::Upstream {
             status: 502,
@@ -594,6 +708,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_refresh_keeps_the_upstream_reason() {
+        let json = Error::Upstream {
+            status: 401,
+            detail: r#"{"code":12153,"msg":"12153:refresh token failed:400 Bad Request: invalid_grant: Invalid refresh token"}"#
+                .to_owned(),
+        };
+        let reason = refresh_refusal_reason(&json);
+        assert!(reason.contains("login expired"), "{reason}");
+        assert!(reason.contains("code 12153"), "{reason}");
+        assert!(reason.contains("invalid_grant"), "{reason}");
+
+        let challenge = Error::Upstream {
+            status: 401,
+            detail: r#"<html>401</html> [www-authenticate: Bearer realm="copilot", error="invalid_token"]"#
+                .to_owned(),
+        };
+        let reason = refresh_refusal_reason(&challenge);
+        assert!(reason.contains("invalid_token"), "{reason}");
+        assert!(!reason.contains("<html>"), "{reason}");
+    }
+
+    #[test]
+    fn a_token_less_error_envelope_reports_its_code_and_message() {
+        let summary = envelope_summary(&serde_json::json!({"code": 500, "msg": "busy"}));
+        assert_eq!(summary, "code 500: busy");
+        assert_eq!(
+            envelope_summary(&serde_json::json!({"code": 12153})),
+            "code 12153"
+        );
+        assert_eq!(envelope_summary(&serde_json::json!({})), "");
+    }
+
+    #[test]
     fn a_relogin_only_accepts_the_account_that_started_it() {
         assert!(
             login_matches(None, "u1"),
@@ -604,15 +751,30 @@ mod tests {
     }
 
     #[test]
-    fn a_token_less_refresh_answer_is_dead_only_with_an_error_code() {
+    fn a_token_less_refresh_answer_is_dead_only_for_an_auth_shaped_error() {
         assert!(refresh_answer_is_refusal(&serde_json::json!({
             "code": 401,
             "msg": "token expired"
+        })));
+        assert!(refresh_answer_is_refusal(&serde_json::json!({
+            "code": 12153,
+            "msg": "12153:refresh token failed:400 Bad Request: invalid_grant"
+        })));
+        assert!(refresh_answer_is_refusal(&serde_json::json!({
+            "code": "12153",
+            "msg": "refresh token revoked"
         })));
         assert!(!refresh_answer_is_refusal(&serde_json::json!({
             "code": 0,
             "msg": ""
         })));
+        assert!(
+            !refresh_answer_is_refusal(&serde_json::json!({
+                "code": 500,
+                "msg": "server busy"
+            })),
+            "a transient error envelope must not latch the account as dead"
+        );
         assert!(!refresh_answer_is_refusal(
             &serde_json::json!({"msg": "gateway"})
         ));

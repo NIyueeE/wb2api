@@ -33,10 +33,12 @@ import type {
 import { CopyButton } from "../components/CopyButton";
 import { ActionMenu, MenuItem } from "../components/Menu";
 import { Button, Chip, IconButton, Switch } from "../components/ui";
+import { useNow } from "../hooks/useNow";
 import { type TranslationKey, useI18n } from "../i18n";
 import {
   accountDisplayName,
   accountNeedsRelogin,
+  accountNeedsRenewalWarning,
   accountStateLabelKey,
   accountStateTone,
   classifyAccountState,
@@ -51,6 +53,7 @@ import {
   shortUid,
 } from "../lib/format";
 import { moveAccountBySteps, moveAccountByUid, sortAccountsByPriority } from "../lib/priority";
+import { quotaResetLabel, remainingSeconds } from "../lib/quota";
 import { taskCounts } from "../lib/tasks";
 import { nextWelfareRetry, ROUTINE_KEYS, routineStatuses, welfareDoneCount } from "../lib/welfare";
 import { AccountTasks } from "./AccountTasks";
@@ -117,9 +120,10 @@ export function AccountsCard(props: AccountsCardProps) {
   const [announcement, setAnnouncement] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const dragUidRef = useRef<string | null>(null);
-  const nowSecs = Math.floor(Date.now() / 1000);
-  const today = beijingDayString();
   const accounts = props.accounts;
+  const hasAccounts = accounts.length > 0;
+  const nowSecs = useNow(hasAccounts);
+  const today = beijingDayString();
   const orderedAccounts = useMemo(() => sortAccountsByPriority(accounts), [accounts]);
   const orderedRef = useRef(orderedAccounts);
   orderedRef.current = orderedAccounts;
@@ -128,7 +132,6 @@ export function AccountsCard(props: AccountsCardProps) {
   priorityDisabledRef.current = priorityDisabled;
   const onReorderRef = useRef(props.onReorderPriorities);
   onReorderRef.current = props.onReorderPriorities;
-  const hasAccounts = accounts.length > 0;
   const creditsByUid = new Map((props.credits?.data ?? []).map((row) => [row.uid, row] as const));
   const total = props.credits?.balance ?? null;
   const updatedAt = props.credits?.updatedAt ?? null;
@@ -381,25 +384,31 @@ export function AccountsCard(props: AccountsCardProps) {
             const name = accountDisplayName(account);
             const kind = classifyAccountState(account);
             const reloginNeeded = accountNeedsRelogin(kind);
+            const renewalWarning = accountNeedsRenewalWarning(account);
+            // Manual welfare now skips accounts the scheduler would skip; the
+            // row action should not invite a call the server will refuse.
+            const welfareBlocked = reloginNeeded || kind === "restricted" || kind === "cooling";
             const modelCooldowns = account.modelCooldowns ?? [];
             const modelQuotas = account.modelQuotas ?? [];
+            const coolingSecondsLeft = remainingSeconds(
+              account.cooldownUntil,
+              account.cooldownSecondsLeft,
+              nowSecs,
+            );
             const coolingLabel =
-              kind === "cooling" && account.cooldownSecondsLeft > 0
-                ? t("accounts.state.coolingFor", { seconds: account.cooldownSecondsLeft })
+              kind === "cooling" && coolingSecondsLeft > 0
+                ? t("accounts.state.coolingFor", { seconds: coolingSecondsLeft })
                 : t(accountStateLabelKey(kind));
             const modelCooldownTitle = modelCooldowns
               .map(
                 (row) =>
-                  `${row.model} · ${t("accounts.modelCoolingRemaining", { seconds: row.secondsLeft })}`,
+                  `${row.model} · ${t("accounts.modelCoolingRemaining", {
+                    seconds: remainingSeconds(row.expiresAt, row.secondsLeft, nowSecs),
+                  })}`,
               )
               .join("\n");
             const modelQuotaTitle = modelQuotas
-              .map(
-                (row) =>
-                  `${row.model} · ${t("diag.quotaReset", {
-                    time: formatBeijingTime(row.resetAt, lang),
-                  })}`,
-              )
+              .map((row) => `${row.model} · ${quotaResetLabel(row, nowSecs, lang, t)}`)
               .join("\n");
             const isExpanded = expanded === account.uid;
             const isPending = pending.has(account.uid);
@@ -630,7 +639,12 @@ export function AccountsCard(props: AccountsCardProps) {
                       </MenuItem>
                       <MenuItem
                         icon={<Play size={14} aria-hidden="true" />}
-                        disabled={isPending || !account.personalWelfare || !account.tasksEnabled}
+                        disabled={
+                          isPending ||
+                          welfareBlocked ||
+                          !account.personalWelfare ||
+                          !account.tasksEnabled
+                        }
                         onSelect={() => props.onRunWelfare(account)}
                       >
                         {t("accounts.runWelfare")}
@@ -705,6 +719,18 @@ export function AccountsCard(props: AccountsCardProps) {
                       </div>
                     ) : null}
 
+                    {renewalWarning ? (
+                      <div className="detail-error" role="note">
+                        <AlertCircle size={14} aria-hidden="true" />
+                        <div>
+                          <span className="detail-error-label">
+                            {t("accounts.noRefreshTokenTitle")}
+                          </span>
+                          <span>{t("accounts.noRefreshToken")}</span>
+                        </div>
+                      </div>
+                    ) : null}
+
                     {account.lastError ? (
                       <div className="detail-error" role="note">
                         <AlertCircle size={14} aria-hidden="true" />
@@ -729,7 +755,11 @@ export function AccountsCard(props: AccountsCardProps) {
                               </span>
                               <span className="routine-detail">
                                 {t("accounts.modelCoolingRemaining", {
-                                  seconds: row.secondsLeft,
+                                  seconds: remainingSeconds(
+                                    row.expiresAt,
+                                    row.secondsLeft,
+                                    nowSecs,
+                                  ),
                                 })}
                               </span>
                             </div>
@@ -751,9 +781,7 @@ export function AccountsCard(props: AccountsCardProps) {
                                 {row.model}
                               </span>
                               <span className="routine-detail">
-                                {t("diag.quotaReset", {
-                                  time: formatBeijingTime(row.resetAt, lang),
-                                })}
+                                {quotaResetLabel(row, nowSecs, lang, t)}
                               </span>
                             </div>
                           ))}
@@ -769,7 +797,10 @@ export function AccountsCard(props: AccountsCardProps) {
                             size="sm"
                             variant="ghost"
                             disabled={
-                              isPending || !account.personalWelfare || !account.tasksEnabled
+                              isPending ||
+                              welfareBlocked ||
+                              !account.personalWelfare ||
+                              !account.tasksEnabled
                             }
                             onClick={() => props.onRunWelfare(account)}
                           >

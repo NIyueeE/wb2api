@@ -65,3 +65,15 @@ export function accountDisplayName(account: AccountSummary): string {
 export function accountNeedsRelogin(kind: AccountStateKind): boolean {
   return kind === "loginExpired" || kind === "tokenExpired";
 }
+
+/**
+ * Whether an account should warn that it cannot renew its credential.
+ *
+ * An imported credential without a refresh token serves only until its access
+ * token expires; after that only a fresh sign-in recovers it. Once the login
+ * is already expired the re-login notice explains the same thing, so the two
+ * warnings are not stacked.
+ */
+export function accountNeedsRenewalWarning(account: AccountSummary): boolean {
+  return account.hasRefreshToken === false && !accountNeedsRelogin(classifyAccountState(account));
+}

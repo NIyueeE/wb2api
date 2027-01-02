@@ -177,7 +177,7 @@ validates before saving. A pool-mode change clears conversation bindings.
 | `PATCH` | `/admin/accounts/{uid}` | `enabled`, `tasksEnabled`, `priority` |
 | `DELETE` | `/admin/accounts/{uid}` | retire and delete the credential; `204` |
 | `POST` | `/admin/accounts/{uid}/refresh` | rotate one account's tokens |
-| `POST` | `/admin/accounts/refresh` | rotate every account that needs it |
+| `POST` | `/admin/accounts/refresh` | rotate every account that needs it, including refused credentials and tokens with no known expiry |
 | `GET` | `/admin/login` | pending device-code logins for a reloaded panel, with the target `uid` for a re-login |
 | `POST` | `/admin/login` | start a device-code login; an optional `uid` reconnects that existing account |
 | `GET` | `/admin/login/{state}` | poll one login (`pending`, `completed`, `expired`, `failed`; `mismatch: true` when a re-login approves another account) |
@@ -192,6 +192,13 @@ windows (`cooldownUntil`/`cooldownSecondsLeft`, `restrictedUntil`/
 `restrictedSecondsLeft`), `modelCooldowns` (the subset of `GET /admin/throttles`
 for that account) and `modelQuotas` (the full quota windows dispatch is
 skipping):
+
+`hasRefreshToken` says whether the credential can renew itself; an account
+without one warns in the expanded detail that it will need a sign-in when its
+access token expires. The account's `state` and `lastError` distinguish a dead
+login from a transient failure, and a refused credential keeps the upstream's
+own reason (for example `code 12153`, `invalid_grant`) instead of a generic
+error page.
 
 ```json
 "welfare": {
@@ -291,8 +298,16 @@ sheet.
   model is cooling shows a “model cooling” chip in the row and lists each
   affected model with its remaining window when expanded; a model parked by a
   full upstream quota window shows a “quota exhausted” chip and the affected
-  models/reset times in the expanded detail; an account-wide cooldown shows its
-  remaining seconds in the state chip. An account in the `login expired` or
+  models/reset times in the expanded detail, with the reset shown as a live
+  countdown to the remaining wait (the Beijing time stays as secondary
+  information; a passed reset reads “resets now” and an unknown instant is
+  named). An account-wide cooldown shows its remaining seconds in the state
+  chip, ticking every second between the five-second polls; model cooldowns do
+  the same. The toolbar's “Refresh all tokens” covers the renew window plus
+  credentials the upstream refused or whose expiry is unknown, and the row's
+  refresh action always attempts rotation. An account without a refresh token
+  shows a “cannot renew automatically” warning in the expanded detail. An
+  account in the `login expired` or
   `token expired` state shows a primary “Sign in again” button in the row and a
   matching notice in the expanded detail; the same action is in the overflow
   menu for every account. The
@@ -331,7 +346,9 @@ sheet.
   routines, earned credit and errors per account; a restriction hold (429) is
   explained.
   Activity tasks are checked from the account's task section. The request locks
-  while running so it cannot be submitted twice.
+  while running so it cannot be submitted twice. The per-account run action is
+  disabled for login-expired, restricted or cooling accounts, and a bulk run
+  skips them instead of spending requests on refusals.
 - **API keys**: create with an optional label; the complete key is revealed once
   with copy, Base URL and a curl example, and the dialog cannot be dismissed by
   Esc/backdrop. An open API shows a warning; static keys are stated as count-only.
@@ -349,14 +366,19 @@ sheet.
 - **Runtime overview**: a compact card below service settings shows since-start
   chat request and failure counts, input/output token totals, in-flight
   requests (including the panel's own polling), uptime, the busiest models by
-  token count and the top accounts by upstream-reported credits used. The
-  account rows show request count and credits; a `null` credit report is shown
+  token count and the top accounts by upstream-reported credits used; the top
+  four of each are listed and any remaining models/accounts are summed in a
+  note below, so nothing is silently dropped. The account tally counts only
+  requests attributed to an account, which is why it can be smaller than the
+  chat total. The account rows show request count and credits; a `null` credit
+  report is shown
   as not reported, never as a zero-cost estimate. It reuses the existing
   5-second stats poll and states that the numbers reset on restart; the route
   breakdown stays in the diagnostics sheet.
 - **Pool hold**: the console polls `GET /admin/pool` with the other five-second
   resources. While a restriction wave holds the pool, a warning bar above the
-  workspace shows the remaining seconds and offers “Lift the hold now”, which
+  workspace shows the remaining seconds (ticking every second locally from the
+  last poll) and offers “Lift the hold now”, which
   sends `PATCH /admin/pool {"clearRestrictionHold":true}`. The bar disappears
   after the hold expires or is lifted; individual `restrictedUntil` windows
   remain visible on their accounts.
@@ -364,7 +386,11 @@ sheet.
   text filter, auto-follow while scrolled to the bottom, overflow notice when the
   ring skipped lines. The right side shows route statistics (with the note that
   the panel's own polling is included), model cooldowns with an inline "lift
-  all" confirmation, quota windows, and read-only deployment info.
+  all" confirmation, quota windows (with live reset countdowns), and read-only
+  deployment info. Once a section has data, a failed poll shows a stale-data
+  notice next to the last known values instead of hiding the error; the top bar
+  covers accounts, credits, settings, keys, stats, cooldowns, pool, quotas and
+  pending logins.
 - **Theme and language**: the theme control is a three-state system/light/dark
   styled menu stored in `localStorage`; `prefers-color-scheme` changes apply live.
   A blocking `theme-init.js` sets the initial theme and `<html lang>` before
