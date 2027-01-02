@@ -191,10 +191,8 @@ impl AuthFlow {
         let payload = match self.client.get_json(&url, &headers).await {
             Ok(payload) => payload,
             Err(err) => {
-                // A transport failure is not a refusal: the browser may still be
-                // working, so the next poll gets another chance.
                 tracing::debug!("login poll error: {err}");
-                return Ok(LoginStatus::Pending);
+                return Ok(poll_error_status(&err));
             }
         };
         let code = payload
@@ -639,6 +637,19 @@ fn login_matches(expected: Option<&str>, uid: &str) -> bool {
     expected.is_none_or(|expected| expected == uid)
 }
 
+/// The status a failed poll request means for the login.
+///
+/// A transport failure (`Error::Http`) is not a refusal: the browser may still
+/// be working, so the next poll gets another chance. A hard answer — an upstream
+/// HTTP or parse failure, or a local failure — is reported now instead of
+/// hiding behind the ten-minute login window.
+fn poll_error_status(err: &Error) -> LoginStatus {
+    match err {
+        Error::Http(_) => LoginStatus::Pending,
+        other => LoginStatus::Failed(format!("login poll failed: {other}")),
+    }
+}
+
 /// The per-account refresh locks shared by every caller in the process.
 ///
 /// The gateway creates several `AuthFlow` instances (chat, scheduler, admin,
@@ -850,6 +861,41 @@ mod tests {
             Ok(LoginStatus::Failed(reason)) => assert!(reason.contains("state not recognised")),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_hard_poll_failure_is_reported_instead_of_pending() {
+        let refused = Error::Upstream {
+            status: 502,
+            detail: "bad gateway".to_owned(),
+        };
+        match poll_error_status(&refused) {
+            LoginStatus::Failed(reason) => {
+                assert!(reason.contains("502"), "{reason}");
+                assert!(reason.contains("bad gateway"), "{reason}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        // Local failures are not a dropped connection either.
+        let local = Error::Store("the login table is poisoned".to_owned());
+        assert!(matches!(poll_error_status(&local), LoginStatus::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_keeps_the_login_pending() {
+        let Ok(client) = reqwest::Client::builder().use_rustls_tls().build() else {
+            return;
+        };
+        let err = client
+            .get("not a url")
+            .send()
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("an invalid URL must fail before any request"));
+        assert!(
+            matches!(poll_error_status(&Error::Http(err)), LoginStatus::Pending),
+            "a transport failure must not end the login polling"
+        );
     }
 
     #[tokio::test]

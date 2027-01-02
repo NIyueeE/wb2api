@@ -162,7 +162,7 @@ impl Scheduler {
             }
             return Ok(());
         }
-        let client = HttpClient::new()?;
+        let client = HttpClient::shared();
         let mut worked = false;
         for mut account in due {
             if worked {
@@ -185,6 +185,13 @@ impl Scheduler {
     /// delayed tick, a restart, or a long previous cycle cannot lose a day by
     /// missing an exact hour.
     async fn cycle(&self) -> Result<()> {
+        if let Some(wait) = self.pool.restriction_hold_remaining() {
+            tracing::debug!(
+                "welfare cycle skipped while the cross-account restriction hold is active for another {}s",
+                wait.as_secs().max(1)
+            );
+            return Ok(());
+        }
         let accounts = self.pool.list()?;
         if accounts.is_empty() {
             return Ok(());
@@ -200,10 +207,17 @@ impl Scheduler {
         // Re-read under the run lock: a manual welfare call or another tick may
         // have just persisted progress for some accounts.
         let accounts = self.pool.list()?;
-        let client = HttpClient::new()?;
+        let client = HttpClient::shared();
         let runner = WelfareRunner::with_gap(client.clone(), self.settings.welfare_gap);
         let mut worked = false;
         for account in accounts {
+            // A restriction recorded by a chat during this pass arms the same
+            // pool-wide hold chat dispatch obeys; stop spending requests on
+            // welfare traffic once it does.
+            if self.pool.restriction_hold_remaining().is_some() {
+                tracing::debug!("welfare cycle stopped: the restriction hold became active");
+                break;
+            }
             let now = clock::beijing_now();
             if !welfare_work_pending(&account, &now) {
                 continue;
@@ -271,6 +285,13 @@ impl Scheduler {
             }
             return Ok(());
         }
+        if let Some(wait) = self.pool.restriction_hold_remaining() {
+            tracing::debug!(
+                "auto credit refresh skipped while the restriction hold is active for another {}s",
+                wait.as_secs().max(1)
+            );
+            return Ok(());
+        }
         let Ok(_sweep) = crate::credits::sweep_lock().try_lock() else {
             tracing::debug!("an auto credit refresh is waiting for an active sweep");
             return Ok(());
@@ -284,7 +305,7 @@ impl Scheduler {
             .iter()
             .map(|account| account.uid.as_str())
             .collect();
-        let client = HttpClient::new()?;
+        let client = HttpClient::shared();
         let auth = crate::auth::AuthFlow::new(client.clone());
         let mut attempted = 0usize;
         let mut refreshed = 0usize;

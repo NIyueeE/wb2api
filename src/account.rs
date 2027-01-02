@@ -28,7 +28,7 @@ pub enum HeaderPurpose {
 /// The on-disk shape is camelCase, matching the credential files the official
 /// desktop client and the reference implementation write: an operator can drop a
 /// credential exported from either straight into `accounts/`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     /// The account's stable id, taken from the token's `sub` claim.

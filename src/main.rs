@@ -132,6 +132,18 @@ async fn serve(
         .with_throttles(std::sync::Arc::clone(&throttles))
         .with_quotas(std::sync::Arc::clone(&quotas)),
     );
+    // Bind before minting or touching the admin password. A port conflict must
+    // fail without writing a first-start password nobody saw: the next start
+    // would find the stored bootstrap record, print nothing, and lock the
+    // operator out of their own panel.
+    let listener = tokio::net::TcpListener::bind(settings.bind_address())
+        .await
+        .map_err(|err| {
+            wb2api::error::Error::Io(std::io::Error::other(format!(
+                "cannot bind {}: {err}",
+                settings.bind_address()
+            )))
+        })?;
     // The admin password is loaded — or minted, on the very first start — before
     // the router exists, because the router's state holds it.
     let (password, minted) = wb2api::password::PasswordRecord::load_or_bootstrap(
@@ -162,14 +174,6 @@ async fn serve(
         .is_ok_and(|record| record.is_bootstrap());
 
     let router = wb2api::api::router(state);
-    let listener = tokio::net::TcpListener::bind(settings.bind_address())
-        .await
-        .map_err(|err| {
-            wb2api::error::Error::Io(std::io::Error::other(format!(
-                "cannot bind {}: {err}",
-                settings.bind_address()
-            )))
-        })?;
     tracing::info!("wb2api listening on {}", settings.bind_address());
     print_startup_notices(&settings, accounts, minted.as_deref(), still_bootstrap);
 

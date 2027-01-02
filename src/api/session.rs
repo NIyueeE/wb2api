@@ -34,17 +34,53 @@ const SESSION_HEADERS: [&str; 8] = [
 /// stable hash so a client cannot turn the binding table into a memory store.
 const MAX_SESSION_KEY_BYTES: usize = 256;
 
+/// The FNV-1a 64-bit basis and prime used for derived session keys.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// An FNV-1a sink that hashes bytes as they are written.
+///
+/// Avoids building a serialized copy of a potentially huge opening message just
+/// to hash it; `serde_json::to_writer` feeds this directly.
+struct FnvHasher {
+    /// The running hash.
+    hash: u64,
+}
+
+impl FnvHasher {
+    /// Starts a new hash.
+    fn new() -> Self {
+        Self { hash: FNV_OFFSET }
+    }
+
+    /// Folds one byte slice into the hash.
+    fn hash_bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.hash ^= u64::from(*byte);
+            self.hash = self.hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+}
+
+impl std::io::Write for FnvHasher {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hash_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Bounds a client-supplied session key.
 fn bounded_session_key(key: String) -> String {
     if key.len() <= MAX_SESSION_KEY_BYTES {
         return key;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("session-{hash:016x}")
+    let mut hasher = FnvHasher::new();
+    hasher.hash_bytes(key.as_bytes());
+    format!("session-{:016x}", hasher.hash)
 }
 
 /// Extracts the session key from the headers and the payload.
@@ -137,21 +173,19 @@ pub fn derive_from_messages(messages: &[Value]) -> String {
     if picked.is_empty() {
         return String::new();
     }
-    let mut fingerprint = String::new();
+    let mut hasher = FnvHasher::new();
     for message in picked {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = message.get("content").map_or_default(Value::to_string);
-        fingerprint.push_str(role);
-        fingerprint.push(':');
-        fingerprint.push_str(&content);
-        fingerprint.push('\n');
+        hasher.hash_bytes(role.as_bytes());
+        hasher.hash_bytes(b":");
+        if let Some(content) = message.get("content") {
+            // Serializing straight into the hasher keeps the derived key free of
+            // a full concatenated fingerprint string (and its JSON copies).
+            let _ = serde_json::to_writer(&mut hasher, content);
+        }
+        hasher.hash_bytes(b"\n");
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in fingerprint.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("affinity-{hash:016x}")
+    format!("affinity-{:016x}", hasher.hash)
 }
 
 #[cfg(test)]

@@ -28,15 +28,14 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
     let realm = Realm::default();
     // The shared catalogue, asked to ignore the age of what it holds: the
     // public route reads the cached answer, and this one wants the current one.
-    let entries = match state.catalog.entries_fresh(&state.settings, realm).await {
-        Ok(entries) => entries,
+    let snapshot = match state.catalog.snapshot_fresh(&state.settings, realm).await {
+        Ok(snapshot) => snapshot,
         Err(err) => return admin::server_error(err.to_string()),
     };
-    let (source, fetched_at) = state.catalog.provenance(realm).unwrap_or(("none", 0));
-    let is_stale = state.catalog.stale(realm).unwrap_or(false);
-    let data: Vec<serde_json::Value> = entries
+    let data: Vec<serde_json::Value> = snapshot
+        .entries
         .iter()
-        .map(|entry| entry.to_json(fetched_at / 1000))
+        .map(|entry| entry.to_json(snapshot.fetched_at / 1000))
         .collect();
     let priced = data
         .iter()
@@ -48,9 +47,9 @@ pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Respon
         .count();
     Json(serde_json::json!({
         "realm": realm.as_str(),
-        "source": source,
-        "stale": is_stale,
-        "fetchedAt": fetched_at,
+        "source": snapshot.source,
+        "stale": snapshot.stale,
+        "fetchedAt": snapshot.fetched_at,
         "snapshotDate": crate::catalog::BUNDLED_SNAPSHOT_DATE,
         "models": data,
         "counts": {

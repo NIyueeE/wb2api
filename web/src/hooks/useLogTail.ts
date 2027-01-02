@@ -11,6 +11,8 @@ export interface LogTail {
   overflow: boolean;
   paused: boolean;
   setPaused: (paused: boolean) => void;
+  /** Re-poll now (used by the stale-data retry action). */
+  refresh: () => void;
 }
 
 const LIMIT = 500;
@@ -150,5 +152,17 @@ export function useLogTail(enabled: boolean, intervalMs: number): LogTail {
     setPaused(next);
   }, []);
 
-  return { lines, loading, error, overflow, paused, setPaused: setPausedStable };
+  const refreshStable = useCallback(() => {
+    runnerRef.current?.();
+  }, []);
+
+  return {
+    lines,
+    loading,
+    error,
+    overflow,
+    paused,
+    setPaused: setPausedStable,
+    refresh: refreshStable,
+  };
 }

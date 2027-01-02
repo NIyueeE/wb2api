@@ -324,7 +324,9 @@ sheet.
   explicit refresh). Removing an account asks for confirmation.
 - **Add account**: one dialog with device-code and import panes. Device login
   starts explicitly, shows the authorization URL with open/copy controls, polls
-  every 1.5 s, supports cancel/restart and reports expiry/failure. Import accepts
+  every 1.5 s, backs off up to 10 s and keeps polling through transient
+  transport/5xx failures with a warning, and stops on a hard 4xx or terminal
+  state; cancel/restart and expiry/failure are reported. Import accepts
   pasted JSON or a `.json` file; the credential is sent only to the gateway and
   cleared from the form. The same dialog handles a targeted re-login: opened
   with an account, it shows only the device-code pane, posts that `uid`, and
@@ -367,10 +369,13 @@ sheet.
   snapshot date and a warning, and a failed refresh says it is showing the last
   successful list rather than presenting it as fresh. Saved entries that match
   no model in the current catalogue appear in a separate expired section with
-  their own checkboxes — unchecking and saving removes them — and only
-  current-catalogue models count toward "selected N of M"; a `prefix*` rule is
-  expanded for display and kept while its matches are unchanged. Metadata the
-  catalogue omits is not invented.
+  their own checkboxes; unchecking and saving removes them while at least one
+  current model remains selected, and with nothing selected the dialog asks for
+  a choice instead of clearing the list. Only current-catalogue models count
+  toward "selected N of M", and a listed set that happens to cover every
+  current model stays listed rather than silently becoming "all". A `prefix*`
+  rule is expanded for display and kept while its matches are unchanged.
+  Metadata the catalogue omits is not invented.
 - **Runtime overview**: a compact card below service settings shows since-start
   chat request and failure counts, input/output token totals, in-flight
   requests (including the panel's own polling), uptime, the busiest models by
@@ -397,8 +402,10 @@ sheet.
   all" confirmation, quota windows (with live reset countdowns), and read-only
   deployment info. Once a section has data, a failed poll shows a stale-data
   notice next to the last known values instead of hiding the error; the top bar
-  covers accounts, credits, settings, keys, stats, cooldowns, pool, quotas and
-  pending logins.
+  covers accounts, credits, settings, keys, stats, cooldowns, pool, pending
+  logins, the log tail and the one-shot config read, and quotas while the
+  diagnostics sheet is open. The retry action refreshes them; settings and API
+  key lists are refreshed by their own mutations instead of every five seconds.
 - **Theme and language**: the theme control is a three-state system/light/dark
   styled menu stored in `localStorage`; `prefers-color-scheme` changes apply live.
   A blocking `theme-init.js` sets the initial theme and `<html lang>` before

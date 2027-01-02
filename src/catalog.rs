@@ -263,6 +263,20 @@ impl ModelEntry {
     }
 }
 
+/// One consistent view of a region's catalogue: rows plus the provenance that
+/// describes where they came from and whether the latest refresh succeeded.
+#[derive(Debug, Clone)]
+pub struct CatalogSnapshot {
+    /// The model rows, in catalogue order.
+    pub entries: Vec<ModelEntry>,
+    /// Where the rows came from (`remote`, `bundled` or `none`).
+    pub source: &'static str,
+    /// When the rows were fetched, in epoch milliseconds.
+    pub fetched_at: i64,
+    /// Whether the latest refresh failed and these rows are a fallback.
+    pub stale: bool,
+}
+
 /// A cached catalogue for one region.
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -345,7 +359,13 @@ impl ModelCatalog {
                     );
                     (entry.entries, "remote", entry.fetched_at, true)
                 }
-                _ => (bundled(realm), "bundled", BUNDLED_TAKEN_AT_MS, true),
+                _ => {
+                    tracing::warn!(
+                        "catalogue refresh failed; serving the bundled snapshot taken on {}",
+                        BUNDLED_SNAPSHOT_DATE
+                    );
+                    (bundled(realm), "bundled", BUNDLED_TAKEN_AT_MS, true)
+                }
             },
         };
         if let Ok(mut cache) = self.cache.lock() {
@@ -404,6 +424,37 @@ impl ModelCatalog {
     ) -> Result<Vec<ModelEntry>> {
         self.refresh(settings, realm, true).await?;
         self.entries(settings, realm).await
+    }
+
+    /// Rows and provenance read under one cache lock.
+    ///
+    /// The operator route needs all four together: reading them separately let
+    /// a concurrent refresh pair rows from one fetch with another fetch's
+    /// source time and staleness flag. Force-refreshing first and then taking
+    /// one snapshot keeps the answer internally consistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cache lock is poisoned or the cache is empty.
+    pub async fn snapshot_fresh(
+        &self,
+        settings: &Settings,
+        realm: Realm,
+    ) -> Result<CatalogSnapshot> {
+        self.refresh(settings, realm, true).await?;
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| Error::Store("the catalogue cache is poisoned".to_owned()))?;
+        let entry = cache
+            .get(&realm)
+            .ok_or_else(|| Error::Store("the catalogue cache is empty".to_owned()))?;
+        Ok(CatalogSnapshot {
+            entries: entry.entries.clone(),
+            source: entry.source,
+            fetched_at: entry.fetched_at,
+            stale: entry.stale,
+        })
     }
 
     /// Where the current entries came from, and when they were fetched.
@@ -475,13 +526,7 @@ impl ModelCatalog {
 /// with an empty list, or when the call fails — every case falls back to the
 /// bundled snapshot.
 async fn fetch_remote(settings: &Settings, realm: Realm) -> Option<Vec<ModelEntry>> {
-    let client = match HttpClient::new() {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::debug!("catalogue: cannot build a client: {err}");
-            return None;
-        }
-    };
+    let client = HttpClient::shared();
     let store = match crate::store::AccountStore::open(&settings.accounts_dir) {
         Ok(store) => store,
         Err(err) => {

@@ -42,6 +42,13 @@ const LOGIN_EXPIRED_DETAIL: &str = "login expired — sign in again";
 /// on forced refreshes.
 const PRE_DISPATCH_REFRESH_RETRY: Duration = Duration::from_mins(5);
 
+/// How many lapsed accounts a pre-dispatch pass renews at once.
+///
+/// A cold start with several expired credentials should not spend one full
+/// auth timeout per account serially before the first chat can proceed. The
+/// bound keeps the fan-out polite while cutting worst-case startup latency.
+const PRE_DISPATCH_REFRESH_CONCURRENCY: usize = 4;
+
 /// How long an upstream account restriction (`403 / 11140`) keeps the account
 /// out of the pool. The upstream lifts these on its own schedule; two hours is
 /// the first safe window, and a real success lifts it sooner.
@@ -232,8 +239,14 @@ pub struct WorkBuddyChannel {
     throttles: Arc<crate::throttle::Throttles>,
     /// The quota windows the upstream reports on every answer.
     quotas: Arc<crate::throttle::Quotas>,
-    /// When each account last had a pre-dispatch refresh attempted.
-    pre_dispatch_refresh: std::sync::Mutex<HashMap<String, Instant>>,
+    /// When each account last had a pre-dispatch refresh *fail*.
+    ///
+    /// A successful refresh moves the stored token out of the expired state, so
+    /// there is nothing to clear on success; failures back off for
+    /// [`PRE_DISPATCH_REFRESH_RETRY`]. Concurrent callers wait on the auth
+    /// lock and then observe the rotated token rather than starting their own
+    /// attempt.
+    pre_dispatch_failures: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
 impl WorkBuddyChannel {
@@ -252,7 +265,7 @@ impl WorkBuddyChannel {
             slot_wait,
             throttles: Arc::new(crate::throttle::Throttles::default()),
             quotas: Arc::new(crate::throttle::Quotas::default()),
-            pre_dispatch_refresh: std::sync::Mutex::new(HashMap::new()),
+            pre_dispatch_failures: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -379,29 +392,35 @@ impl WorkBuddyChannel {
     /// Returns an error when the pool cannot be read.
     fn already_limited(&self, realm: Realm, model: &str) -> Result<Option<Error>> {
         let candidates = self.pool.candidates(realm)?;
-        let uids: Vec<String> = candidates
-            .iter()
-            .map(|account| account.uid.clone())
-            .collect();
-        if let Some(wait) = self.quotas.exhausted_any(&uids, model) {
-            return Ok(Some(Error::RateLimited {
-                message: format!(
-                    "{model} has spent its quota window; it resets in {}s",
-                    wait.as_secs().max(1)
-                ),
-                wait: wait.as_secs().max(1),
-            }));
+        if candidates.is_empty() {
+            return Ok(None);
         }
-        if let Some(wait) = self.throttles.shortest(&uids, model) {
-            return Ok(Some(Error::RateLimited {
-                message: format!(
-                    "every {realm} account is cooling {model}; retry in {}s",
-                    wait.as_secs().max(1)
-                ),
-                wait: wait.as_secs().max(1),
-            }));
+        // Per account, both a full quota window and a rate-limit cooldown make
+        // it unusable; it is free only when neither applies. Checking the two
+        // registries separately could say "someone can serve" while no single
+        // account passed both predicates, and the lease then answered 503 where
+        // the client needed a 429 with a Retry-After.
+        let mut soonest: Option<Duration> = None;
+        for account in &candidates {
+            let quota = self.quotas.exhausted(&account.uid, model);
+            let throttle = self.throttles.wait(&account.uid, model);
+            let blocked = match (quota, throttle) {
+                (None, None) => return Ok(None),
+                (Some(wait), None) | (None, Some(wait)) => wait,
+                (Some(quota), Some(throttle)) => quota.max(throttle),
+            };
+            soonest = Some(soonest.map_or(blocked, |best| best.min(blocked)));
         }
-        Ok(None)
+        let Some(wait) = soonest else {
+            return Ok(None);
+        };
+        let seconds = wait.as_secs().max(1);
+        Ok(Some(Error::RateLimited {
+            message: format!(
+                "every {realm} account is blocked for {model} (rate limit or quota window); retry in {seconds}s"
+            ),
+            wait: seconds,
+        }))
     }
 
     /// Leases an account that can serve this model.
@@ -436,37 +455,63 @@ impl WorkBuddyChannel {
         let expired: Vec<_> = accounts
             .into_iter()
             .filter(|account| {
-                renewable_expired(account, realm) && self.pre_dispatch_refresh_due(&account.uid)
+                renewable_expired(account, realm) && self.pre_dispatch_refresh_allowed(&account.uid)
             })
             .collect();
         if expired.is_empty() {
             return;
         }
-        let Ok(client) = crate::http::HttpClient::new() else {
-            return;
-        };
-        let auth = crate::auth::AuthFlow::new(client);
-        for account in expired {
-            if let Err(err) = auth
-                .refresh_for(&self.pool, &account.uid, &account.access_token)
-                .await
-            {
-                tracing::debug!("the pre-dispatch refresh of {} failed: {err}", account.uid);
+        let client = crate::http::HttpClient::shared();
+        let auth = Arc::new(crate::auth::AuthFlow::new(client));
+        let pool = Arc::clone(&self.pool);
+        let mut tasks = futures_util::stream::iter(expired)
+            .map(move |account| {
+                let auth = Arc::clone(&auth);
+                let pool = Arc::clone(&pool);
+                async move {
+                    let uid = account.uid.clone();
+                    let result = auth.refresh_for(&pool, &uid, &account.access_token).await;
+                    (uid, result)
+                }
+            })
+            .buffer_unordered(PRE_DISPATCH_REFRESH_CONCURRENCY);
+        while let Some((uid, result)) = tasks.next().await {
+            match result {
+                Ok(_) => self.clear_pre_dispatch_failure(&uid),
+                Err(err) => {
+                    self.note_pre_dispatch_failure(&uid);
+                    tracing::debug!("the pre-dispatch refresh of {uid} failed: {err}");
+                }
             }
         }
     }
 
-    /// Whether an account may have another pre-dispatch refresh attempt now.
-    fn pre_dispatch_refresh_due(&self, uid: &str) -> bool {
-        let Ok(mut attempts) = self.pre_dispatch_refresh.lock() else {
+    /// Whether this account may be offered a pre-dispatch refresh now.
+    ///
+    /// Only a recent failure suppresses another attempt. A concurrent caller
+    /// that passed this check waits on the per-uid refresh lock and then sees
+    /// the rotated token instead of reporting an unavailable account; that is
+    /// what stops two cold-start requests from racing into a spurious 503.
+    fn pre_dispatch_refresh_allowed(&self, uid: &str) -> bool {
+        let Ok(mut attempts) = self.pre_dispatch_failures.lock() else {
             return false;
         };
         attempts.retain(|_, at| at.elapsed() < PRE_DISPATCH_REFRESH_RETRY);
-        if attempts.contains_key(uid) {
-            return false;
+        !attempts.contains_key(uid)
+    }
+
+    /// Remembers that a pre-dispatch refresh failed for this account.
+    fn note_pre_dispatch_failure(&self, uid: &str) {
+        if let Ok(mut attempts) = self.pre_dispatch_failures.lock() {
+            attempts.insert(uid.to_owned(), Instant::now());
         }
-        attempts.insert(uid.to_owned(), Instant::now());
-        true
+    }
+
+    /// Forgets a previous pre-dispatch failure after a successful rotation.
+    fn clear_pre_dispatch_failure(&self, uid: &str) {
+        if let Ok(mut attempts) = self.pre_dispatch_failures.lock() {
+            attempts.remove(uid);
+        }
     }
 
     /// Whether the stored credential has been marked dead by a refresh.
@@ -690,9 +735,7 @@ impl WorkBuddyChannel {
         model: &str,
         turn_request_id: &str,
     ) -> Retry {
-        let Ok(client) = crate::http::HttpClient::new() else {
-            return Retry::NotRefreshed;
-        };
+        let client = crate::http::HttpClient::shared();
         let refreshed = match crate::auth::AuthFlow::new(client)
             .refresh_for(&self.pool, &account.uid, &account.access_token)
             .await
@@ -843,9 +886,7 @@ impl WorkBuddyChannel {
         let pool = std::sync::Arc::clone(&self.pool);
         let uid = uid.to_owned();
         tokio::spawn(async move {
-            let Ok(client) = crate::http::HttpClient::new() else {
-                return;
-            };
+            let client = crate::http::HttpClient::shared();
             let auth = crate::auth::AuthFlow::new(client.clone());
             if let Err(err) =
                 crate::credits::refresh_account_snapshot(&pool, &uid, &client, &auth, true).await
@@ -875,16 +916,21 @@ impl WorkBuddyChannel {
     /// Returns whether it was written: a late restriction from a credential a
     /// re-login already replaced must not count toward the pool-wide wave hold.
     fn note_restricted(&self, uid: &str, observed_token: &str, detail: &str) -> bool {
-        let mut applied = false;
-        if let Err(err) = self.pool.update(uid, |stored| {
+        let mut matched = false;
+        let outcome = self.pool.update(uid, |stored| {
             if stored.access_token == observed_token {
                 stored.note_restricted(detail, RESTRICTED_COOLDOWN);
-                applied = true;
+                matched = true;
             }
-        }) {
+        });
+        if let Err(err) = outcome {
             tracing::warn!("cannot persist the restriction of {uid}: {err}");
+            return false;
         }
-        applied
+        // The write is what parks the account and records the restriction for
+        // the wave hold; a failed persistence rolled the in-memory record back,
+        // so reporting success would arm a hold for a state that never stuck.
+        matched
     }
 
     /// Parks a failed account, logging instead of failing the request on I/O.
@@ -989,7 +1035,21 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 /// loses the `invalid_token` reason the upstream put in the header.
 async fn error_detail(response: reqwest::Response) -> String {
     let challenge = crate::http::auth_challenge(response.headers());
-    let body = response.text().await.unwrap_or_default();
+    // A failed upstream may return a large HTML page. The detail is truncated
+    // to a few hundred characters anyway, so read only a bounded prefix instead
+    // of buffering the whole body first.
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        body.extend_from_slice(&chunk);
+        if body.len() >= 4096 {
+            break;
+        }
+    }
+    let body = String::from_utf8_lossy(&body);
     crate::http::compose_error_detail(challenge.as_deref(), &body)
 }
 
@@ -1203,15 +1263,18 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_dispatch_refresh_attempt_is_throttled_per_account() {
+    fn a_failed_pre_dispatch_refresh_is_throttled_per_account() {
         let dir = std::env::temp_dir().join(format!("wb2api-pre-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = crate::store::AccountStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
         let pool = Arc::new(AccountPool::new(store));
         let channel = WorkBuddyChannel::new(pool, Duration::from_secs(1));
-        assert!(channel.pre_dispatch_refresh_due("u1"));
-        assert!(!channel.pre_dispatch_refresh_due("u1"));
-        assert!(channel.pre_dispatch_refresh_due("u2"));
+        assert!(channel.pre_dispatch_refresh_allowed("u1"));
+        channel.note_pre_dispatch_failure("u1");
+        assert!(!channel.pre_dispatch_refresh_allowed("u1"));
+        assert!(channel.pre_dispatch_refresh_allowed("u2"));
+        channel.clear_pre_dispatch_failure("u1");
+        assert!(channel.pre_dispatch_refresh_allowed("u1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1253,6 +1316,54 @@ mod tests {
         assert!(
             stored.last_error.contains("500"),
             "a late success from the old token must not clear the new failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_quota_full_account_plus_a_throttled_one_reports_the_shortest_wait() {
+        let dir = std::env::temp_dir().join(format!("wb2api-limited-mix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = crate::store::AccountStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
+        for uid in ["a", "b"] {
+            store
+                .upsert(crate::account::Account::from_json(&serde_json::json!({
+                    "uid": uid, "realm": "cn", "accessToken": "tok",
+                    "refreshToken": "ref", "expiresAt": 4_102_444_800i64,
+                })))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let pool = Arc::new(AccountPool::new(store));
+        let channel = WorkBuddyChannel::new(Arc::clone(&pool), Duration::from_secs(1));
+        channel
+            .throttles
+            .note("a", "m", Some(Duration::from_secs(30)));
+        channel
+            .quotas
+            .note("b", "m", 100.0, crate::throttle::now_secs() + 60);
+        // Neither account can serve the model, but each for a different
+        // reason. The old separate checks each saw the other account as
+        // available and let the request reach the lease, which answered 503.
+        let limited = channel
+            .already_limited(Realm::Cn, "m")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("both accounts are blocked"));
+        match limited {
+            Error::RateLimited { wait, .. } => {
+                assert!(
+                    (28..=30).contains(&wait),
+                    "expected the shorter ~30s wait, got {wait}s"
+                );
+            }
+            other => panic!("expected a rate limit, got {other:?}"),
+        }
+        channel.throttles.clear("a", "m");
+        assert!(
+            channel
+                .already_limited(Realm::Cn, "m")
+                .unwrap_or_else(|e| panic!("{e}"))
+                .is_none(),
+            "one free account is enough to attempt the model"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

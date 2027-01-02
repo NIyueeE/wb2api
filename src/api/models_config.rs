@@ -78,10 +78,13 @@ pub async fn write(
     if entries.len() > MAX_ENTRIES {
         return admin::bad_request(format!("at most {MAX_ENTRIES} models may be listed"));
     }
-    if let Err(err) = state.panel.set_models(entries.clone()) {
-        return admin::server_error(format!("cannot save the advertised models: {err}"));
+    {
+        let _settings_write = state.settings_writes.lock().await;
+        if let Err(err) = state.panel.set_models(entries.clone()) {
+            return admin::server_error(format!("cannot save the advertised models: {err}"));
+        }
+        state.model_list.replace(entries.clone());
     }
-    state.model_list.replace(entries.clone());
     tracing::info!("an operator set the advertised models to {entries:?}");
     answer(&state, entries).await
 }
@@ -91,10 +94,13 @@ pub async fn clear(State(state): State<AppState>, headers: HeaderMap) -> Respons
     if !admin::authorized(&headers, &state) {
         return admin::deny();
     }
-    if let Err(err) = state.panel.set_models(Vec::new()) {
-        return admin::server_error(format!("cannot save the advertised models: {err}"));
+    {
+        let _settings_write = state.settings_writes.lock().await;
+        if let Err(err) = state.panel.set_models(Vec::new()) {
+            return admin::server_error(format!("cannot save the advertised models: {err}"));
+        }
+        state.model_list.replace(Vec::new());
     }
-    state.model_list.replace(Vec::new());
     tracing::info!("an operator cleared the advertised-model list");
     answer(&state, Vec::new()).await
 }

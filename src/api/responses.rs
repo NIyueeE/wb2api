@@ -356,7 +356,18 @@ fn responses_frames(
         let mut saw_finish = false;
         let mut reasoning = crate::upstream::sse::ReasoningNormalizer::default();
         let mut credits = crate::stats::CreditTracker::default();
-        while let Some(line) = lines.next().await {
+        loop {
+            // The client went away: stop reading the upstream now so the
+            // permit, the account lease and the response are released instead
+            // of waiting for the idle read timeout.
+            let line = tokio::select! {
+                biased;
+                () = tx.closed() => return,
+                line = lines.next() => line,
+            };
+            let Some(line) = line else {
+                break;
+            };
             let chunk = match line {
                 Ok(line) => {
                     if crate::upstream::sse::is_done_line(&line) {
@@ -420,5 +431,46 @@ fn sse_event(frame: Frame) -> Event {
     match frame.event {
         Some(name) => Event::default().event(name).data(frame.data),
         None => Event::default().data(frame.data),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_dropped_client_releases_the_permit_without_waiting_for_the_upstream() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap_or_else(|err| panic!("runtime: {err}"));
+        runtime.block_on(async {
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap_or_else(|err| panic!("permit: {err}"));
+            let lines = crate::upstream::sse::SseLineStream::new(futures_util::stream::pending::<
+                reqwest::Result<bytes::Bytes>,
+            >());
+            let stream = ChatStream::new(lines, "u1", crate::realm::Realm::Cn, "m");
+            let frames = responses_frames(
+                stream,
+                "m".to_owned(),
+                super::super::translate::ResponsesMeta::default(),
+                Arc::new(crate::stats::Stats::new()),
+                Arc::new(crate::throttle::Quotas::default()),
+                Some(permit),
+            );
+            drop(frames);
+            let reacquired =
+                tokio::time::timeout(std::time::Duration::from_secs(1), slots.acquire()).await;
+            assert!(
+                matches!(reacquired, Ok(Ok(_))),
+                "the pump must release its permit when the client drops the stream"
+            );
+        });
     }
 }

@@ -4,6 +4,7 @@ import {
   modelEntryMatches,
   modelSummary,
   resolveModelSelection,
+  savesAsAdvertiseAll,
   serializeModelSelection,
 } from "./models";
 
@@ -137,5 +138,13 @@ describe("advertised model selection", () => {
     expect(serializeModelSelection(catalogue, ["glm-5.3", "glm-5.4"], ["glm-5*"], [])).toEqual([
       "glm-5*",
     ]);
+  });
+
+  test("only an already-unrestricted config is saved as advertise-all", () => {
+    expect(savesAsAdvertiseAll("all", true)).toBe(true);
+    expect(savesAsAdvertiseAll("listed", true)).toBe(false);
+    expect(savesAsAdvertiseAll("listed", false)).toBe(false);
+    expect(savesAsAdvertiseAll("all", false)).toBe(false);
+    expect(savesAsAdvertiseAll(undefined, true)).toBe(false);
   });
 });

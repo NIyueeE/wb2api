@@ -305,7 +305,10 @@ fn tools_to_chat(tools: &Value) -> (Vec<Value>, Vec<String>) {
 }
 
 /// Derives the reasoning effort a Messages request implies.
-fn effort_from_messages(payload: &Value) -> Option<String> {
+///
+/// Reads the already-borrowed request object so the caller does not have to
+/// clone the whole payload into a temporary `Value` just to pass it here.
+fn effort_from_messages(payload: &Map<String, Value>) -> Option<String> {
     if let Some(config) = payload.get("output_config").and_then(Value::as_object) {
         let effort = config.get("effort").and_then(Value::as_str).unwrap_or("");
         if !effort.is_empty() {
@@ -511,8 +514,7 @@ pub fn messages_to_chat(payload: &Value) -> Result<Value, String> {
     let mut chat = Map::new();
     chat.insert("model".to_owned(), Value::String(model));
     apply_scalars(object, &mut chat);
-    apply_tools(object, &mut chat);
-    let skipped = tools_to_chat(object.get("tools").unwrap_or(&Value::Null)).1;
+    let skipped = apply_tools(object, &mut chat);
 
     let mut system = system_text(object.get("system").unwrap_or(&Value::Null));
     if !skipped.is_empty() {
@@ -613,8 +615,11 @@ fn apply_scalars(object: &Map<String, Value>, chat: &mut Map<String, Value>) {
 }
 
 /// Carries the tool fields across, mapping both shapes.
-fn apply_tools(object: &Map<String, Value>, chat: &mut Map<String, Value>) {
-    let (tools, _skipped) = tools_to_chat(object.get("tools").unwrap_or(&Value::Null));
+///
+/// Returns the Anthropic server tools that were skipped, so the caller can say
+/// so once without converting the tool list twice.
+fn apply_tools(object: &Map<String, Value>, chat: &mut Map<String, Value>) -> Vec<String> {
+    let (tools, skipped) = tools_to_chat(object.get("tools").unwrap_or(&Value::Null));
     if !tools.is_empty() {
         chat.insert("tools".to_owned(), Value::Array(tools));
     }
@@ -631,9 +636,10 @@ fn apply_tools(object: &Map<String, Value>, chat: &mut Map<String, Value>) {
     {
         chat.insert("parallel_tool_calls".to_owned(), Value::Bool(false));
     }
-    if let Some(effort) = effort_from_messages(&Value::Object(object.clone())) {
+    if let Some(effort) = effort_from_messages(object) {
         chat.insert("reasoning_effort".to_owned(), Value::String(effort));
     }
+    skipped
 }
 
 /// Reads an integer field, mapping anything else to zero.

@@ -4,6 +4,7 @@
 //! configuration and DNS resolution are expensive to set up per request, and a
 //! per-account client would multiply them by the size of the pool.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -21,6 +22,12 @@ pub struct HttpClient {
     inner: reqwest::Client,
 }
 
+/// The process-wide client shared by non-streaming upstream calls.
+///
+/// Built once so refresh, catalogue, welfare and credit traffic reuse pooled
+/// connections instead of paying a TLS handshake per pass or per retry.
+static SHARED: LazyLock<HttpClient> = LazyLock::new(|| HttpClient::new().unwrap_or_default());
+
 impl Default for HttpClient {
     /// The client used when [`HttpClient::new`] cannot initialise the TLS stack.
     ///
@@ -35,6 +42,17 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
+    /// The client shared by the whole process.
+    ///
+    /// Chat streaming keeps its own client: its read timeout is much longer
+    /// than this client's 30-second default. Everything else can share one
+    /// pool, which is what keeps a 401 retry, a catalogue refresh and a
+    /// welfare call from each opening a fresh connection.
+    #[must_use]
+    pub fn shared() -> Self {
+        SHARED.clone()
+    }
+
     /// Builds a client with rustls and the gateway's timeouts.
     ///
     /// # Errors

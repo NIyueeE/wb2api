@@ -95,7 +95,9 @@ shape. [`upstream::body`] is the single place the differences are handled:
   `reasoning_content` and `reasoning` history the upstream insists on. Kimi,
   GLM, MiniMax, MiMo, Step and Space Bunny receive a `reasoning` mirror. Effort
   levels a model does not support are mapped to its default instead of being
-  sent to be refused with `11150`.
+  sent to be refused with `11150`. The effort-contract table mirrors the bundled
+  catalogue and a consistency test keeps the two in sync, so a refreshed model
+  list does not silently dispatch under an old contract.
 - **Fingerprints.** The billing header, the known Claude Code / Codex / DSH
   self-descriptions and the OmO identity are removed or neutralised from
   instruction text, tool descriptions and tool arguments. Ordinary numbers
@@ -532,7 +534,14 @@ listings show an id, label, preview and creation time, and revocation is by id.
 With no static keys and no panel-managed key scope the API is open (the
 zero-configuration first start); once any key exists, or the panel has taken
 over key management, the API requires a key. Revoking the last managed key
-closes the API rather than silently reopening it.
+closes the API rather than silently reopening it. An unreadable or malformed
+settings file is reported and left untouched, and the store fails closed for API
+authentication rather than looking like an open first start; the next successful
+save preserves the old file as `settings.json.corrupt`. The three write routes
+serialize their persistence with the in-memory apply under one lock, so two
+administrators cannot leave the process serving a value the file rejects.
+Startup binds the listener before it mints a first-start password, and an
+unreadable or malformed `auth.json` stops startup instead of being replaced.
 
 `/admin/settings` is the panel's combined read/write view of models, pool mode
 and welfare automation; `/admin/pool` keeps the mode plus effective order,
@@ -589,7 +598,9 @@ the route family's error shape, and malformed JSON answers `400` in that same
 shape. `WB_MAX_CONCURRENT_CHAT` is a global semaphore over chat, Messages and
 Responses traffic: a request that arrives while every slot is held answers
 `503` immediately, and a streaming reply keeps its slot until its last frame or
-a client disconnect.
+a client disconnect; the pump watches the client receiver and cancels the
+upstream read as soon as it is dropped, rather than waiting for the idle read
+timeout.
 
 ## Credential files
 
@@ -623,7 +634,9 @@ warning rather than stopping the gateway, and the directory itself is
 git-ignored; a wrong-typed scalar field is coerced when possible instead of
 discarding the whole credential, and duplicate files for one uid keep the newer
 file by mtime. `expiresAt` is stored in Unix seconds; the login and refresh
-answers deliver milliseconds, which are converted on the way in.
+answers deliver milliseconds, which are converted on the way in. An update that
+changes no field is not written back, so a healthy success does not fsync the
+account file.
 
 `enabled` controls API dispatch; `tasksEnabled` controls the welfare cycle, and
 an old file without it follows `enabled`. Only China accounts with the personal

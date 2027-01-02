@@ -66,6 +66,27 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2027-01-02)
 
+- **A pre-release audit and hardening pass (unreleased).** Four read-only
+  subagents reviewed auth/scheduling, HTTP/streaming, the console and
+  config/catalogue against the current tree; verified findings were fixed.
+  Streaming pumps now cancel on client disconnect and release the chat permit
+  and account lease; a no-op account update no longer serialises and fsyncs
+  under the pool store lock; non-streaming upstream calls share one pooled HTTP
+  client; pre-dispatch renewal runs up to four accounts at once and only backs
+  off after a failure; mixed quota/rate-limit prechecks return `429` with the
+  shortest `Retry-After`; startup binds before minting a password, an unreadable
+  `auth.json` refuses startup, corrupt panel state fails closed and is
+  preserved, and panel writes serialise persist plus apply; `/admin/models`
+  reads rows and provenance from one cached snapshot; welfare retries clamp
+  into the 00:05–23:30 window and the scheduler skips welfare/auto-credit
+  passes during a restriction hold; partial credit lists are marked `partial`
+  and a plain credit-detail GET never calls upstream; the reasoning-effort
+  dispatch table matches the 25-model snapshot with a consistency test;
+  tool-call deltas without an index no longer truncate, absurd indices are
+  bounded, and argument/reasoning accumulation is linear; console fixes cover
+  login-poll retry, pinned model lists, unified welfare eligibility, stale-bar
+  accounting, credit coverage, never-refreshed detail, cached Intl formatters,
+  open-only menu listeners and event-driven settings/key polling.
 - **The model manager surfaces input modalities and thinking-effort controls
   (unreleased).** A live `/v3/config` read on 2027-01-02 showed all 25
   advertised CLI models accepting images (`supportsImages: true`) and carrying
@@ -131,7 +152,7 @@ the scope was later extended for the planned control panel:
   manual credit sweeps share the eligibility rule with the snapshot refresh.
   The runtime overview shows the top four models/accounts plus a summed “N
   more not shown” note and explains that account tallies only cover attributed
-  requests. Tests at this point: **580 unit + 120 router + 5 CLI + 66 Bun**;
+  requests. Tests at this point: **607 unit + 120 router + 5 CLI + 75 Bun**;
   `githooks/check-docs`, `bun run check`, the full Rust test suite, `cargo
   clippy` and the dependency audits passed.
 
@@ -1006,21 +1027,25 @@ Residual differences are listed under Open threads rather than hidden.
   refresh token; Keycloak reuse detection may then revoke the whole session.
   There is no advisory lock file yet. Check running processes/containers before
   diagnosing a sudden `login expired`.
-- **Pre-dispatch renewal is serial.** `refresh_expired_accounts` walks every
-  expired account before selection with a fresh `HttpClient`; a cold start with
-  several expired accounts and a flaky auth host can delay the first chat by N ×
-  timeout. Bound it (concurrency/overall timeout, or refresh only the account
-  the lease needs) if it is ever observed.
-- **A failed welfare routine can schedule a retry past the 23:30 cutoff.**
-  `schedule.rs` sets `next_at = now + backoff` directly, so a failure at 23:25
-  with a 15-minute backoff lands at 23:40 while the scheduler waits for the
-  00:05 guard; the console can show “due” before the scheduler may act. Clamp
-  routine retries through the same next-attempt helper used by task scans.
-- **Credit package expiry edge cases.** A package the upstream marks
-  `isExpired: true` with an unparseable/empty deadline is still treated as
-  spendable by auto-mode ranking, and the detail view does not recompute package
-  state from its deadline while open. Respect `is_expired` when no deadline
-  parses if live data shows this shape.
+- **A failed 401 refresh is not coalesced.** A successful refresh is single-flight
+  through the per-uid lock and concurrent waiters observe the rotated token; a
+  failed refresh releases the lock, so a waiter retries while still holding its
+  account lease. With an unreachable auth host one rejected account can hold
+  both in-flight slots for two auth timeouts. Add a short failure backoff if it
+  is observed.
+- **The scheduler runs token renewal, welfare and credits sequentially.** A slow
+  auth host can delay the welfare/credit tick behind token renewal; the stagger
+  is deliberate anti-bot pacing. Splitting the loops or bounding the pass is the
+  next step if a large pool stalls.
+- **The 402 background credit refresh bypasses the sweep lock.** It is
+  best-effort and can overlap a manual or scheduled sweep on the same account.
+  Route it through the sweep lock or a per-uid guard if duplicate billing calls
+  show up.
+- **A package's detail state is its fetch-time snapshot.** Ranking recomputes
+  expiry from the deadline and now respects an `isExpired` flag with no
+  parsable deadline, but the open detail view still shows the stored
+  `state`/`daysLeft` until the next refresh. Recompute on the client only if
+  live data shows an objection to a stale label.
 - **`token_expired` is cleared by a successful refresh, never by a chat
   success.** This is deliberate: a chat success proves the access token, not the
   refresh token, and the six-hour re-check plus manual refresh cover recovery.
@@ -1065,6 +1090,18 @@ Residual differences are listed under Open threads rather than hidden.
   Logs live in the process ring only (no persistence, export or server-side
   search), and the SSE log endpoint is kept for shells while the panel polls
   `since=seq`.
+- **Log-tail restart recovery has a silent gap.** If the gateway restarts and
+  writes at least `since` lines before the next poll, `result.seq` is not less
+  than the old `since`, so the client appends to its old buffer instead of
+  resetting. Expose a boot/instance id in `/admin/logs` and reset on change.
+- **A few console views still do per-second work.** `AccountsCard` re-renders on
+  the one-second clock (formatters are cached now) and the diagnostics log list
+  re-runs its filter while open; isolate ticking cells or memoize the list if a
+  large account/log set is observed.
+- **No parent-directory fsync after the atomic rename.** `write_atomic` fsyncs
+  the temp file and renames it but not the containing directory, so power loss
+  can drop the rename. Add a Unix parent-directory sync if durability is
+  tightened further.
 - **No `/v1/completions` route.** The chat, Messages and Responses routes exist;
   the legacy completions endpoint does not.
 - **Mini-program growth tasks are not implemented.** The live account exposed
@@ -1099,6 +1136,21 @@ just image          # static musl + scratch GHCR image (Linux, needs musl-tools)
 Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
+
+## Verification record (2027-01-02 pre-release audit)
+
+- **Independent review.** Four read-only subagents audited auth/scheduling,
+  HTTP/streaming, the console and config/catalogue; findings were re-checked
+  against the code and implemented. Remaining items are listed under Open
+  threads. The subagents hit an account quota during their own final
+  compilation; Lead integrated and re-ran the full suite.
+- **Gates.** `cargo test` passed: **607 unit + 120 router + 5 CLI**. `bun run
+  check` passed: **75 Bun tests** plus strict TypeScript and Biome. `cargo fmt
+  --all -- --check`, `cargo machete`, `githooks/check-docs`,
+  `githooks/check-secrets HEAD`, `cargo audit -n` (one allowed `chrono`
+  unmaintained warning), `cargo deny check` (advisories/bans/licenses/sources
+  ok) and `cargo clippy --all-targets --all-features -- -D warnings` passed. No
+  live upstream account, welfare run or model call was made in this audit pass.
 
 ## Verification record (2027-01-02 model manager catalogue alignment)
 

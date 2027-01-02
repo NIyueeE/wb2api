@@ -25,6 +25,13 @@ use uuid::Uuid;
 /// login stays interactive; the derivation runs on a blocking thread (see
 /// [`crate::api::admin`]) so the cost never lands on the async runtime.
 pub const PBKDF2_ROUNDS: u32 = 600_000;
+/// The largest stored iteration count a verify will honour.
+///
+/// The iteration count travels with the record so a future increase cannot
+/// lock anyone out, but an edited or corrupt record must not be able to stall
+/// every login for minutes. Ten million is far above any KDF setting this
+/// project would use and still bounded.
+const MAX_PASSWORD_ROUNDS: u32 = 10_000_000;
 /// The derived key length in bytes.
 const KEY_LEN: usize = 32;
 /// The salt length in bytes.
@@ -124,6 +131,25 @@ impl PasswordRecord {
         (record, password)
     }
 
+    /// Builds a cheap record that accepts no password.
+    ///
+    /// An [`crate::api::AppState`] needs a password field before `serve`
+    /// installs the loaded record. Deriving a real PBKDF2 digest there spent
+    /// 600,000 rounds on every state construction for a value immediately
+    /// replaced (and once per test router). The placeholder's digest is not
+    /// valid hex, so [`Self::verify`] refuses every candidate until a real
+    /// record replaces it.
+    #[must_use]
+    pub fn placeholder() -> Self {
+        Self {
+            password_hash: "!".to_owned(),
+            password_salt: "!".to_owned(),
+            password_rounds: 1,
+            created_at: 0.0,
+            bootstrap: true,
+        }
+    }
+
     /// Whether the stored password is still the one from the first start.
     #[must_use]
     pub fn is_bootstrap(&self) -> bool {
@@ -132,9 +158,9 @@ impl PasswordRecord {
 
     /// Checks a candidate against the stored digest.
     ///
-    /// A record whose hex cannot be read answers `false` rather than failing:
-    /// a corrupt file is a reason to re-mint the password, not to crash the
-    /// login route.
+    /// A record whose hex cannot be read answers `false` rather than failing
+    /// the login route; startup rejects a malformed record instead of silently
+    /// replacing it, so this only matters for a record already in memory.
     #[must_use]
     pub fn verify(&self, password: &str) -> bool {
         let Some(salt) = decode_hex(&self.password_salt) else {
@@ -147,6 +173,9 @@ impl PasswordRecord {
         // is what keeps a wrong password from leaking how much of the digest it
         // got right. The iteration count travels with the record, so raising it
         // later does not lock anyone out.
+        if self.password_rounds > MAX_PASSWORD_ROUNDS {
+            return false;
+        }
         let Some(rounds) = std::num::NonZeroU32::new(self.password_rounds.max(1)) else {
             return false;
         };
@@ -190,20 +219,53 @@ impl PasswordRecord {
         accounts_dir.join("auth.json")
     }
 
-    /// Reads the stored record, if there is one.
+    /// Reads the stored record, if there is one, treating any failure as absent.
+    ///
+    /// This is a best-effort view for tests and diagnostics; startup uses
+    /// [`Self::read`] so an unreadable or malformed file is reported instead of
+    /// silently replaced with a freshly minted password.
     #[must_use]
     pub fn load(accounts_dir: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path(accounts_dir)).ok()?;
-        match serde_json::from_str::<Self>(&text) {
-            Ok(record) => Some(record),
+        match Self::read(accounts_dir) {
+            Ok(record) => record,
             Err(err) => {
-                tracing::warn!(
-                    "ignoring malformed {}: {err}",
-                    Self::path(accounts_dir).display()
-                );
+                tracing::warn!("cannot read {}: {err}", Self::path(accounts_dir).display());
                 None
             }
         }
+    }
+
+    /// Reads the stored record, distinguishing “not created yet” from a file
+    /// that exists but cannot be used.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read error, or an `InvalidData` error when the file is not
+    /// a valid password record. Only `Ok(None)` means the gateway may mint a
+    /// first-start password; an existing unreadable file must not be replaced.
+    pub fn read(accounts_dir: &Path) -> std::io::Result<Option<Self>> {
+        let path = Self::path(accounts_dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let record: Self = serde_json::from_str(&text).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("malformed password record: {err}"),
+            )
+        })?;
+        if record.password_rounds == 0 || record.password_rounds > MAX_PASSWORD_ROUNDS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "password record has an out-of-range iteration count ({})",
+                    record.password_rounds
+                ),
+            ));
+        }
+        Ok(Some(record))
     }
 
     /// Writes the record to disk.
@@ -228,9 +290,11 @@ impl PasswordRecord {
     ///
     /// # Errors
     ///
-    /// Returns an error only when the accounts directory cannot be created.
+    /// Returns an error when the existing password file cannot be read or
+    /// parsed. Only an absent file is treated as a first start; an unreadable
+    /// or malformed one must not be overwritten with a fresh password.
     pub fn load_or_bootstrap(accounts_dir: &Path) -> std::io::Result<(Self, Option<String>)> {
-        if let Some(record) = Self::load(accounts_dir) {
+        if let Some(record) = Self::read(accounts_dir)? {
             return Ok((record, None));
         }
         let (record, password) = Self::bootstrap();
@@ -452,6 +516,55 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
         std::fs::write(dir.join("auth.json"), "{not json").unwrap_or_else(|e| panic!("write: {e}"));
         assert!(PasswordRecord::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_refuses_to_replace_a_malformed_password_file() {
+        let dir = std::env::temp_dir().join(format!("wb2api-pw-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(dir.join("auth.json"), "{not json").unwrap_or_else(|e| panic!("write: {e}"));
+        let err = PasswordRecord::load_or_bootstrap(&dir)
+            .err()
+            .unwrap_or_else(|| panic!("a malformed record must refuse startup"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("auth.json")).unwrap_or_default(),
+            "{not json",
+            "the existing file must not be replaced"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_out_of_range_iteration_count_is_refused() {
+        let dir = std::env::temp_dir().join(format!("wb2api-pw-rounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let mut record = cheap_record("a long enough password");
+        record.password_rounds = 4_000_000_000;
+        record.save(&dir).unwrap_or_else(|e| panic!("save: {e}"));
+        let err = PasswordRecord::read(&dir)
+            .err()
+            .unwrap_or_else(|| panic!("an absurd iteration count must be refused"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_password_file_is_the_only_case_that_bootstraps() {
+        let dir = std::env::temp_dir().join(format!("wb2api-pw-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (record, minted) =
+            PasswordRecord::load_or_bootstrap(&dir).unwrap_or_else(|e| panic!("bootstrap: {e}"));
+        let password = minted.unwrap_or_else(|| panic!("the first start prints a password"));
+        assert!(record.is_bootstrap());
+        assert!(record.verify(&password));
+        let (again, none) =
+            PasswordRecord::load_or_bootstrap(&dir).unwrap_or_else(|e| panic!("load: {e}"));
+        assert!(none.is_none());
+        assert!(again.verify(&password));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

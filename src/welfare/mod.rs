@@ -271,10 +271,12 @@ pub async fn run_account(
             error: None,
         };
     }
-    // The day is fixed when the attempt starts: a cycle that crosses midnight
-    // still records its work against the day it was due for, and the next tick
-    // sees the new Beijing date and starts fresh.
-    let started_day = clock::beijing_today();
+    // The day and attempt clock are fixed when the attempt starts: a cycle that
+    // crosses midnight still records its work against the day it was due for,
+    // and its retry timestamps are derived from the same instant instead of a
+    // later wall-clock reading from the next day.
+    let started_at = clock::beijing_now();
+    let started_day = clock::day_key(&started_at);
     match runner.run(&mut account, plan).await {
         Ok(report) => {
             // Welfare is the main source of new credits, so a cycle that earned
@@ -308,7 +310,7 @@ pub async fn run_account(
                     schedule::record_progress(
                         &mut stored.welfare,
                         &started_day,
-                        &clock::beijing_now(),
+                        &started_at,
                         &report.completed,
                         &report.deferred,
                         &report.failed,

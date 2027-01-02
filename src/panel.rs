@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -117,34 +118,45 @@ pub struct PanelState {
 pub struct PanelStore {
     path: PathBuf,
     state: Mutex<PanelState>,
+    /// Whether the state file existed but could not be read or parsed at load
+    /// time. A corrupt state must fail closed for API auth rather than look
+    /// like a fresh install with no managed keys; the bad file is preserved as
+    /// `<name>.corrupt` before the first recovery write.
+    corrupt: AtomicBool,
 }
 
 impl PanelStore {
     /// Loads panel state from an accounts directory.
     ///
-    /// A missing or malformed file is not fatal: the gateway still starts with
-    /// no panel state and can be configured from the panel. A malformed file is
-    /// reported and left untouched until the next successful save.
+    /// A missing file is a fresh install. A malformed or unreadable file is
+    /// reported and left untouched until the next successful save, but the
+    /// store fails closed for API-key checking: an operator who relied on
+    /// panel-managed keys must not find the API open merely because the file
+    /// could not be read.
     #[must_use]
     pub fn open(accounts_dir: &Path) -> Self {
         let path = settings_path(accounts_dir);
+        let mut corrupt = false;
         let state = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<PanelState>(&text) {
                 Ok(state) => state,
                 Err(err) => {
                     tracing::warn!("ignoring malformed panel state {}: {err}", path.display());
+                    corrupt = true;
                     PanelState::default()
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => PanelState::default(),
             Err(err) => {
                 tracing::warn!("cannot read panel state {}: {err}", path.display());
+                corrupt = true;
                 PanelState::default()
             }
         };
         Self {
             path,
             state: Mutex::new(state),
+            corrupt: AtomicBool::new(corrupt),
         }
     }
 
@@ -248,9 +260,11 @@ impl PanelStore {
     /// reopening it.
     #[must_use]
     pub fn api_keys_managed(&self) -> bool {
-        self.state
-            .lock()
-            .map_or(true, |state| state.api_keys.is_some())
+        self.corrupt.load(Ordering::Relaxed)
+            || self
+                .state
+                .lock()
+                .map_or(true, |state| state.api_keys.is_some())
     }
 
     /// How many managed API keys exist.
@@ -373,8 +387,21 @@ impl PanelStore {
         let mut next = guard.clone();
         let outcome = change(&mut next)?;
         let bytes = serde_json::to_vec_pretty(&next)?;
+        // Recovering from a corrupt state: keep the unreadable file beside the
+        // new one instead of silently overwriting the only copy of what the
+        // operator had (including any managed keys it still held).
+        if self.corrupt.load(Ordering::Relaxed) && self.path.exists() {
+            let backup = self.path.with_extension("json.corrupt");
+            std::fs::rename(&self.path, &backup).map_err(|err| {
+                Error::Io(std::io::Error::other(format!(
+                    "cannot preserve the corrupt panel state as {}: {err}",
+                    backup.display()
+                )))
+            })?;
+        }
         crate::storage::write_atomic(&self.path, &bytes)?;
         *guard = next;
+        self.corrupt.store(false, Ordering::Relaxed);
         Ok(outcome)
     }
 }
@@ -506,8 +533,18 @@ mod tests {
             .unwrap_or_else(|err| panic!("{err}"));
         std::fs::write(&path, "{not json").unwrap_or_else(|err| panic!("{err}"));
         let store = PanelStore::open(&dir);
-        assert!(!store.api_keys_managed());
+        assert!(
+            store.api_keys_managed(),
+            "a corrupt state must fail closed, not look like a fresh install"
+        );
         assert_eq!(store.managed_key_count(), 0);
+        // The first successful write recovers, preserving the bad file.
+        store
+            .set_preferences(Some(vec!["glm-5*".to_owned()]), None, None)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(path.with_extension("json.corrupt").exists());
+        let reopened = PanelStore::open(&dir);
+        assert!(!reopened.api_keys_managed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

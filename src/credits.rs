@@ -63,7 +63,7 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 const PACKAGE_PAGE_SIZE: u32 = 200;
 
 /// One credit package.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CreditPackage {
     /// The package's display name.
@@ -129,10 +129,14 @@ impl CreditPackage {
     /// Whether this package holds spendable credits at `now`.
     ///
     /// A package with no parseable deadline is treated as non-expiring, which
-    /// matches how the balance listing labels a permanent grant.
+    /// matches how the balance listing labels a permanent grant — unless the
+    /// snapshot already marks it expired (an imported or older credential can
+    /// carry `isExpired: true` with no parsable deadline). Honouring that flag
+    /// keeps ranking and [`EarliestExpiring`] from disagreeing about the same
+    /// package.
     #[must_use]
     pub fn is_spendable_at(&self, now: i64) -> bool {
-        self.remain > 0.0 && self.expiry_epoch().is_none_or(|at| at > now)
+        self.remain > 0.0 && !self.is_expired && self.expiry_epoch().is_none_or(|at| at > now)
     }
 
     /// Whether the package has no expiry an operator can plan around.
@@ -175,7 +179,7 @@ impl CreditPackage {
 }
 
 /// The package that lapses soonest among those still holding credits.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EarliestExpiring {
     /// The package's name.
@@ -193,7 +197,7 @@ pub struct EarliestExpiring {
 }
 
 /// One account's credit snapshot.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Credits {
     /// The sum of every package's remainder.
@@ -219,10 +223,11 @@ pub struct Credits {
     /// Whether the numbers came from the enterprise endpoint.
     #[serde(default)]
     pub enterprise: bool,
-    /// Whether this snapshot was assembled from summary totals because a
-    /// package list was unavailable. Such rows carry no expiry information and
-    /// must not make auto mode treat the balance as permanent; it is retried and
-    /// never replaces a previously detailed snapshot.
+    /// Whether this snapshot is incomplete: assembled from summary totals
+    /// because no package list was available, or one package list failed or was
+    /// refused. Such rows carry no reliable expiry information and must not make
+    /// auto mode treat the balance as permanent; it is retried and never
+    /// replaces a previously detailed snapshot.
     #[serde(default)]
     pub partial: bool,
 }
@@ -473,6 +478,7 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
 
     let mut packages: Vec<CreditPackage> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut incomplete = false;
     if !codes.is_empty() {
         for (path, statuses) in [
             (RESOURCE_FREE_PATH, vec![0]),
@@ -484,45 +490,85 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
                 "PageSize": PACKAGE_PAGE_SIZE,
                 "Status": statuses,
             });
-            let Ok(answer) = client
+            let answer = client
                 .post_json(
                     &format!("{base}{path}"),
                     &headers,
                     Some(&serde_json::to_vec(&body).unwrap_or_default()),
                 )
-                .await
-            else {
+                .await;
+            if !collect_packages(answer, &mut packages, &mut seen) {
                 // One list failing is not a reason to lose the other: the
-                // summary already named the packages, so a partial answer is
-                // still a usable balance.
-                continue;
-            };
-            if check_envelope(&answer).is_err() {
-                continue;
-            }
-            let accounts = answer
-                .get("data")
-                .and_then(|d| d.get("Accounts"))
-                .and_then(serde_json::Value::as_array);
-            for raw in accounts.map_or(&[][..], Vec::as_slice) {
-                let package = parse_package(raw);
-                let key = if package.resource_id.is_empty() {
-                    package.package_code.clone()
-                } else {
-                    package.resource_id.clone()
-                };
-                if seen.contains(&key) {
-                    continue;
-                }
-                seen.push(key);
-                packages.push(package);
+                // summary already named the packages, so the remaining answer is
+                // still usable — but the snapshot is incomplete and must be
+                // marked partial instead of being stored as a complete balance.
+                tracing::debug!("credit package list {path} could not be read");
+                incomplete = true;
             }
         }
     }
+    Ok(assemble_snapshot(
+        packages,
+        summary_packages,
+        is_paid_user,
+        incomplete,
+    ))
+}
 
+/// Reads one package-list answer into `packages`, reporting whether it was usable.
+///
+/// A transport failure, a non-zero business envelope or an answer without a
+/// `data.Accounts` array is a failed list: the caller keeps the other list's
+/// packages but marks the snapshot partial so auto-mode ranking does not trust
+/// an incomplete balance as complete.
+fn collect_packages(
+    answer: Result<Value>,
+    packages: &mut Vec<CreditPackage>,
+    seen: &mut Vec<String>,
+) -> bool {
+    let Ok(answer) = answer else {
+        return false;
+    };
+    if check_envelope(&answer).is_err() {
+        return false;
+    }
+    let Some(accounts) = answer
+        .get("data")
+        .and_then(|data| data.get("Accounts"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    for raw in accounts {
+        let package = parse_package(raw);
+        let key = if package.resource_id.is_empty() {
+            package.package_code.clone()
+        } else {
+            package.resource_id.clone()
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        packages.push(package);
+    }
+    true
+}
+
+/// Builds a snapshot from the collected packages and the summary fallback.
+///
+/// `partial` is true when a package list failed or the snapshot is assembled
+/// from summary totals alone; that flag keeps ranking, retry cadence and detail
+/// preservation honest about an incomplete answer.
+fn assemble_snapshot(
+    mut packages: Vec<CreditPackage>,
+    summary_packages: &[Value],
+    is_paid_user: bool,
+    partial: bool,
+) -> Credits {
+    let mut partial = partial;
     // A summary that carries totals but no package list still tells an operator
     // how much is left, so it is folded in rather than dropped.
-    let mut partial = false;
     if packages.is_empty() {
         for entry in summary_packages {
             let size = number(entry.get("CycleTotalCapacity"));
@@ -547,13 +593,12 @@ async fn personal(account: &Account, client: &HttpClient) -> Result<Credits> {
                 ..CreditPackage::default()
             });
         }
-        partial = !summary_packages.is_empty();
+        partial = partial || !summary_packages.is_empty();
     }
-
     sort_packages(&mut packages);
     let mut credits = Credits::from_packages(packages, is_paid_user);
     credits.partial = partial;
-    Ok(credits)
+    credits
 }
 
 /// The package list a summary must carry.
@@ -1357,6 +1402,102 @@ mod tests {
         );
         assert!(permanent.has_spendable_at(now));
         assert_eq!(permanent.earliest_expiry_at(now), None);
+    }
+
+    #[test]
+    fn a_package_marked_expired_without_a_deadline_is_not_spendable() {
+        let now = now_secs();
+        let expired = CreditPackage {
+            name: "flagged".to_owned(),
+            remain: 5.0,
+            is_expired: true,
+            ..CreditPackage::default()
+        };
+        assert!(
+            !expired.is_spendable_at(now),
+            "an isExpired flag must win when no deadline parses"
+        );
+        let credits = Credits::from_packages(vec![expired], false);
+        assert!(!credits.has_spendable_at(now));
+        assert_eq!(credits.earliest_expiry_at(now), None);
+        assert!(
+            credits.earliest_expiring.is_none(),
+            "ranking and earliestExpiring must agree"
+        );
+
+        // A non-expiring package with no deadline stays spendable.
+        let permanent = CreditPackage {
+            remain: 5.0,
+            ..CreditPackage::default()
+        };
+        assert!(permanent.is_spendable_at(now));
+    }
+
+    #[test]
+    fn a_failed_package_list_marks_the_snapshot_partial() {
+        let mut packages = Vec::new();
+        let mut seen = Vec::new();
+        let failed = Err(crate::error::Error::Upstream {
+            status: 500,
+            detail: "billing unavailable".to_owned(),
+        });
+        assert!(!collect_packages(failed, &mut packages, &mut seen));
+        assert_eq!(packages.len(), 0);
+        // The other list still contributes, but the assembled snapshot is
+        // partial and cannot replace a detailed one or rank as complete.
+        let ok = Ok(serde_json::json!({
+            "code": 0,
+            "data": {"Accounts": [{
+                "PackageName": "免费包",
+                "PackageCode": "free",
+                "CycleCapacitySizePrecise": 100.0,
+                "CycleCapacityRemainPrecise": 30.0,
+            }]}
+        }));
+        assert!(collect_packages(ok, &mut packages, &mut seen));
+        let credits = assemble_snapshot(packages, &[], false, true);
+        assert!(credits.partial);
+        assert_eq!(credits.packages.len(), 1);
+        assert_eq!(credits.remain, 30.0);
+    }
+
+    #[test]
+    fn a_refused_or_malformed_list_is_not_usable() {
+        let mut packages = Vec::new();
+        let mut seen = Vec::new();
+        let refused = Ok(serde_json::json!({"code": 403, "msg": "denied"}));
+        assert!(!collect_packages(refused, &mut packages, &mut seen));
+        let malformed = Ok(serde_json::json!({"code": 0, "data": {}}));
+        assert!(!collect_packages(malformed, &mut packages, &mut seen));
+        assert_eq!(packages.len(), 0);
+        // Complete lists leave the assembled snapshot unmarked.
+        let ok = Ok(serde_json::json!({
+            "code": 0,
+            "data": {"Accounts": [{
+                "PackageName": "免费包",
+                "PackageCode": "free",
+                "CycleCapacityRemainPrecise": 10.0,
+            }]}
+        }));
+        assert!(collect_packages(ok, &mut packages, &mut seen));
+        let credits = assemble_snapshot(packages, &[], false, false);
+        assert!(!credits.partial);
+        assert_eq!(credits.packages.len(), 1);
+    }
+
+    #[test]
+    fn a_summary_only_snapshot_stays_partial() {
+        let summary = vec![serde_json::json!({
+            "PackageName": "免费包",
+            "PackageCode": "free",
+            "CycleTotalCapacity": 100.0,
+            "CycleRemainCapacity": 25.0,
+            "CycleUsedCapacity": 75.0,
+        })];
+        let credits = assemble_snapshot(Vec::new(), &summary, false, true);
+        assert!(credits.partial);
+        assert_eq!(credits.packages.len(), 1);
+        assert_eq!(credits.packages[0].remain, 25.0);
     }
 
     #[test]

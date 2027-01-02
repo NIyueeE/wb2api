@@ -1088,7 +1088,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         pool.remove(held.uid()).unwrap_or_else(|e| panic!("{e}"));
         drop(held);
-        assert!(pool.list().unwrap_or_default().is_empty());
+        assert_eq!(pool.list().unwrap_or_default().len(), 0);
     }
 }
 

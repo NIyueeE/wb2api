@@ -5,6 +5,77 @@ export type Lang = "zh" | "en";
 const LOCALES: Record<Lang, string> = { zh: "zh-CN", en: "en-US" };
 const BEIJING = "Asia/Shanghai";
 
+// Formatters are reused across calls: the console re-renders on a one-second
+// clock, and constructing an Intl formatter per cell per tick adds up.
+const NUMBER_FORMATS = new Map<string, Intl.NumberFormat>();
+const DATE_FORMATS = new Map<string, Intl.DateTimeFormat>();
+
+type BeijingForm = "short" | "full" | "time" | "date";
+
+const BEIJING_OPTIONS: Record<BeijingForm, Intl.DateTimeFormatOptions> = {
+  short: {
+    timeZone: BEIJING,
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  },
+  full: {
+    timeZone: BEIJING,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  },
+  time: {
+    timeZone: BEIJING,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  },
+  date: {
+    timeZone: BEIJING,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  },
+};
+
+const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: BEIJING,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function numberFormat(lang: Lang, digits: number): Intl.NumberFormat {
+  const key = `${lang}:${digits}`;
+  const cached = NUMBER_FORMATS.get(key);
+  if (cached) {
+    return cached;
+  }
+  const format = new Intl.NumberFormat(LOCALES[lang], {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  NUMBER_FORMATS.set(key, format);
+  return format;
+}
+
+function beijingFormat(lang: Lang, form: BeijingForm): Intl.DateTimeFormat {
+  const key = `${lang}:${form}`;
+  const cached = DATE_FORMATS.get(key);
+  if (cached) {
+    return cached;
+  }
+  const format = new Intl.DateTimeFormat(LOCALES[lang], BEIJING_OPTIONS[form]);
+  DATE_FORMATS.set(key, format);
+  return format;
+}
+
 function validEpoch(epochSecs: number | null | undefined): Date | null {
   if (typeof epochSecs !== "number" || !Number.isFinite(epochSecs) || epochSecs <= 0) {
     return null;
@@ -13,10 +84,7 @@ function validEpoch(epochSecs: number | null | undefined): Date | null {
 }
 
 export function formatNumber(value: number, lang: Lang, digits = 2): string {
-  return new Intl.NumberFormat(LOCALES[lang], {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  }).format(value);
+  return numberFormat(lang, digits).format(value);
 }
 
 /** Formats a token limit compactly, e.g. 1,000,000 as `1M` and 128,000 as `128K`. */
@@ -46,14 +114,7 @@ export function formatBeijingShort(epochSecs: number | null | undefined, lang: L
   if (!date) {
     return "—";
   }
-  return new Intl.DateTimeFormat(LOCALES[lang], {
-    timeZone: BEIJING,
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(date);
+  return beijingFormat(lang, "short").format(date);
 }
 
 export function formatBeijingFull(epochSecs: number | null | undefined, lang: Lang): string {
@@ -61,15 +122,7 @@ export function formatBeijingFull(epochSecs: number | null | undefined, lang: La
   if (!date) {
     return "—";
   }
-  return new Intl.DateTimeFormat(LOCALES[lang], {
-    timeZone: BEIJING,
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(date);
+  return beijingFormat(lang, "full").format(date);
 }
 
 export function formatBeijingTime(epochSecs: number | null | undefined, lang: Lang): string {
@@ -77,12 +130,7 @@ export function formatBeijingTime(epochSecs: number | null | undefined, lang: La
   if (!date) {
     return "—";
   }
-  return new Intl.DateTimeFormat(LOCALES[lang], {
-    timeZone: BEIJING,
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(date);
+  return beijingFormat(lang, "time").format(date);
 }
 
 export function formatBeijingDate(epochSecs: number | null | undefined, lang: Lang): string {
@@ -90,22 +138,12 @@ export function formatBeijingDate(epochSecs: number | null | undefined, lang: La
   if (!date) {
     return "—";
   }
-  return new Intl.DateTimeFormat(LOCALES[lang], {
-    timeZone: BEIJING,
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(date);
+  return beijingFormat(lang, "date").format(date);
 }
 
 /** The current Beijing calendar day as `YYYY-MM-DD`, matching the scheduler. */
 export function beijingDayString(at: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: BEIJING,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(at);
+  const parts = DAY_FORMAT.formatToParts(at);
   const pick = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value ?? "";
   return `${pick("year")}-${pick("month")}-${pick("day")}`;

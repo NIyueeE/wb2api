@@ -78,6 +78,10 @@ pub struct AppState {
     pub panel: Arc<crate::panel::PanelStore>,
     /// The global in-flight chat limit, when one is configured.
     chat_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// Serialises a panel preference write with its in-memory application so
+    /// `/admin/settings`, `/admin/pool` and `/admin/models-config` cannot apply
+    /// one caller's saved value after another caller has already replaced it.
+    pub settings_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -185,18 +189,19 @@ impl AppState {
         pool: Arc<AccountPool>,
         channel: Arc<dyn ChatChannel>,
     ) -> Self {
-        // A client that cannot be built is a broken TLS stack, not a runtime
-        // condition: the default client keeps the admin routes reachable so an
-        // operator can still see why nothing is being served.
-        let client = crate::http::HttpClient::new().unwrap_or_default();
+        // One pooled client for every non-streaming upstream call. A client
+        // that cannot be built falls back to the default one, keeping the admin
+        // routes reachable so an operator can still see why nothing is served.
+        let client = crate::http::HttpClient::shared();
         let welfare = Arc::new(WelfareRunner::with_gap(
             client.clone(),
             settings.welfare_gap,
         ));
         let sessions = Arc::new(Sessions::new(settings.session_ttl));
         // The record is replaced by the caller once one has been bootstrapped;
-        // this default exists so a state is never without a door.
-        let (password, _) = PasswordRecord::bootstrap();
+        // a cheap placeholder avoids spending a 600,000-round derivation on
+        // every state construction for a value that is immediately replaced.
+        let password = PasswordRecord::placeholder();
         let chat_slots = (settings.max_concurrent_chat > 0)
             .then(|| Arc::new(tokio::sync::Semaphore::new(settings.max_concurrent_chat)));
         let panel = Arc::new(crate::panel::PanelStore::open(&settings.accounts_dir));
@@ -218,6 +223,7 @@ impl AppState {
             model_list: crate::catalog::ModelList::new(initial_models),
             panel,
             chat_slots,
+            settings_writes: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

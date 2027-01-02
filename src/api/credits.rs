@@ -122,9 +122,11 @@ fn busy_snapshot(state: &AppState) -> Response {
 
 /// `POST /admin/credits`: refresh every account's snapshot.
 ///
-/// The pause between accounts is the upstream's anti-bot floor, the same one the
-/// welfare loop uses. A sweep already in flight is reported rather than queued:
-/// the caller still gets the current snapshots, which are usable numbers.
+/// The pause between actual fetches is the upstream's anti-bot floor, the same
+/// one the welfare loop uses; skipped ineligible accounts cost no pause because
+/// they spend no upstream request. A sweep already in flight is reported rather
+/// than queued: the caller still gets the current snapshots, which are usable
+/// numbers.
 pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !super::admin::authorized(&headers, &state) {
         return super::admin::deny();
@@ -141,15 +143,19 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
     let accounts = list(&state.pool).unwrap_or_default();
     let mut refreshed = 0;
     let mut failed = 0;
-    for (index, mut account) in accounts.into_iter().enumerate() {
-        if index > 0 {
-            tokio::time::sleep(state.settings.welfare_gap).await;
-        }
+    let mut attempted = 0usize;
+    for mut account in accounts {
         // One eligibility rule with `refresh_account_snapshot`: ready accounts
-        // plus expired-but-renewable ones, never a parked credential.
+        // plus expired-but-renewable ones, never a parked credential. Skip
+        // before the pause so a pool of parked accounts does not idle for the
+        // anti-bot gap once per skipped row.
         if !credits::refreshable(&account, false) {
             continue;
         }
+        if attempted > 0 {
+            tokio::time::sleep(state.settings.welfare_gap).await;
+        }
+        attempted += 1;
         match credits::fetch(
             &mut account,
             state.welfare.client(),
@@ -193,8 +199,10 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
 /// `GET /admin/credits/{uid}`: one account's packages and their expiry.
 ///
-/// `?refresh=1` fetches first; without it the answer is the stored snapshot, and
-/// an account that has never been refreshed says so instead of inventing zeros.
+/// `?refresh=1` fetches first; without it the answer is the stored snapshot and
+/// sends nothing upstream. An account that has never been refreshed answers
+/// with `credits: null` and `neverRefreshed: true` instead of inventing zeros —
+/// a plain GET must not spend billing requests.
 pub async fn detail(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -207,8 +215,7 @@ pub async fn detail(
     let Some(mut account) = find(&state.pool, &uid) else {
         return super::admin::not_found(format!("no account with uid {uid}"));
     };
-    let never_refreshed = account.credits.is_none();
-    if query.wants_refresh() || never_refreshed {
+    if query.wants_refresh() {
         // Share the sweep lock so an on-demand refresh cannot spend a second
         // billing request or race the snapshot a sweep is writing.
         let _sweep = crate::credits::sweep_lock().lock().await;
@@ -248,7 +255,19 @@ pub async fn detail(
             }
         }
     }
-    let snapshot = account.credits.clone().unwrap_or_default();
+    let Some(snapshot) = account.credits.clone() else {
+        return Json(serde_json::json!({
+            "ok": true,
+            "uid": account.uid,
+            "nickname": account.nickname,
+            "realm": account.realm,
+            "product": account.product,
+            "credits": serde_json::Value::Null,
+            "neverRefreshed": true,
+            "note": "no credit snapshot yet; request ?refresh=1 to fetch it",
+        }))
+        .into_response();
+    };
     let packages: Vec<serde_json::Value> = snapshot
         .packages
         .iter()

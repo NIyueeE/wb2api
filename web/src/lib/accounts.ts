@@ -1,5 +1,6 @@
 import type { AccountSummary } from "../api/types";
 import type { TranslationKey } from "../i18n/messages";
+import { remainingSeconds } from "./quota";
 
 export type AccountStateKind =
   "ready" | "disabled" | "loginExpired" | "tokenExpired" | "restricted" | "cooling" | "unknown";
@@ -76,4 +77,40 @@ export function accountNeedsRelogin(kind: AccountStateKind): boolean {
  */
 export function accountNeedsRenewalWarning(account: AccountSummary): boolean {
   return account.hasRefreshToken === false && !accountNeedsRelogin(classifyAccountState(account));
+}
+
+/**
+ * Whether a manual welfare run may target this account.
+ *
+ * Mirrors the gateway's candidate rule: personal welfare, tasks enabled, no
+ * dead login, no active restriction or cooldown, and a refresh token when the
+ * access token has already expired (the gateway renews it before the run). A
+ * dispatch-disabled account may still run welfare.
+ *
+ * The summary cannot distinguish a dead login from a plain disabled switch on
+ * a dispatch-disabled account (the gateway reports only one state string), so
+ * that combination is accepted here and still refused by the server.
+ */
+export function accountCanRunWelfare(
+  account: AccountSummary,
+  nowSecs: number = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!account.personalWelfare || !account.tasksEnabled) {
+    return false;
+  }
+  if (remainingSeconds(account.cooldownUntil, account.cooldownSecondsLeft, nowSecs) > 0) {
+    return false;
+  }
+  if (remainingSeconds(account.restrictedUntil, account.restrictedSecondsLeft, nowSecs) > 0) {
+    return false;
+  }
+  const kind = classifyAccountState(account);
+  if (kind === "loginExpired" || kind === "unknown") {
+    return false;
+  }
+  const accessExpired = account.expiresAt > 0 && account.expiresAt <= nowSecs;
+  if ((kind === "tokenExpired" || accessExpired) && account.hasRefreshToken !== true) {
+    return false;
+  }
+  return true;
 }

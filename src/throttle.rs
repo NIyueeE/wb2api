@@ -303,10 +303,32 @@ impl Quotas {
     /// like a rate-limit cooldown does, so the account row has to carry it too.
     #[must_use]
     pub fn exhausted_for_account(&self, uid: &str) -> Vec<serde_json::Value> {
-        self.snapshot()
-            .into_iter()
-            .filter(|row| row["uid"].as_str() == Some(uid) && row["full"].as_bool() == Some(true))
-            .collect()
+        let now = now_secs();
+        let mut guard = self.lock();
+        guard.retain(|_, window| window.reset_at > now);
+        let mut rows: Vec<serde_json::Value> = guard
+            .iter()
+            .filter(|((row_uid, _), window)| row_uid == uid && window.is_full())
+            .map(|((row_uid, model), window)| {
+                serde_json::json!({
+                    "uid": row_uid,
+                    "model": model,
+                    "percent": window.percent,
+                    "resetAt": window.reset_at,
+                    "resetIso": iso(window.reset_at),
+                    "secondsLeft": (window.reset_at - now).max(0),
+                    "full": window.is_full(),
+                    "seenAt": window.seen_at,
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            a["model"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["model"].as_str().unwrap_or_default())
+        });
+        rows
     }
 
     /// Locks the map, recovering from a poisoned lock.
@@ -474,10 +496,35 @@ impl Throttles {
     /// consults.
     #[must_use]
     pub fn for_account(&self, uid: &str) -> Vec<serde_json::Value> {
-        self.snapshot()
-            .into_iter()
-            .filter(|row| row["uid"].as_str() == Some(uid))
-            .collect()
+        let now = Instant::now();
+        let epoch = now_secs();
+        let mut guard = self.lock();
+        guard.retain(|_, until| *until > now);
+        let mut rows: Vec<serde_json::Value> = guard
+            .iter()
+            .filter_map(|((row_uid, model), until)| {
+                if row_uid != uid {
+                    return None;
+                }
+                let left = until.checked_duration_since(now)?;
+                let seconds = left.as_secs();
+                (!left.is_zero()).then(|| {
+                    serde_json::json!({
+                        "uid": row_uid,
+                        "model": model,
+                        "expiresAt": epoch.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX)),
+                        "secondsLeft": seconds,
+                    })
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            a["model"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["model"].as_str().unwrap_or_default())
+        });
+        rows
     }
 
     /// Drops every cooldown.

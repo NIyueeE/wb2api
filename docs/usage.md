@@ -146,6 +146,12 @@ per-password salt, never the password itself. The reference implementation
 ships a default password of `admin` instead; a well-known credential on a
 port-mapped service is not a control, so this gateway has no default.
 
+The listener is bound before the password is minted, so a failed start (for
+example a busy port) never consumes the one-time print. An existing
+`accounts/auth.json` that cannot be read or parsed stops startup with an error
+instead of being replaced by a fresh password; fix the file or its permissions
+and restart. Deleting it intentionally mints a new password.
+
 Exchange it for a session token:
 
 ```bash
@@ -676,11 +682,16 @@ A saved entry that matches no model in the current catalogue is an expired
 selection. It cannot put a model into `/v1/models` — the filter only keeps
 catalogue entries — and the dialog lists such entries in a separate expired
 section, each with its saved checkbox, instead of hiding them behind a count.
-Unchecking one and saving is how it is removed; a fetch never deletes a saved
+Unchecking one and saving is how it is removed, as long as at least one current
+model remains selected; with nothing selected the dialog asks for a choice
+rather than clearing the list, because an empty explicit list would mean
+"advertise everything" — use "Show all" for that. A fetch never deletes a saved
 selection on its own. Only models the catalogue actually holds count toward
 "selected N of M". A `prefix*` rule is expanded for display and kept as a rule
 while all of its matches stay selected; unchecking one of them saves the
-remaining models by id.
+remaining models by id. A listed configuration that happens to have every
+current model checked is saved as that listed set rather than silently becoming
+"all", so a model the upstream adds later is not advertised unrequested.
 
 `/v1/models` has no standard for capabilities, so the flags are emitted under
 every spelling the common clients read (`capabilities`, `abilities`,
@@ -1004,7 +1015,10 @@ diluted by warm conversations) and resets the rotation cursor; the response
 reports `changed`, `affinityCleared`, `restrictionHoldCleared` and the remaining
 `sessionBindings`/`restrictionHoldSecs`. `clearRestrictionHold` is the operator
 escape hatch for the 30-minute wave hold; it does not clear the per-account
-`restrictedUntil` windows. The console polls this route and shows an active hold
+`restrictedUntil` windows. While the hold is active, the scheduled welfare cycle
+and the automatic credit sweep skip their passes as well, and manual welfare
+answers `429`, so background traffic does not keep hitting the accounts in the
+wave. The console polls this route and shows an active hold
 as a warning bar with the same clear action. A mode change is saved in the panel settings file
 and survives a restart; `WB_POOL_MODE` (`manual` or `auto`, default `auto`) and
 `pool_mode` in `config.json` only seed a deployment before the panel saves one.
@@ -1196,9 +1210,10 @@ curl -s -X POST -H 'Authorization: Bearer <token>' localhost:8788/admin/credits
 {"busy": false, "refreshed": 1, "failed": 0, "balance": 320.5}
 ```
 
-The sweep walks the pool with the same pause the welfare loop uses. One already
-in flight is reported as `busy: true` and answered immediately with the current
-snapshots, rather than queuing a second sweep behind it. It attempts an expired
+The sweep walks eligible accounts with the same pause the welfare loop uses;
+skipped accounts cost no pause. One sweep already in flight is reported as
+`busy: true` and answered immediately with the current snapshots, rather than
+queuing a second sweep behind it. It attempts an expired
 token when a refresh token is present, so one billing `401` can recover the
 credential; a cycle that earns credits refreshes that account's snapshot before
 returning, so the balance route is not stale after the routine that changed it.
@@ -1259,11 +1274,20 @@ Four things about expiry are worth knowing before showing this to anyone:
   enterprise usage endpoint and is synthesised into one package with
   `enterprise: true`; asking the personal endpoint for one answers `0/0`, which
   reads as "out of credits" rather than "wrong endpoint".
+- **`daysLeft` and `isExpired` are flags from fetch time.** Auto ranking
+  recomputes each package's deadline against the current clock, and a package
+  marked `isExpired: true` with no parsable deadline is still not spendable, so
+  ranking and `earliestExpiring` agree. A snapshot where one package list failed
+  or was refused is stored as `partial` and cannot replace a detailed one; the
+  background scan keeps the list fresh.
 
-`?refresh=1` on the detail route fetches first; without it the answer is the
-stored snapshot. A refresh that fails keeps the last snapshot and says so —
-`ok: false` with the reason and the previous numbers — rather than replacing a
-usable balance with zeros.
+`?refresh=1` on the detail route fetches first and shares the sweep lock; without
+it the route reads the stored snapshot and sends nothing upstream. An account
+with no snapshot answers `credits: null` with `neverRefreshed: true` and a `note`
+rather than inventing zeros; request `?refresh=1` or run `POST /admin/credits` to
+take one. A refresh that fails keeps the last snapshot and says so — `ok: false`
+with the reason and the previous numbers — rather than replacing a usable
+balance with zeros.
 
 ## Run the welfare cycle
 
@@ -1296,8 +1320,12 @@ Daily scheduling works like this:
   retry time has passed. At startup, or on any tick, a late process catches up
   immediately instead of waiting for another slot.
 - A failed routine retries after 5 minutes, 15 minutes, 30 minutes, one hour,
-  then every two hours, until the cutoff. A new Beijing day resets the progress;
-  a missed day is not replayed because the upstream has already reset it.
+  then every two hours, until the cutoff. A retry instant that would fall
+  outside the 00:05–23:30 window is moved to the next opening (00:05, or 23:00
+  for work that would cross the 08:00 night-window close), so a persisted retry
+  time is always one the scheduler can act on; a retry crossing 23:30 waits for
+  the 00:05 guard. A new Beijing day resets the progress; a missed day is not
+  replayed because the upstream has already reset it.
 - A success is remembered on the account file across restarts. The upstream is
   still the final truth: routines check their own state or are idempotent, so an
   already claimed reward counts as success rather than a duplicate.

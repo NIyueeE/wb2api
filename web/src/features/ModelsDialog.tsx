@@ -1,5 +1,5 @@
 import { AlertCircle, AlertTriangle, Check, ListChecks, Search, Star } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { ModelEntry, ModelsConfig, ModelsResponse } from "../api/types";
 import { Dialog } from "../components/Dialog";
@@ -11,6 +11,7 @@ import {
   modelEntryMatches,
   modelSummary,
   resolveModelSelection,
+  savesAsAdvertiseAll,
   serializeModelSelection,
 } from "../lib/models";
 
@@ -105,14 +106,20 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
   const [saveError, setSaveError] = useState<string | null>(null);
   const [validation, setValidation] = useState<string | null>(null);
   const titleId = useId();
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = loadSeq.current + 1;
+    loadSeq.current = seq;
     setLoading(true);
     setLoadError(null);
     setSaveError(null);
     setValidation(null);
     try {
       const result = await onLoad();
+      if (loadSeq.current !== seq) {
+        return;
+      }
       setConfig(result.config);
       setCatalogue(result.models);
       const ids = result.models.models.map((entry) => entry.id);
@@ -125,14 +132,20 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
         setStaleSelected(new Set(resolved.stale));
       }
     } catch (error) {
+      if (loadSeq.current !== seq) {
+        return;
+      }
       setLoadError(errorMessage(error));
     } finally {
-      setLoading(false);
+      if (loadSeq.current === seq) {
+        setLoading(false);
+      }
     }
   }, [onLoad]);
 
   useEffect(() => {
     if (!open) {
+      loadSeq.current += 1;
       return;
     }
     setQuery("");
@@ -146,6 +159,9 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     setSaveError(null);
     setValidation(null);
     void load();
+    return () => {
+      loadSeq.current += 1;
+    };
   }, [open, load]);
 
   const entries = catalogue?.models ?? [];
@@ -192,6 +208,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
   );
   const allSelected =
     entries.length > 0 && selected.size === entries.length && staleSelected.size === 0;
+  const advertisingAll = config?.advertising === "all";
 
   const toggle = (id: string) => {
     setValidation(null);
@@ -250,7 +267,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
     setSaveError(null);
     setValidation(null);
     try {
-      if (allSelected) {
+      if (savesAsAdvertiseAll(config?.advertising, allSelected)) {
         await onSave(null);
       } else {
         await onSave(serializeModelSelection(catalogueIds, selected, savedEntries, staleSelected));
@@ -348,7 +365,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={saving || entries.length === 0}
+                disabled={saving}
                 onClick={() => void handleShowAll()}
               >
                 <ListChecks size={13} aria-hidden="true" />
@@ -356,13 +373,19 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
               </Button>
             </div>
 
-            {catalogue && allSelected ? (
+            {catalogue && allSelected && advertisingAll ? (
               <p className="section-note">{t("models.listAllHint")}</p>
             ) : null}
             {keptPatterns.length > 0 ? (
               <p className="section-note">
                 {t("models.patterns", { entries: keptPatterns.join(" / ") })}
               </p>
+            ) : null}
+            {selected.size === 0 && entries.length > 0 ? (
+              <div className="notice notice-warn models-notice" role="status">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{t("models.noneSelectedNote")}</span>
+              </div>
             ) : null}
 
             {entries.length === 0 ? (
@@ -497,7 +520,7 @@ export function ModelsDialog({ open, onClose, onLoad, onSave }: ModelsDialogProp
               </Button>
               <Button
                 variant="primary"
-                disabled={saving || selected.size === 0 || entries.length === 0}
+                disabled={saving || entries.length === 0}
                 onClick={() => void handleSave()}
               >
                 {saving ? t("models.saving") : t("models.save")}

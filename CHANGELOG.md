@@ -38,12 +38,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The first-start password cannot be lost to a startup failure, and auth
+  state fails safely.** The listener is bound before a password is minted, so a
+  port conflict no longer leaves a stored bootstrap password nobody saw. An
+  existing `auth.json` that cannot be read or parsed stops startup with an
+  error instead of being silently replaced; an out-of-range PBKDF2 iteration
+  count is refused rather than stalling logins. A malformed or unreadable
+  `panel/settings.json` now fails closed for API authentication (instead of
+  looking like an open first start), and the next successful save preserves
+  the bad file as `settings.json.corrupt`. The three panel write routes
+  serialize persistence with their in-memory apply, so concurrent administrators
+  can no longer leave the process serving a value the file rejects. A stored
+  `config.json` list is trimmed and empty entries dropped like `WB_MODELS`.
+- **Streaming releases its slot and account when the client disconnects.** All
+  three stream converters watch for a dropped client receiver and stop reading
+  the upstream immediately, so the global chat permit, the account lease and the
+  upstream response are no longer held until the 300-second idle read timeout.
+  A tool-call delta without `index` now continues the latest/last-named slot
+  instead of inventing a nameless slot that truncates arguments, an absurd
+  upstream index cannot grow the slot table without bound, tool arguments and
+  cumulative reasoning append in place instead of rebuilding quadratic strings,
+  and a failed chat response reads only a bounded prefix of its error body.
+- **Reasoning-effort dispatch matches the current catalogue.** The hard-coded
+  effort map covered the old 17-model table: `minimax-*` choices were silently
+  downgraded to fixed medium, the `fast-model`/`balanced-model`/`deep-model`
+  aliases were unmapped, and `glm-5.3` still claimed thinking could be disabled.
+  The table now covers all 25 bundled models and is checked against the bundled
+  snapshot by a test, so dispatch and catalogue cannot drift apart silently.
+- **Welfare and credit scheduling no longer lose state or over-spend.** A
+  failed routine whose retry would cross the 23:30 cutoff is scheduled for the
+  next 00:05 guard, and deferrals near the 08:00 window close move to the next
+  23:00 opening, so a persisted retry time is always one the scheduler can act
+  on. The scheduled welfare cycle and auto credit sweep honor the pool-wide
+  restriction hold, and a failed routine that reports an unknown/missing state
+  or blind-box count now retries instead of marking the day done. A partial
+  package-list answer is stored as `partial` rather than a complete snapshot, a
+  package flagged expired with no parsable deadline is no longer spendable, the
+  manual credit sweep no longer sleeps for skipped accounts, and a plain
+  `GET /admin/credits/{uid}` never spends a billing request (a never-refreshed
+  account answers `credits: null` with `neverRefreshed: true`).
+- **Dispatch prechecks and refresh races were tightened.** Pre-dispatch renewal
+  runs up to four accounts at once and backs off only after a failure; a
+  concurrent waiter now observes the rotated token instead of failing with a
+  spurious `503`. Mixed quota-full and rate-limited accounts are evaluated per
+  account and answered with `429` plus the shortest `Retry-After` rather than a
+  `503`. A restriction whose persistence fails no longer arms the pool-wide
+  hold, and a hard upstream failure during login polling is reported instead of
+  sitting `pending` for ten minutes. Welfare progress uses one captured instant
+  for both its day and retry timestamps.
+- **The console keeps login polling alive and shows the effective state.** A
+  transient poll failure during device-code login now retries with backoff and
+  a warning instead of stranding a pending flow; hard 4xx answers still stop.
+  Saving a pinned model list that happens to cover the whole catalogue keeps it
+  pinned instead of silently advertising everything, and "no current model
+  selected" is explained instead of being a dead end. The settings summary
+  calls its count configured entries/rules, not advertised models. Manual
+  welfare and task checks share one eligibility rule, the bulk dialog counts
+  only accounts the backend will actually run, and the stale bar retries
+  quotas/pending/logs and reflects quota errors only while the drawer polls.
+  The deployment section refreshes after settings changes, the credit total
+  shows its account coverage, and the detail view names a never-refreshed
+  snapshot. Intl formatters are cached, account menus attach document listeners
+  only while open, and settings/API-key polling is event-driven rather than
+  every five seconds.
+- **Chat and account paths do less work per request.** Non-streaming upstream
+  calls share one pooled HTTP client instead of building a TLS client per
+  refresh, catalogue fetch or 401 retry. An account update that changes nothing
+  skips serialisation and the fsync entirely, removing a write from every
+  healthy chat response. Handlers hand the owned payload to the channel instead
+  of deep-copying it, the Messages translator no longer clones the whole request
+  to read two fields or converts tools twice, the derived session hash streams
+  into the hasher, and per-account cooldown/quota rows are filtered directly
+  instead of rebuilding and sorting the whole registry for every account.
 - **The advertised-models dialog now reflects the current catalogue instead of
   hiding stale selections.** A saved model the current catalogue no longer
   lists appears in a separate expired section (labelled "no longer offered"
   against a live fetch, "not found" against a last-known or bundled fallback)
-  with its own checkbox, so unchecking and saving removes it; only catalogue
-  models count toward "selected N of M". Prefix rules (`glm-5*`) expand for
+  with its own checkbox, so unchecking and saving removes it while at least one
+  current model stays selected; only catalogue models count toward "selected N
+  of M", and a listed set that covers every current model stays listed rather
+  than silently becoming "advertise all". Prefix rules (`glm-5*`) expand for
   display and are kept while their matches are unchanged. `GET /admin/models`
   now reports `stale` and `snapshotDate`: a failed refresh no longer looks like
   a fresh answer, and a bundled fallback shows its snapshot date instead of

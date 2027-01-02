@@ -36,6 +36,7 @@ import { Button, Chip, IconButton, Switch } from "../components/ui";
 import { useNow } from "../hooks/useNow";
 import { type TranslationKey, useI18n } from "../i18n";
 import {
+  accountCanRunWelfare,
   accountDisplayName,
   accountNeedsRelogin,
   accountNeedsRenewalWarning,
@@ -135,6 +136,12 @@ export function AccountsCard(props: AccountsCardProps) {
   const creditsByUid = new Map((props.credits?.data ?? []).map((row) => [row.uid, row] as const));
   const total = props.credits?.balance ?? null;
   const updatedAt = props.credits?.updatedAt ?? null;
+  const creditAccountCount = props.credits?.accounts ?? 0;
+  const creditedAccounts = props.credits?.accountsWithCreditData ?? 0;
+  const creditCoverage =
+    total !== null && creditedAccounts < creditAccountCount
+      ? { known: creditedAccounts, count: creditAccountCount }
+      : null;
   const pending = props.pendingUids ?? new Set<string>();
 
   useEffect(() => {
@@ -276,6 +283,14 @@ export function AccountsCard(props: AccountsCardProps) {
               {total === null ? t("accounts.unknownBalance") : formatNumber(total, lang)}
             </strong>
             {total !== null ? <span className="muted">{t("accounts.creditUnit")}</span> : null}
+            {creditCoverage ? (
+              <span className="accounts-updated">
+                {t("accounts.creditCoverage", {
+                  known: creditCoverage.known,
+                  count: creditCoverage.count,
+                })}
+              </span>
+            ) : null}
             {updatedAt ? (
               <span className="accounts-updated">
                 {t("accounts.updatedAt", { time: formatBeijingShort(updatedAt, lang) })}
@@ -385,9 +400,9 @@ export function AccountsCard(props: AccountsCardProps) {
             const kind = classifyAccountState(account);
             const reloginNeeded = accountNeedsRelogin(kind);
             const renewalWarning = accountNeedsRenewalWarning(account);
-            // Manual welfare now skips accounts the scheduler would skip; the
-            // row action should not invite a call the server will refuse.
-            const welfareBlocked = reloginNeeded || kind === "restricted" || kind === "cooling";
+            // Manual welfare and task checks share the gateway's eligibility
+            // rule, so no action invites a call the server will refuse.
+            const welfareEligible = accountCanRunWelfare(account, nowSecs);
             const modelCooldowns = account.modelCooldowns ?? [];
             const modelQuotas = account.modelQuotas ?? [];
             const coolingSecondsLeft = remainingSeconds(
@@ -639,12 +654,7 @@ export function AccountsCard(props: AccountsCardProps) {
                       </MenuItem>
                       <MenuItem
                         icon={<Play size={14} aria-hidden="true" />}
-                        disabled={
-                          isPending ||
-                          welfareBlocked ||
-                          !account.personalWelfare ||
-                          !account.tasksEnabled
-                        }
+                        disabled={isPending || !welfareEligible}
                         onSelect={() => props.onRunWelfare(account)}
                       >
                         {t("accounts.runWelfare")}
@@ -796,12 +806,7 @@ export function AccountsCard(props: AccountsCardProps) {
                           <Button
                             size="sm"
                             variant="ghost"
-                            disabled={
-                              isPending ||
-                              welfareBlocked ||
-                              !account.personalWelfare ||
-                              !account.tasksEnabled
-                            }
+                            disabled={isPending || !welfareEligible}
                             onClick={() => props.onRunWelfare(account)}
                           >
                             <Play size={12} aria-hidden="true" />
@@ -862,6 +867,7 @@ export function AccountsCard(props: AccountsCardProps) {
                       account={account}
                       pending={isPending}
                       checking={taskChecking}
+                      welfareEligible={welfareEligible}
                       onCheckTasks={props.onCheckTasks}
                     />
 
@@ -957,6 +963,8 @@ function CreditDetailSection({
             </div>
           )}
         </>
+      ) : detail?.neverRefreshed ? (
+        <p className="section-note">{t("accounts.creditNeverRefreshed")}</p>
       ) : (
         <p className="section-note">{t("accounts.creditEmpty")}</p>
       )}

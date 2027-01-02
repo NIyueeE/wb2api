@@ -147,6 +147,10 @@ export interface CreditsDetail {
   realm?: string;
   product?: string;
   error?: string;
+  /** True when this account has never had a credit snapshot taken. */
+  neverRefreshed?: boolean;
+  /** Operator-facing note explaining an empty detail answer. */
+  note?: string;
   credits?: {
     remain: number;
     used: number;
@@ -159,7 +163,7 @@ export interface CreditsDetail {
     packages: CreditPackage[];
     updatedAt: number;
     updatedIso: string;
-  };
+  } | null;
 }
 
 export interface ApiKeyView {

@@ -54,7 +54,7 @@ const BACKOFF_SECS: [i64; 5] = [5 * 60, 15 * 60, 30 * 60, 60 * 60, 120 * 60];
 pub(crate) const TASK_SCAN_INTERVAL_SECS: i64 = 15 * 60;
 
 /// One routine's retry state for the current Beijing day.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WelfareAttempt {
     /// Unix seconds of the most recent attempt, or `0`.
@@ -66,7 +66,7 @@ pub struct WelfareAttempt {
 }
 
 /// Per-account welfare progress for the current Beijing day.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WelfareProgress {
     /// The Beijing date (`YYYY-MM-DD`) this progress belongs to.
@@ -175,23 +175,47 @@ pub(crate) fn backoff_secs(failures: u32) -> i64 {
 /// Outside the night window this is the coming 23:00 Beijing; after the daily
 /// deadline it is the next day's 00:05 guard. If a caller somehow defers work
 /// while the window is already open, it retries after the base backoff rather
-/// than spinning.
+/// than spinning, but only when that retry is still actionable: a retry that
+/// would cross the 23:30 cutoff moves to the next day's 00:05 guard, and one
+/// that would cross the 08:00 window close moves to the same day's 23:00.
+/// Persisted `nextAt` values therefore always name a time the scheduler can
+/// act on.
 #[must_use]
 pub(crate) fn next_night_opening_epoch(now: &DateTime<FixedOffset>) -> i64 {
     let now_epoch = now.timestamp();
     let minute = clock::minute_of_day(now);
     let second = i64::from(now.second());
+    let until_midnight = i64::from(24 * 60 - minute) * 60 - second;
+    let next_guard = now_epoch
+        .saturating_add(until_midnight)
+        .saturating_add(i64::from(RESET_GUARD_MINUTE * 60));
+    // 08:00–22:59: outside the night window; the coming 23:00 opening.
     if (NIGHT_END_HOUR * 60..NIGHT_START_HOUR * 60).contains(&minute) {
         let delta = i64::from(NIGHT_START_HOUR * 60 - minute) * 60 - second;
         return now_epoch.saturating_add(delta.max(0));
     }
+    // 23:30 onward: the attempt window is closed until the next day's guard.
     if minute >= DAILY_DEADLINE_MINUTE {
-        let until_midnight = i64::from(24 * 60 - minute) * 60 - second;
-        return now_epoch
-            .saturating_add(until_midnight)
-            .saturating_add(i64::from(RESET_GUARD_MINUTE * 60));
+        return next_guard;
     }
-    now_epoch.saturating_add(backoff_secs(1))
+    // Inside the night window (23:00–23:29 or 00:00–07:59). Retry after the
+    // base backoff only when that retry stays actionable; otherwise move to the
+    // next opening so a persisted nextAt never names a closed window.
+    let retry = now_epoch.saturating_add(backoff_secs(1));
+    let retry_at =
+        DateTime::from_timestamp(retry, 0).map_or(*now, |utc| utc.with_timezone(now.offset()));
+    if in_night_window_at(&retry_at) && attempt_window_open(&retry_at) {
+        return retry;
+    }
+    // After 23:25 the retry crosses the 23:30 cutoff (or midnight before the
+    // 00:05 guard): wait for the next day's guard.
+    if minute >= DAILY_DEADLINE_MINUTE - 5 {
+        return next_guard;
+    }
+    // At 07:55–07:59 the retry crosses 08:00, when the night window closes;
+    // the next opening is the same day's 23:00.
+    let delta = i64::from(NIGHT_START_HOUR * 60 - minute) * 60 - second;
+    now_epoch.saturating_add(delta.max(0))
 }
 
 /// The Unix instant of the next ordinary attempt-window opening at or after
@@ -289,7 +313,10 @@ pub fn record_progress(
         let attempt = progress.attempts.entry(name.to_owned()).or_default();
         attempt.last_at = now_secs;
         attempt.failures = attempt.failures.saturating_add(1);
-        attempt.next_at = now_secs.saturating_add(backoff_secs(attempt.failures));
+        // Clamp through the attempt window, like the task scanner: a failure at
+        // 23:25 with a 15-minute backoff must wait for the next 00:05 guard
+        // instead of persisting a retry time the scheduler may never act on.
+        attempt.next_at = next_scan_after(now, backoff_secs(attempt.failures));
     }
 }
 
@@ -339,6 +366,35 @@ mod tests {
         assert_eq!(
             next_night_opening_epoch(&at(2026, 12, 17, 23, 35, 0)),
             at(2026, 12, 18, 0, 5, 0).timestamp()
+        );
+    }
+
+    #[test]
+    fn the_next_night_opening_stays_inside_an_actionable_window() {
+        // 07:55–07:59 is still inside the night window, but the five-minute
+        // retry crosses the 08:00 close; the next useful opening is 23:00.
+        assert_eq!(
+            next_night_opening_epoch(&at(2026, 12, 17, 7, 55, 0)),
+            at(2026, 12, 17, 23, 0, 0).timestamp()
+        );
+        assert_eq!(
+            next_night_opening_epoch(&at(2026, 12, 17, 7, 54, 59)),
+            at(2026, 12, 17, 7, 59, 59).timestamp()
+        );
+        // 23:25–23:29 is still inside the night window and before the cutoff,
+        // but a five-minute retry lands past 23:30; wait for the 00:05 guard.
+        assert_eq!(
+            next_night_opening_epoch(&at(2026, 12, 17, 23, 25, 0)),
+            at(2026, 12, 18, 0, 5, 0).timestamp()
+        );
+        assert_eq!(
+            next_night_opening_epoch(&at(2026, 12, 17, 23, 29, 59)),
+            at(2026, 12, 18, 0, 5, 0).timestamp()
+        );
+        // A retry that still lands inside both windows keeps the base backoff.
+        assert_eq!(
+            next_night_opening_epoch(&at(2026, 12, 17, 23, 24, 59)),
+            at(2026, 12, 17, 23, 29, 59).timestamp()
         );
     }
 
@@ -414,6 +470,44 @@ mod tests {
         record_progress(&mut progress, day, &later, &[Routine::Travel], &[], &[]);
         assert!(progress.is_done(day, Routine::Travel));
         assert!(!progress.attempts.contains_key("travel"));
+    }
+
+    #[test]
+    fn a_failed_routine_near_the_cutoff_waits_for_the_next_opening() {
+        let day = "2026-12-17";
+        let now = at(2026, 12, 17, 23, 25, 0);
+        let mut progress = WelfareProgress {
+            day: day.to_owned(),
+            ..WelfareProgress::default()
+        };
+        // A second failure is a 15-minute backoff, landing at 23:40.
+        progress.attempts.insert(
+            "travel".to_owned(),
+            WelfareAttempt {
+                last_at: now.timestamp() - 60,
+                failures: 1,
+                next_at: now.timestamp(),
+            },
+        );
+        record_progress(&mut progress, day, &now, &[], &[], &[Routine::Travel]);
+        let attempt = progress
+            .attempts
+            .get("travel")
+            .unwrap_or_else(|| panic!("the failed routine keeps its retry state"));
+        assert_eq!(attempt.failures, 2);
+        assert_eq!(
+            attempt.next_at,
+            at(2026, 12, 18, 0, 5, 0).timestamp(),
+            "a retry past the 23:30 cutoff must wait for the 00:05 guard"
+        );
+        // At the persisted retry instant the routine is not due yet, and the
+        // scheduler's attempt window is closed until the guard.
+        assert!(
+            !progress
+                .due_routines(day, now.timestamp() + 60)
+                .contains(&Routine::Travel)
+        );
+        assert!(attempt_window_open(&at(2026, 12, 18, 0, 5, 0)));
     }
 
     #[test]

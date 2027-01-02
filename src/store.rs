@@ -247,6 +247,13 @@ impl AccountStore {
             .ok_or_else(|| Error::Store(format!("no account with uid {uid}")))?;
         let original = self.accounts[position].clone();
         mutate(&mut self.accounts[position]);
+        // A writeback that changed nothing must not pay for a serialisation,
+        // temp file and fsync. The common healthy `note_success` leaves every
+        // field as it was; skipping the save keeps the store lock short and
+        // keeps the chat's time-to-first-byte off the disk.
+        if self.accounts[position] == original && self.accounts[position].path.is_some() {
+            return Ok(());
+        }
         if let Err(err) = crate::account::save_to(&mut self.accounts[position], &self.dir) {
             // A failed write must not leave the in-memory store ahead of disk.
             self.accounts[position] = original;

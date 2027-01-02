@@ -40,7 +40,7 @@ pub enum TaskDisposition {
 }
 
 /// One task as the account has seen it.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskRecord {
     /// The upstream task code.
@@ -82,7 +82,7 @@ pub struct TaskRecord {
 }
 
 /// The schedule state of the growth-task scanner.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskScanState {
     /// Unix seconds of the latest scan attempt, or `0`.
@@ -110,7 +110,7 @@ impl TaskScanState {
 }
 
 /// The account's persistent growth-task ledger and scanner state.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskLedger {
     /// Tasks the account has seen, newest state per code.

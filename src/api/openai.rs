@@ -63,7 +63,7 @@ pub async fn chat_completions(
         .get("stream")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let request = chat_request(&headers, &payload);
+    let request = chat_request(&headers, payload);
     let started = std::time::Instant::now();
     let permit = match state.chat_permit() {
         Ok(permit) => permit,
@@ -114,8 +114,11 @@ pub async fn chat_completions(
 }
 
 /// Builds the channel request, deriving a session key when the client sent none.
-fn chat_request(headers: &HeaderMap, payload: &serde_json::Value) -> ChatRequest {
-    let session_key = session::extract_session_key(headers, payload);
+///
+/// Takes the parsed body by value: the handler has already read what it needs
+/// from it, so the dispatch request owns the payload instead of deep-copying it.
+fn chat_request(headers: &HeaderMap, payload: serde_json::Value) -> ChatRequest {
+    let session_key = session::extract_session_key(headers, &payload);
     let session_key = if session_key.is_empty() {
         session::derive_from_messages(
             payload
@@ -127,7 +130,7 @@ fn chat_request(headers: &HeaderMap, payload: &serde_json::Value) -> ChatRequest
         session_key
     };
     ChatRequest {
-        payload: payload.clone(),
+        payload,
         session_key,
         realm: None,
     }
@@ -153,7 +156,18 @@ fn chat_frames(
         let mut saw_finish = false;
         let mut reasoning = crate::upstream::sse::ReasoningNormalizer::default();
         let mut credits = crate::stats::CreditTracker::default();
-        while let Some(line) = lines.next().await {
+        loop {
+            // The client went away: stop reading the upstream now so the
+            // permit, the account lease and the response are released instead
+            // of waiting for the idle read timeout.
+            let line = tokio::select! {
+                biased;
+                () = tx.closed() => return,
+                line = lines.next() => line,
+            };
+            let Some(line) = line else {
+                break;
+            };
             let chunk = match line {
                 Ok(line) => {
                     if crate::upstream::sse::is_done_line(&line) {
@@ -226,4 +240,44 @@ fn sse_event(frame: super::stream::Frame) -> Event {
         event = event.event(name);
     }
     event.data(frame.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_dropped_client_releases_the_permit_without_waiting_for_the_upstream() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap_or_else(|err| panic!("runtime: {err}"));
+        runtime.block_on(async {
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap_or_else(|err| panic!("permit: {err}"));
+            let lines = crate::upstream::sse::SseLineStream::new(futures_util::stream::pending::<
+                reqwest::Result<bytes::Bytes>,
+            >());
+            let stream = ChatStream::new(lines, "u1", crate::realm::Realm::Cn, "m");
+            let frames = chat_frames(
+                stream,
+                "m".to_owned(),
+                Arc::new(crate::stats::Stats::new()),
+                Arc::new(crate::throttle::Quotas::default()),
+                Some(permit),
+            );
+            drop(frames);
+            let reacquired =
+                tokio::time::timeout(std::time::Duration::from_secs(1), slots.acquire()).await;
+            assert!(
+                matches!(reacquired, Ok(Ok(_))),
+                "the pump must release its permit when the client drops the stream"
+            );
+        });
+    }
 }

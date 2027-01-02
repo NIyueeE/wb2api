@@ -128,3 +128,19 @@ export function serializeModelSelection(
   }
   return out;
 }
+
+/**
+ * Whether saving the dialog's current selection should clear the list.
+ *
+ * Clearing the list means "advertise everything", so only a config that was
+ * already advertising everything may be saved that way. A listed config that
+ * happens to have every current catalogue model checked must stay a listed
+ * list, otherwise a model added upstream later would be advertised without the
+ * operator asking for it.
+ */
+export function savesAsAdvertiseAll(
+  advertising: "all" | "listed" | undefined,
+  allSelected: boolean,
+): boolean {
+  return allSelected && advertising === "all";
+}

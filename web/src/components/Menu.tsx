@@ -1,5 +1,5 @@
 import { MoreHorizontal } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import { cx } from "../lib/cx";
@@ -20,8 +20,12 @@ export function ActionMenu({
 }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDetailsElement>(null);
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
+    if (!open) {
+      return;
+    }
     const close = (event: Event) => {
       const node = ref.current;
       if (!node?.open) {
@@ -43,10 +47,14 @@ export function ActionMenu({
       document.removeEventListener("pointerdown", close);
       document.removeEventListener("keydown", close);
     };
-  }, []);
+  }, [open]);
 
   return (
-    <details className="action-menu" ref={ref}>
+    <details
+      className="action-menu"
+      ref={ref}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary
         className="icon-btn"
         aria-label={label ?? t("common.more")}

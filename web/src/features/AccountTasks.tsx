@@ -20,6 +20,8 @@ export interface AccountTasksProps {
   account: AccountSummary;
   pending: boolean;
   checking: boolean;
+  /** Whether the gateway's welfare eligibility rule accepts this account. */
+  welfareEligible: boolean;
   onCheckTasks: (account: AccountSummary) => void;
 }
 
@@ -101,7 +103,13 @@ function TaskRows({ entries, nowSecs }: { entries: TaskRecord[]; nowSecs: number
   );
 }
 
-export function AccountTasks({ account, pending, checking, onCheckTasks }: AccountTasksProps) {
+export function AccountTasks({
+  account,
+  pending,
+  checking,
+  welfareEligible,
+  onCheckTasks,
+}: AccountTasksProps) {
   const { t, lang } = useI18n();
   const titleId = useId();
   const nowSecs = Math.floor(Date.now() / 1000);
@@ -167,7 +175,12 @@ export function AccountTasks({ account, pending, checking, onCheckTasks }: Accou
             ) : null}
           </span>
         </div>
-        <Button size="sm" variant="ghost" disabled={pending} onClick={() => onCheckTasks(account)}>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={pending || !welfareEligible}
+          onClick={() => onCheckTasks(account)}
+        >
           <RefreshCw size={12} className={checking ? "spin" : undefined} aria-hidden="true" />
           {checking ? t("tasks.checking") : t("tasks.check")}
         </Button>

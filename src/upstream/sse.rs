@@ -347,31 +347,83 @@ impl ReasoningNormalizer {
             let Some(fragment) = delta
                 .get("reasoning_content")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
             else {
                 continue;
             };
-            let sent = self.sent.get(&index).cloned().unwrap_or_default();
-            let added = if fragment.starts_with(&sent) {
-                fragment[sent.len()..].to_owned()
-            } else if sent.starts_with(&fragment) {
+            // Borrow the already-sent prefix instead of cloning it: a long
+            // cumulative trace would otherwise copy the whole prefix per chunk.
+            let sent = self.sent.get(&index).map_or("", String::as_str);
+            let added = if let Some(suffix) = fragment.strip_prefix(sent) {
+                suffix.to_owned()
+            } else if sent.starts_with(fragment) {
                 String::new()
             } else {
-                fragment
+                fragment.to_owned()
             };
             if added.is_empty() {
                 delta.remove("reasoning_content");
                 continue;
             }
+            self.sent.entry(index).or_default().push_str(&added);
             delta.insert(
                 "reasoning_content".to_owned(),
-                serde_json::Value::String(added.clone()),
+                serde_json::Value::String(added),
             );
-            let mut next = sent;
-            next.push_str(&added);
-            self.sent.insert(index, next);
         }
     }
+}
+
+/// The largest tool-call slot table a stream may grow to by upstream index.
+///
+/// An index below the bound addresses its slot directly; an index at or above
+/// it is treated like a missing one, so a malformed chunk cannot make a
+/// converter allocate a huge table.
+pub(crate) const MAX_TOOL_CALL_SLOTS: usize = 128;
+
+/// The upstream index of a tool-call delta, when it is inside the bound.
+#[must_use]
+pub(crate) fn bounded_tool_index(call: &serde_json::Value) -> Option<usize> {
+    call.get("index")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|index| *index < MAX_TOOL_CALL_SLOTS)
+}
+
+/// Where a tool-call delta without a usable index belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackSlot {
+    /// Use the existing slot at this position.
+    Existing(usize),
+    /// Append a new slot at the end.
+    Append,
+}
+
+/// Resolves a tool-call delta without a usable index onto the slot table.
+///
+/// Every converter uses this rule so a missing index cannot truncate a call in
+/// one stream family while another keeps it: a known call id wins, then a delta
+/// that names a new call while the latest slot is already named opens a slot,
+/// and anything else continues the latest slot. `slots` is the current table
+/// length; `last_named` says whether the latest slot already carries a name.
+#[must_use]
+pub(crate) fn fallback_tool_slot(
+    id_match: Option<usize>,
+    id_hint: Option<&str>,
+    has_name: bool,
+    slots: usize,
+    last_named: bool,
+) -> FallbackSlot {
+    if let Some(position) = id_match {
+        return FallbackSlot::Existing(position);
+    }
+    if slots == 0 {
+        return FallbackSlot::Append;
+    }
+    let opens_new = id_hint.is_some() || (has_name && last_named);
+    if opens_new && slots < MAX_TOOL_CALL_SLOTS {
+        return FallbackSlot::Append;
+    }
+    FallbackSlot::Existing(slots - 1)
 }
 
 /// Accumulates the deltas of an upstream stream into one completion object.
@@ -432,30 +484,22 @@ impl ChunkFolder {
             .into_iter()
             .flatten()
         {
-            let index = call
-                .get("index")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(self.tool_calls.len(), |value| {
-                    usize::try_from(value).unwrap_or(usize::MAX)
-                });
-            while self.tool_calls.len() <= index {
-                self.tool_calls.push(empty_tool_call(self.tool_calls.len()));
-            }
+            let position = self.tool_call_position(call);
             if let Some(call_id) = call.get("id").and_then(serde_json::Value::as_str)
                 && !call_id.is_empty()
             {
-                self.tool_calls[index]["id"] = serde_json::Value::String(call_id.to_owned());
+                self.tool_calls[position]["id"] = serde_json::Value::String(call_id.to_owned());
             }
             if let Some(function) = call.get("function") {
                 if let Some(name) = function.get("name").and_then(serde_json::Value::as_str) {
-                    append_to(&mut self.tool_calls[index]["function"]["name"], name);
+                    append_to(&mut self.tool_calls[position]["function"]["name"], name);
                 }
                 if let Some(arguments) = function
                     .get("arguments")
                     .and_then(serde_json::Value::as_str)
                 {
                     append_to(
-                        &mut self.tool_calls[index]["function"]["arguments"],
+                        &mut self.tool_calls[position]["function"]["arguments"],
                         arguments,
                     );
                 }
@@ -463,6 +507,54 @@ impl ChunkFolder {
         }
         if let Some(reason) = chunk.finish_reason() {
             reason.clone_into(&mut self.finish);
+        }
+    }
+
+    /// Picks the slot one tool-call delta belongs to.
+    ///
+    /// A valid upstream index addresses its slot directly. A missing or absurd
+    /// index falls back to the latest slot or to a known call id, so a
+    /// continuation delta cannot invent a nameless slot that truncates the
+    /// arguments, and a huge index cannot grow the table without bound.
+    fn tool_call_position(&mut self, call: &serde_json::Value) -> usize {
+        if let Some(index) = bounded_tool_index(call) {
+            while self.tool_calls.len() <= index {
+                self.tool_calls.push(empty_tool_call(self.tool_calls.len()));
+            }
+            return index;
+        }
+        let id_hint = call
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
+        let id_match = id_hint.and_then(|id| {
+            self.tool_calls
+                .iter()
+                .position(|slot| slot.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        });
+        let has_name = call
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| !name.is_empty());
+        let last_named = self.tool_calls.last().is_some_and(|slot| {
+            slot.get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+        });
+        match fallback_tool_slot(
+            id_match,
+            id_hint,
+            has_name,
+            self.tool_calls.len(),
+            last_named,
+        ) {
+            FallbackSlot::Existing(position) => position,
+            FallbackSlot::Append => {
+                self.tool_calls.push(empty_tool_call(self.tool_calls.len()));
+                self.tool_calls.len() - 1
+            }
         }
     }
 
@@ -526,11 +618,15 @@ fn empty_tool_call(index: usize) -> serde_json::Value {
     })
 }
 
-/// Appends one delta fragment onto a string field.
+/// Appends one delta fragment onto a string field in place.
 fn append_to(slot: &mut serde_json::Value, fragment: &str) {
-    let existing = slot.as_str().unwrap_or("");
-    let merged = format!("{existing}{fragment}");
-    *slot = serde_json::Value::String(merged);
+    if fragment.is_empty() {
+        return;
+    }
+    match slot {
+        serde_json::Value::String(existing) => existing.push_str(fragment),
+        other => *other = serde_json::Value::String(fragment.to_owned()),
+    }
 }
 
 /// Current Unix time in seconds.
@@ -738,5 +834,61 @@ mod tests {
                 .collect()
         });
         assert_eq!(lines, vec!["data: tail".to_owned()]);
+    }
+
+    #[test]
+    fn a_tool_call_continuation_without_an_index_keeps_its_slot() {
+        let mut folder = ChunkFolder::default();
+        for line in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            let chunk =
+                UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+            folder.feed(&chunk);
+        }
+        let completion = folder.finish("m");
+        let calls = completion["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(calls.len(), 1, "{completion}");
+        assert_eq!(calls[0]["function"]["name"], "f");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"a\":1}");
+    }
+
+    #[test]
+    fn arguments_before_a_name_without_an_index_land_in_one_slot() {
+        let mut folder = ChunkFolder::default();
+        for line in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"f","arguments":"1}"}}]}}]}"#,
+        ] {
+            let chunk =
+                UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+            folder.feed(&chunk);
+        }
+        let completion = folder.finish("m");
+        let calls = completion["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(calls.len(), 1, "{completion}");
+        assert_eq!(calls[0]["function"]["name"], "f");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"a\":1}");
+    }
+
+    #[test]
+    fn an_absurd_tool_index_does_not_grow_the_slot_table() {
+        let mut folder = ChunkFolder::default();
+        let line = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"c1","function":{"name":"f","arguments":"{}"}}]}}]}"#;
+        let chunk = UpstreamChunk::parse(line).unwrap_or_else(|| panic!("a valid chunk: {line}"));
+        folder.feed(&chunk);
+        assert_eq!(folder.tool_calls.len(), 1);
+        let completion = folder.finish("m");
+        let calls = completion["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(calls.len(), 1, "{completion}");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
     }
 }

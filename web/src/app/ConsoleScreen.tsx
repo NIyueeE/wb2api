@@ -13,7 +13,7 @@ import { WelfareDialog, type WelfareTarget } from "../features/WelfareDialog";
 import { useApiResource } from "../hooks/useApiResource";
 import { useLogTail } from "../hooks/useLogTail";
 import { useI18n } from "../i18n";
-import { accountDisplayName } from "../lib/accounts";
+import { accountCanRunWelfare, accountDisplayName } from "../lib/accounts";
 import { errorMessage } from "../lib/errors";
 import { prioritiesForOrder } from "../lib/priority";
 import { Console } from "./Console";
@@ -32,8 +32,10 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
 
   const accountsRes = useApiResource((signal) => api.accounts(signal), 5000);
   const creditsRes = useApiResource((signal) => api.credits(signal), 5000);
-  const settingsRes = useApiResource((signal) => api.settings(signal), 5000);
-  const keysRes = useApiResource((signal) => api.apiKeys(signal), 5000);
+  // Settings and API keys change only through this panel's own mutations,
+  // which refresh them; polling them added requests and re-renders.
+  const settingsRes = useApiResource((signal) => api.settings(signal), 0);
+  const keysRes = useApiResource((signal) => api.apiKeys(signal), 0);
   const configRes = useApiResource((signal) => api.config(signal), 0);
   const statsRes = useApiResource((signal) => api.stats(signal), 5000);
   const throttlesRes = useApiResource((signal) => api.throttles(signal), 5000);
@@ -77,6 +79,8 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const refreshThrottles = throttlesRes.refresh;
   const refreshPool = poolRes.refresh;
   const refreshPending = pendingRes.refresh;
+  const refreshQuotas = quotasRes.refresh;
+  const refreshLogs = logs.refresh;
 
   const onAccountDataChanged = useCallback(() => {
     refreshAccounts();
@@ -117,6 +121,9 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
     refreshStats();
     refreshThrottles();
     refreshPool();
+    refreshPending();
+    refreshQuotas();
+    refreshLogs();
   };
 
   const accountsDataRef = useRef<AccountSummary[] | undefined>(undefined);
@@ -178,17 +185,22 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   const quotas = quotasRes.data;
   const pendingLogins = pendingRes.data?.data ?? [];
   const latestLog = logs.lines[logs.lines.length - 1] ?? null;
-  const stale = [
-    accountsRes,
-    creditsRes,
-    settingsRes,
-    keysRes,
-    statsRes,
-    throttlesRes,
-    poolRes,
-    quotasRes,
-    pendingRes,
-  ].some((resource) => resource.data !== null && resource.error !== null);
+  const stale =
+    [
+      accountsRes,
+      creditsRes,
+      settingsRes,
+      keysRes,
+      statsRes,
+      throttlesRes,
+      poolRes,
+      pendingRes,
+      // Quotas poll only while the drawer is open; an old error must not keep
+      // the stale bar up forever after it closes.
+      ...(diagnosticsOpen ? [quotasRes] : []),
+    ].some((resource) => resource.data !== null && resource.error !== null) ||
+    configRes.error !== null ||
+    (!logs.paused && logs.error !== null);
 
   if (!coreReady) {
     return (
@@ -457,9 +469,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   };
 
   const openWelfareForAll = () => {
-    const eligible = accounts.filter(
-      (account) => account.personalWelfare && account.tasksEnabled,
-    ).length;
+    const eligible = accounts.filter((account) => accountCanRunWelfare(account)).length;
     setWelfareTarget({ uid: null, name: "", eligibleCount: eligible });
   };
 
@@ -535,6 +545,7 @@ export function ConsoleScreen({ onSignOut, onPasswordChanged }: ConsoleScreenPro
   }) => {
     await api.patchSettings(patch);
     refreshSettings();
+    refreshConfig();
   };
 
   return (

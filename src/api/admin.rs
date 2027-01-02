@@ -245,6 +245,7 @@ pub async fn patch_pool(
                 "unknown pool mode {raw:?}: expected manual or auto"
             ));
         };
+        let _settings_write = state.settings_writes.lock().await;
         if let Err(err) = state.panel.set_pool_mode(mode) {
             return server_error(format!("cannot save the pool mode: {err}"));
         }
@@ -930,6 +931,11 @@ pub async fn settings_patch(
         },
         None => None,
     };
+    // Persist and apply under one lock. Persistence is serialized inside the
+    // panel store, but two callers could otherwise apply their in-memory values
+    // in the opposite order and leave the process serving something the file
+    // does not hold until the next restart.
+    let _settings_write = state.settings_writes.lock().await;
     if let Err(err) = state
         .panel
         .set_preferences(models.clone(), pool_mode, patch.welfare_enabled)

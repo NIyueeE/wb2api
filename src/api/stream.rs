@@ -8,7 +8,7 @@
 use serde_json::{Map, Value};
 
 use crate::api::translate::{namespace_attribute, namespace_of, unwrap_custom_input};
-use crate::upstream::sse::UpstreamChunk;
+use crate::upstream::sse::{FallbackSlot, UpstreamChunk, bounded_tool_index, fallback_tool_slot};
 
 /// One client-facing SSE frame.
 ///
@@ -360,32 +360,33 @@ impl AnthropicStreamConverter {
     /// Assembles one tool-call delta.
     fn feed_tool_call(&mut self, call: &Value) -> Vec<Frame> {
         let mut frames = Vec::new();
-        let upstream_index = call
-            .get("index")
-            .and_then(Value::as_u64)
-            .map_or(self.tools.len(), |value| {
-                usize::try_from(value).unwrap_or(usize::MAX)
-            });
-        while self.tools.len() <= upstream_index {
-            self.tools.push(ToolSlot::default());
+        let id_hint = call
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let function = call.get("function");
+        let name = function
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let arguments = function
+            .and_then(|function| function.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let position = self.resolve_tool_position(call, id_hint, name);
+        {
+            let slot = &mut self.tools[position];
+            if let Some(id) = id_hint {
+                slot.id.clear();
+                slot.id.push_str(id);
+            }
+            slot.name.push_str(name);
+            slot.arguments.push_str(arguments);
         }
         // The slot is read into locals first: opening a block needs `&mut self`
         // for the index bookkeeping, which cannot overlap the slot borrow.
         let (has_block, slot_id, slot_name) = {
-            let slot = &mut self.tools[upstream_index];
-            if let Some(id) = call.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                slot.id.clone_from(&id.to_owned());
-            }
-            if let Some(function) = call.get("function") {
-                if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    slot.name.push_str(name);
-                }
-                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                    slot.arguments.push_str(arguments);
-                }
-            }
+            let slot = &self.tools[position];
             (slot.block, slot.id.clone(), slot.name.clone())
         };
         if has_block.is_none() && !slot_name.is_empty() {
@@ -398,13 +399,13 @@ impl AnthropicStreamConverter {
             }
             let index = self.next_index;
             self.next_index += 1;
-            self.tools[upstream_index].block = Some(index);
+            self.tools[position].block = Some(index);
             let id = if slot_id.is_empty() {
                 format!("toolu_{}", uuid::Uuid::new_v4().simple())
             } else {
                 slot_id
             };
-            self.tools[upstream_index].id.clone_from(&id);
+            self.tools[position].id.clone_from(&id);
             frames.push(frame(
                 "content_block_start",
                 serde_json::json!({
@@ -418,8 +419,8 @@ impl AnthropicStreamConverter {
                 }),
             ));
         }
-        if let Some(block) = self.tools[upstream_index].block {
-            let arguments = std::mem::take(&mut self.tools[upstream_index].arguments);
+        if let Some(block) = self.tools[position].block {
+            let arguments = std::mem::take(&mut self.tools[position].arguments);
             if arguments.is_empty() {
                 return frames;
             }
@@ -432,6 +433,36 @@ impl AnthropicStreamConverter {
             ));
         }
         frames
+    }
+
+    /// Picks the slot one tool-call delta belongs to.
+    ///
+    /// A valid upstream index addresses its slot directly; a missing or absurd
+    /// index reuses a slot matched by call id or the latest slot, so a
+    /// continuation delta cannot open a nameless slot that drops its arguments.
+    fn resolve_tool_position(&mut self, call: &Value, id_hint: Option<&str>, name: &str) -> usize {
+        if let Some(index) = bounded_tool_index(call) {
+            while self.tools.len() <= index {
+                self.tools.push(ToolSlot::default());
+            }
+            return index;
+        }
+        let id_match =
+            id_hint.and_then(|id| self.tools.iter().position(|slot| slot.id.as_str() == id));
+        let last_named = self.tools.last().is_some_and(|slot| !slot.name.is_empty());
+        match fallback_tool_slot(
+            id_match,
+            id_hint,
+            !name.is_empty(),
+            self.tools.len(),
+            last_named,
+        ) {
+            FallbackSlot::Existing(position) => position,
+            FallbackSlot::Append => {
+                self.tools.push(ToolSlot::default());
+                self.tools.len() - 1
+            }
+        }
     }
 
     /// Emits the terminal frames once the upstream stream ends.
@@ -813,29 +844,36 @@ impl ResponsesStreamConverter {
     }
 
     /// Picks the upstream index for one tool delta, tolerating a missing one.
+    ///
+    /// The shared fallback keeps the missing-index rule identical to the other
+    /// converters: a valid index addresses its slot, a known call id continues
+    /// that call, and an unnamed continuation stays on the latest slot instead
+    /// of opening one that would drop its arguments. An absurd index is treated
+    /// like a missing one rather than trusted.
     fn resolve_tool_index(&self, call: &Value, raw_name: &str, id_hint: Option<&str>) -> usize {
-        if let Some(index) = call
-            .get("index")
-            .and_then(Value::as_u64)
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
-        {
+        if let Some(index) = bounded_tool_index(call) {
             return index;
         }
-        if let Some(id) = id_hint
-            && let Some(item) = self.tool_calls.iter().find(|item| item.call_id == id)
-        {
-            return item.index;
-        }
-        let next_index = self
+        let id_match =
+            id_hint.and_then(|id| self.tool_calls.iter().position(|item| item.call_id == id));
+        let last_named = self
             .tool_calls
-            .iter()
-            .map(|item| item.index)
-            .max()
-            .map_or(0, |index| index.saturating_add(1));
-        if !raw_name.is_empty() || self.tool_calls.is_empty() {
-            next_index
-        } else {
-            self.tool_calls.last().map_or(0, |item| item.index)
+            .last()
+            .is_some_and(|item| !item.raw_name.is_empty());
+        match fallback_tool_slot(
+            id_match,
+            id_hint,
+            !raw_name.is_empty(),
+            self.tool_calls.len(),
+            last_named,
+        ) {
+            FallbackSlot::Existing(position) => self.tool_calls[position].index,
+            FallbackSlot::Append => self
+                .tool_calls
+                .iter()
+                .map(|item| item.index)
+                .max()
+                .map_or(0, |index| index.saturating_add(1)),
         }
     }
 
@@ -1730,5 +1768,97 @@ mod tests {
                 .any(|frame| frame.event.as_deref() == Some("response.completed")),
             "{frames:?}"
         );
+    }
+
+    #[test]
+    fn an_anthropic_tool_call_continuation_without_an_index_reuses_the_open_block() {
+        let frames = anthropic_frames(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}"#,
+        ]);
+        let starts = frames
+            .iter()
+            .filter(|frame| frame.event.as_deref() == Some("content_block_start"))
+            .count();
+        assert_eq!(starts, 1, "{frames:?}");
+        let deltas: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame.event.as_deref() == Some("content_block_delta"))
+            .map(|frame| frame.data.as_str())
+            .collect();
+        assert_eq!(deltas.len(), 2, "{frames:?}");
+        let joined = deltas.join("");
+        assert!(joined.contains("{\\\"a\\\":"), "{joined}");
+        assert!(joined.contains("1}"), "{joined}");
+    }
+
+    #[test]
+    fn an_anthropic_tool_call_with_a_late_name_and_no_index_keeps_its_arguments() {
+        let frames = anthropic_frames(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"f","arguments":"1}"}}]}}]}"#,
+        ]);
+        let joined = frames
+            .iter()
+            .map(|frame| frame.data.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("\"name\":\"f\""), "{joined}");
+        assert!(
+            joined.contains("\"partial_json\":\"{\\\"a\\\":1}\""),
+            "the buffered arguments are emitted once the block opens: {joined}"
+        );
+    }
+
+    #[test]
+    fn an_absurd_anthropic_tool_index_does_not_grow_the_slot_table() {
+        let frames = anthropic_frames(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"c1","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+        ]);
+        let starts = frames
+            .iter()
+            .filter(|frame| frame.event.as_deref() == Some("content_block_start"))
+            .count();
+        assert_eq!(starts, 1, "{frames:?}");
+        let joined = frames
+            .iter()
+            .map(|frame| frame.data.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("\"partial_json\":\"{}\""), "{joined}");
+    }
+
+    #[test]
+    fn a_responses_tool_call_continuation_without_an_index_reuses_the_open_call() {
+        let frames = responses_frames(
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("response.completed"))
+            .map_or(Value::Null, frame_json);
+        let output = completed["response"]["output"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(output.len(), 1, "{completed}");
+        assert_eq!(output[0]["arguments"], "{\"a\":1}");
+    }
+
+    #[test]
+    fn an_absurd_responses_tool_index_is_treated_as_missing() {
+        let mut converter = ResponsesStreamConverter::new(
+            "logical",
+            crate::api::translate::ResponsesMeta::default(),
+        );
+        converter.feed(&chunk(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":18446744073709551615,"id":"c1","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+        ));
+        assert_eq!(converter.tool_calls.len(), 1);
+        assert_eq!(converter.tool_calls[0].index, 0);
     }
 }

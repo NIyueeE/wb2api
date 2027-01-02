@@ -17,6 +17,11 @@ use super::sanitize::{sanitize_messages, sanitize_tools};
 /// does not list is rejected upstream with `11150`, so a client with a fixed
 /// picker is mapped to the model's default instead of being sent a level that
 /// cannot run.
+///
+/// The table mirrors the bundled China snapshot (`crate::catalog::bundled`) as
+/// refreshed on 2027-01-02. A consistency test iterates that snapshot and fails
+/// when the two disagree, so a future refresh cannot silently leave dispatch
+/// behind.
 #[derive(Debug, Clone, Copy)]
 struct ReasoningSpec {
     /// The levels the model accepts, when it is selectable.
@@ -54,7 +59,7 @@ const DEEPSEEK_FLASH: ReasoningSpec = ReasoningSpec {
     supported: &["low", "high", "max"],
     default: Some("high"),
     fixed: None,
-    can_disable: None,
+    can_disable: Some(true),
 };
 const DEEPSEEK_PRO: ReasoningSpec = ReasoningSpec {
     supported: &["high", "xhigh"],
@@ -66,8 +71,64 @@ const GLM_53: ReasoningSpec = ReasoningSpec {
     supported: &["low", "high", "max"],
     default: Some("high"),
     fixed: None,
+    can_disable: Some(false),
+};
+const GLM_54: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
     can_disable: Some(true),
 };
+const KIMI_K3_2_FLASH: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "medium", "high", "xhigh", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const KIMI_K3_1_PRO: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const KIMI_K3_2: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+const MINIMAX: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "medium", "high", "xhigh", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const MINIMAX_M31_FLASH: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "medium", "high", "xhigh", "max"],
+    default: Some("max"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const QWEN4_MAX: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "xhigh"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const STEP_5: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "medium", "high", "xhigh", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(false),
+};
+const KIMI_K28: ReasoningSpec = ReasoningSpec {
+    supported: &["low", "high", "max"],
+    default: Some("high"),
+    fixed: None,
+    can_disable: Some(true),
+};
+// Historical contracts kept for clients that still name retired ids: the
+// advertised list is a display filter, so an old id can still be called.
 const GLM_52: ReasoningSpec = ReasoningSpec {
     supported: &["high", "xhigh"],
     default: Some("high"),
@@ -80,30 +141,34 @@ const KIMI_K3: ReasoningSpec = ReasoningSpec {
     fixed: None,
     can_disable: Some(true),
 };
-const KIMI_K28: ReasoningSpec = ReasoningSpec {
-    supported: &["low", "high", "max"],
-    default: Some("high"),
-    fixed: None,
-    can_disable: Some(true),
-};
 const FIXED_MEDIUM: ReasoningSpec = ReasoningSpec {
     supported: &[],
-    default: Some("medium"),
+    default: None,
     fixed: Some("medium"),
+    can_disable: None,
+};
+const FIXED_HIGH: ReasoningSpec = ReasoningSpec {
+    supported: &[],
+    default: None,
+    fixed: Some("high"),
     can_disable: None,
 };
 
 /// The known reasoning contract of one model, when the catalogue knows it.
+///
+/// The first block is the 2027-01-02 bundled catalogue (25 ids); the second
+/// keeps the historical ids clients may still call. Current ids must match the
+/// snapshot metadata exactly — see `the_reasoning_map_matches_the_bundled_catalogue`.
 fn reasoning_spec(model: &str) -> Option<&'static ReasoningSpec> {
     let name = model.trim().to_ascii_lowercase();
     let spec = match name.as_str() {
-        "hy4free" | "hy4std" | "hy4-preview" | "hy4-preview-f" | "hy4-preview-x" => &HY4,
-        "hy3" | "hy3-x" => &HY3,
-        "deepseek-v4.1-flash" => &DEEPSEEK_FLASH,
-        "deepseek-v4-pro" | "deepseek-v4-flash" => &DEEPSEEK_PRO,
-        "glm-5.3" | "glm-5.3-flash" => &GLM_53,
-        "glm-5.2" => &GLM_52,
-        "glm-5.1"
+        // Current bundled catalogue (2027-01-02). Historical ids that share a
+        // contract are merged into the same arm so the table has one owner per
+        // behaviour rather than duplicate arms.
+        "fast-model"
+        | "balanced-model"
+        | "deep-model"
+        | "glm-5.1"
         | "glm-5.0-turbo"
         | "glm-5v-turbo"
         | "glm-4.6v"
@@ -112,9 +177,28 @@ fn reasoning_spec(model: &str) -> Option<&'static ReasoningSpec> {
         | "kimi-k2.5"
         | "kimi-k2-thinking"
         | "hunyuan-2.0-instruct" => &FIXED_MEDIUM,
-        "kimi-k3-1" => &KIMI_K3,
+        "mimo-v2.6-pro" => &FIXED_HIGH,
+        "hy4std" | "hy4.1-flash" | "hy4.1-flash-paid" | "hy4free" | "hy4-preview"
+        | "hy4-preview-f" | "hy4-preview-x" => &HY4,
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-paid" => &DEEPSEEK_FLASH,
+        "deepseek-v4-pro" | "deepseek-v4-flash" => &DEEPSEEK_PRO,
+        "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flash-paid" | "glm-5.3-flashx" => &GLM_53,
+        "glm-5.4" => &GLM_54,
+        "kimi-k3.2-flash" => &KIMI_K3_2_FLASH,
+        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => &KIMI_K3_1_PRO,
+        "kimi-k3-2" => &KIMI_K3_2,
         "kimi-k2.8-preview" => &KIMI_K28,
-        _ if name.starts_with("minimax-") => &FIXED_MEDIUM,
+        "minimax-m3.1-flash" => &MINIMAX_M31_FLASH,
+        "minimax-m4" | "minimax-m4-highspeed" => &MINIMAX,
+        "qwen4-max" => &QWEN4_MAX,
+        "step-5" => &STEP_5,
+        // Historical ids, not in the 2027-01-02 catalogue.
+        "hy3" | "hy3-x" => &HY3,
+        "glm-5.2" => &GLM_52,
+        "kimi-k3-1" => &KIMI_K3,
+        // Any other minimax id still accepts the five published levels; the
+        // old fixed-medium wildcard would silently downgrade valid choices.
+        _ if name.starts_with("minimax-") => &MINIMAX,
         _ => return None,
     };
     Some(spec)
@@ -1999,7 +2083,7 @@ mod tests {
     #[test]
     fn kimi_tool_schema_refs_are_inlined() {
         let out = body(
-            r##"{"model":"kimi-k3-1","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"$ref":"#/$defs/query"}},"$defs":{"query":{"type":"object","properties":{"text":{"type":"string"}}}}}}}],"messages":[{"role":"user","content":"hi"}]}"##,
+            r##"{"model":"kimi-k3-2","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"q":{"$ref":"#/$defs/query"}},"$defs":{"query":{"type":"object","properties":{"text":{"type":"string"}}}}}}}],"messages":[{"role":"user","content":"hi"}]}"##,
         );
         let parameters = &out["tools"][0]["function"]["parameters"];
         assert_eq!(parameters["properties"]["q"]["type"], "object");
@@ -2048,7 +2132,7 @@ mod tests {
     #[test]
     fn reasoning_is_mirrored_for_the_models_that_read_it() {
         let out = body(
-            r#"{"model":"kimi-k3-1","messages":[
+            r#"{"model":"kimi-k3-2","messages":[
                 {"role":"user","content":"one"},
                 {"role":"assistant","content":"answer","reasoning_content":"thought"},
                 {"role":"user","content":"two"}
@@ -2088,17 +2172,132 @@ mod tests {
         );
         assert_eq!(out["reasoning_effort"], "high");
         let supported = body(
-            r#"{"model":"kimi-k3-1","reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"kimi-k3-2","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(supported["reasoning_effort"], "xhigh");
-        let disabled_ok = body(
+        assert_eq!(supported["reasoning_effort"], "max");
+        let cannot_disable = body(
             r#"{"model":"glm-5.3","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(disabled_ok["reasoning_effort"], "none");
-        let cannot_disable = body(
-            r#"{"model":"hy4free","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
-        );
         assert_eq!(cannot_disable["reasoning_effort"], "high");
+        let disabled_ok = body(
+            r#"{"model":"glm-5.4","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(disabled_ok["reasoning_effort"], "none");
+        let hy4_cannot_disable = body(
+            r#"{"model":"hy4.1-flash","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(hy4_cannot_disable["reasoning_effort"], "high");
+    }
+
+    /// The dispatch table and the bundled catalogue must not drift apart again.
+    #[test]
+    fn the_reasoning_map_matches_the_bundled_catalogue() {
+        let entries = crate::catalog::bundled(crate::realm::Realm::Cn);
+        assert_eq!(
+            entries.len(),
+            25,
+            "the bundled snapshot is the current list"
+        );
+        for entry in &entries {
+            let spec = reasoning_spec(&entry.id)
+                .unwrap_or_else(|| panic!("no reasoning spec for bundled model {}", entry.id));
+            let supported: Vec<&str> = entry.reasoning_efforts.iter().map(String::as_str).collect();
+            assert_eq!(
+                spec.supported,
+                supported.as_slice(),
+                "selectable efforts disagree for {}",
+                entry.id
+            );
+            assert_eq!(
+                spec.fixed.map(str::to_owned),
+                entry.reasoning_fixed_effort,
+                "fixed effort disagrees for {}",
+                entry.id
+            );
+            assert_eq!(
+                spec.default.map(str::to_owned),
+                entry.reasoning_default_effort,
+                "default effort disagrees for {}",
+                entry.id
+            );
+            assert_eq!(
+                spec.can_disable, entry.reasoning_can_disable,
+                "canDisableThinking disagrees for {}",
+                entry.id
+            );
+            let fallback = spec
+                .fallback()
+                .unwrap_or_else(|| panic!("no fallback level for {}", entry.id));
+            assert!(
+                spec.supported.contains(&fallback) || spec.fixed == Some(fallback),
+                "{} falls back to {fallback}, which it does not accept",
+                entry.id
+            );
+        }
+    }
+
+    /// What a request for every bundled model actually does on the wire.
+    #[test]
+    fn the_reasoning_dispatch_matches_the_bundled_catalogue() {
+        let entries = crate::catalog::bundled(crate::realm::Realm::Cn);
+        for entry in &entries {
+            let spec = reasoning_spec(&entry.id)
+                .unwrap_or_else(|| panic!("no reasoning spec for bundled model {}", entry.id));
+            let fallback = spec
+                .fallback()
+                .unwrap_or_else(|| panic!("no fallback level for {}", entry.id));
+            for level in &entry.reasoning_efforts {
+                let out = body(&format!(
+                    r#"{{"model":"{}","reasoning_effort":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                    entry.id, level
+                ));
+                assert_eq!(
+                    out["reasoning_effort"].as_str(),
+                    Some(level.as_str()),
+                    "{} must keep supported level {level}",
+                    entry.id
+                );
+            }
+            if let Some(fixed) = &entry.reasoning_fixed_effort {
+                for requested in ["low", "medium", "high", "max"] {
+                    let out = body(&format!(
+                        r#"{{"model":"{}","reasoning_effort":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                        entry.id, requested
+                    ));
+                    assert_eq!(
+                        out["reasoning_effort"].as_str(),
+                        Some(fixed.as_str()),
+                        "{} must pin {requested} to {fixed}",
+                        entry.id
+                    );
+                }
+            }
+            let unsupported = body(&format!(
+                r#"{{"model":"{}","reasoning_effort":"not-a-level","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                entry.id
+            ));
+            assert_eq!(
+                unsupported["reasoning_effort"].as_str(),
+                Some(fallback),
+                "{} must map an unsupported level to its default",
+                entry.id
+            );
+            let thinking_off = body(&format!(
+                r#"{{"model":"{}","reasoning_effort":"none","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                entry.id
+            ));
+            let expected_off = if entry.reasoning_can_disable == Some(false) {
+                fallback
+            } else {
+                "none"
+            };
+            assert_eq!(
+                thinking_off["reasoning_effort"].as_str(),
+                Some(expected_off),
+                "{} thinking-off mapping",
+                entry.id
+            );
+        }
     }
 
     #[test]

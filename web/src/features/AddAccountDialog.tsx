@@ -1,4 +1,4 @@
-import { AlertCircle, ExternalLink, FileJson, Upload, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, ExternalLink, FileJson, Upload, X } from "lucide-react";
 import { type ChangeEvent, type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { ApiError, api } from "../api/client";
@@ -8,7 +8,7 @@ import { Dialog } from "../components/Dialog";
 import { useToast } from "../components/Toast";
 import { Button, IconButton, Segmented, Spinner } from "../components/ui";
 import { useI18n } from "../i18n";
-import { errorMessage } from "../lib/errors";
+import { errorMessage, isTransientPollError } from "../lib/errors";
 
 type AddTab = "device" | "import";
 
@@ -25,6 +25,8 @@ export interface AddAccountDialogProps {
 }
 
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const POLL_INTERVAL_MS = 1500;
+const POLL_RETRY_MAX_MS = 10_000;
 
 function safeAuthUrl(value: string): boolean {
   const trimmed = value.trim();
@@ -54,6 +56,7 @@ export function AddAccountDialog({
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
 
   const [importText, setImportText] = useState("");
   const [fileName, setFileName] = useState<string | null>(null);
@@ -78,6 +81,7 @@ export function AddAccountDialog({
     setStarting(false);
     setCancelling(false);
     setDeviceError(null);
+    setPollWarning(null);
     setImportText("");
     setFileName(null);
     setImportError(null);
@@ -121,6 +125,7 @@ export function AddAccountDialog({
     }
     let cancelled = false;
     let timer: number | null = null;
+    let retryDelay = POLL_INTERVAL_MS;
 
     const poll = async () => {
       try {
@@ -128,8 +133,10 @@ export function AddAccountDialog({
         if (cancelled) {
           return;
         }
+        retryDelay = POLL_INTERVAL_MS;
+        setPollWarning(null);
         if (result.status === "pending") {
-          timer = window.setTimeout(() => void poll(), 1500);
+          timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
           return;
         }
         setStatus(result);
@@ -144,10 +151,20 @@ export function AddAccountDialog({
           onCloseRef.current();
         }
       } catch (caught) {
-        if (!cancelled) {
-          setDeviceError(errorMessage(caught));
-          setStatus(null);
+        if (cancelled) {
+          return;
         }
+        // A transport/5xx blip must not strand a login that is still pending
+        // upstream: keep polling with a short backoff and say so in the panel.
+        if (isTransientPollError(caught)) {
+          setPollWarning(errorMessage(caught));
+          retryDelay = Math.min(retryDelay * 2, POLL_RETRY_MAX_MS);
+          timer = window.setTimeout(() => void poll(), retryDelay);
+          return;
+        }
+        setPollWarning(null);
+        setDeviceError(errorMessage(caught));
+        setStatus(null);
       }
     };
 
@@ -175,6 +192,7 @@ export function AddAccountDialog({
     }
     setStarting(true);
     setDeviceError(null);
+    setPollWarning(null);
     setStatus(null);
     try {
       const started = await api.startLogin(targetUid ?? undefined);
@@ -194,6 +212,7 @@ export function AddAccountDialog({
     }
     setCancelling(true);
     setDeviceError(null);
+    setPollWarning(null);
     try {
       if (login) {
         try {
@@ -213,6 +232,7 @@ export function AddAccountDialog({
 
   const resume = (entry: PendingLogin) => {
     setDeviceError(null);
+    setPollWarning(null);
     setLogin({
       state: entry.state,
       authUrl: entry.authUrl,
@@ -379,6 +399,15 @@ export function AddAccountDialog({
                   <div className="form-error" role="alert">
                     <AlertCircle size={14} aria-hidden="true" />
                     <span>{statusText}</span>
+                  </div>
+                ) : null}
+                {pollWarning && status?.status === "pending" ? (
+                  <div className="notice notice-warn" role="status">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>
+                      {t("addAccount.pollRetrying")}
+                      <span className="muted"> ({pollWarning})</span>
+                    </span>
                   </div>
                 ) : null}
                 <div className="dialog-actions">

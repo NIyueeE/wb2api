@@ -385,11 +385,20 @@ impl CatTravel {
                 });
             }
         };
-        let state = status
+        // A missing state is a malformed answer, not a completed day: report it
+        // so the routine retries instead of recording travel as done.
+        let Some(state) = status
             .get("state")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
+            .filter(|state| !state.is_empty())
+        else {
+            return Ok(RoutineOutcome {
+                ok: false,
+                message: "查询旅行状态失败: 响应缺少 state".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        };
+        let state = state.to_owned();
 
         if state == "arrived" {
             if !claim {
@@ -400,34 +409,7 @@ impl CatTravel {
                     ..RoutineOutcome::default()
                 });
             }
-            let claim_url = format!("{base}/activity/growth/buddy/travel/claim");
-            let payload = self
-                .client
-                .post_json(&claim_url, &headers, Some(b"{}"))
-                .await?;
-            if !envelope_ok(&payload) {
-                return Ok(RoutineOutcome {
-                    ok: false,
-                    action: "claim".to_owned(),
-                    message: format!(
-                        "旅行归来领奖失败: {}",
-                        envelope_message(&payload, "上游返回错误")
-                    ),
-                    ..RoutineOutcome::default()
-                });
-            }
-            let credit = payload
-                .get("data")
-                .and_then(|data| data.get("reward_credit"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0);
-            return Ok(RoutineOutcome {
-                ok: true,
-                action: "claim".to_owned(),
-                credit,
-                message: format!("旅行归来领奖成功，获得 {credit} 积分"),
-            });
+            return self.claim_arrived(&base, &headers).await;
         }
 
         if state == "idle" {
@@ -446,11 +428,56 @@ impl CatTravel {
             return self.depart(&base, &headers).await;
         }
 
+        if state == "traveling" {
+            return Ok(RoutineOutcome {
+                ok: true,
+                action: "traveling".to_owned(),
+                message: "猫猫正在旅行途中，请稍后再来查看".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        }
+
         Ok(RoutineOutcome {
             ok: true,
             action: state.clone(),
             message: format!("当前状态: {state}"),
             ..RoutineOutcome::default()
+        })
+    }
+
+    /// Claims the reward for a trip that has already arrived.
+    async fn claim_arrived(
+        &self,
+        base: &str,
+        headers: &[(String, String)],
+    ) -> Result<RoutineOutcome> {
+        let claim_url = format!("{base}/activity/growth/buddy/travel/claim");
+        let payload = self
+            .client
+            .post_json(&claim_url, headers, Some(b"{}"))
+            .await?;
+        if !envelope_ok(&payload) {
+            return Ok(RoutineOutcome {
+                ok: false,
+                action: "claim".to_owned(),
+                message: format!(
+                    "旅行归来领奖失败: {}",
+                    envelope_message(&payload, "上游返回错误")
+                ),
+                ..RoutineOutcome::default()
+            });
+        }
+        let credit = payload
+            .get("data")
+            .and_then(|data| data.get("reward_credit"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        Ok(RoutineOutcome {
+            ok: true,
+            action: "claim".to_owned(),
+            credit,
+            message: format!("旅行归来领奖成功，获得 {credit} 积分"),
         })
     }
 
@@ -584,7 +611,15 @@ impl BuddyBox {
                 });
             }
         };
-        let affordable = quota.get("affordable").and_then(Value::as_u64).unwrap_or(0);
+        // A missing count is a malformed answer: report failure so the routine
+        // retries instead of recording the day as done on a schema change.
+        let Some(affordable) = affordable_boxes(&quota) else {
+            return Ok(RoutineOutcome {
+                ok: false,
+                message: "查询盲盒配额失败: 响应缺少 affordable".to_owned(),
+                ..RoutineOutcome::default()
+            });
+        };
         if affordable == 0 {
             return Ok(RoutineOutcome {
                 ok: true,
@@ -634,6 +669,25 @@ impl BuddyBox {
             ),
             ..RoutineOutcome::default()
         })
+    }
+}
+
+/// The number of affordable blind boxes in one quota answer.
+///
+/// Accepts the integer the upstream normally sends, a whole-number float and a
+/// numeric string, matching the lenient coercion used for quota numbers
+/// elsewhere. A missing or non-numeric count is `None` so the routine reports a
+/// failure and retries instead of silently reading it as zero.
+fn affordable_boxes(quota: &Value) -> Option<u64> {
+    match quota.get("affordable")? {
+        Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+                .and_then(|value| format!("{value:.0}").parse::<u64>().ok())
+        }),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
     }
 }
 
@@ -1029,5 +1083,21 @@ mod tests {
             CheckinActivity::Unknown,
             "a missing active flag must not count as open"
         );
+    }
+
+    #[test]
+    fn a_missing_box_quota_is_unknown_rather_than_zero() {
+        let boxes = |body: &str| {
+            affordable_boxes(
+                &serde_json::from_str::<Value>(body).unwrap_or_else(|err| panic!("{err}")),
+            )
+        };
+        assert_eq!(boxes(r#"{"affordable":3}"#), Some(3));
+        assert_eq!(boxes(r#"{"affordable":0}"#), Some(0));
+        assert_eq!(boxes(r#"{"affordable":2.0}"#), Some(2));
+        assert_eq!(boxes(r#"{"affordable":"4"}"#), Some(4));
+        assert_eq!(boxes(r#"{"max_open_count":1}"#), None);
+        assert_eq!(boxes(r#"{"affordable":null}"#), None);
+        assert_eq!(boxes(r#"{"affordable":-1}"#), None);
     }
 }

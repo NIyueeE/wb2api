@@ -149,8 +149,13 @@ impl Settings {
     /// Layers a `config.json` on top of the defaults.
     fn apply_config_file(&mut self) {
         let path = self.config_path();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!("cannot read {}: {err}", path.display());
+                return;
+            }
         };
         match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(value) => {
@@ -233,38 +238,22 @@ impl Settings {
             }
             "api_keys" => {
                 if let Some(list) = value.as_array() {
-                    self.api_keys = list
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    self.api_keys = cleaned_list(list);
                 }
             }
             "admin_keys" => {
                 if let Some(list) = value.as_array() {
-                    self.admin_keys = list
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    self.admin_keys = cleaned_list(list);
                 }
             }
             "models" | "advertised_models" => {
                 if let Some(list) = value.as_array() {
-                    self.advertised_models = list
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    self.advertised_models = cleaned_list(list);
                 }
             }
             "cors_origins" => {
                 if let Some(list) = value.as_array() {
-                    self.cors_origins = list
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    self.cors_origins = cleaned_list(list);
                 }
             }
             "max_concurrent_chat" => {
@@ -288,6 +277,20 @@ impl Settings {
             _ => {}
         }
     }
+}
+
+/// Trims and drops empty entries from a configured string list.
+///
+/// `models`, API keys and CORS origins arrive as arrays in `config.json`; an
+/// entry like `" glm-5.3 "` would otherwise advertise nothing, unlike the same
+/// value through `WB_MODELS` or the panel.
+fn cleaned_list(list: &[serde_json::Value]) -> Vec<String> {
+    list.iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Reads a `WB_`-prefixed string variable.
@@ -355,6 +358,21 @@ mod tests {
             vec!["hy3".to_owned(), "glm-5*".to_owned()]
         );
         assert_eq!(settings.max_concurrent_chat, 16);
+    }
+
+    #[test]
+    fn configured_lists_are_trimmed_and_empties_dropped() {
+        let mut settings = Settings::default();
+        settings.set(
+            "models",
+            &serde_json::json!([" glm-5.3 ", "", "  ", "fast-model"]),
+        );
+        settings.set("api_keys", &serde_json::json!([" key-one ", ""]));
+        assert_eq!(
+            settings.advertised_models,
+            vec!["glm-5.3".to_owned(), "fast-model".to_owned()]
+        );
+        assert_eq!(settings.api_keys, vec!["key-one".to_owned()]);
     }
 
     #[test]
