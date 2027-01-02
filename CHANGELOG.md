@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2027-01-02
+
 ### Added
 
 - **Quota and cooldown waits tick live in the console.** The account row, its

@@ -48,7 +48,7 @@ the scope was later extended for the planned control panel:
   auto-mode billing sweep is what is under test, `WB_POOL_MODE=manual`. A manual
   `/admin/welfare` run is a separate decision because it can claim rewards.
 - The license is MIT. Releases are `v*` tags; the manifest and current release
-  are `0.1.5` (`v0.1.5`, 2026-12-31); `v0.1.4`, `v0.1.3`, `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
+  are `0.1.6` (`v0.1.6`, 2027-01-02); `v0.1.5`, `v0.1.4`, `v0.1.3`, `v0.1.2`, `v0.1.1` and `v0.1.0` were earlier public
   releases. The repository, release assets and GHCR image are public.
 - Configuration is environment variables plus an optional `config.json`, read
   once at startup. Runtime state is JSON under `accounts/`; there is no
@@ -66,7 +66,14 @@ the scope was later extended for the planned control panel:
 
 ## Current state (2027-01-02)
 
-- **A pre-release audit and hardening pass (unreleased).** Four read-only
+- **v0.1.6 is the current release (2027-01-02).** The 2027-01-02 pass covered
+  the model manager's current-catalogue view, thinking-effort metadata and
+  snapshot refresh; live quota/cooldown countdowns; login-expiry hardening; and
+  the four-way pre-release audit described below. Tests at this point: **607
+  unit + 120 router + 5 CLI + 75 Bun**; `just verify` and `just check` passed.
+  Version is `0.1.6` in `Cargo.toml`, `Cargo.lock` and `web/package.json`;
+  `CHANGELOG.md` has the dated section.
+- **Pre-release audit and hardening (v0.1.6).** Four read-only
   subagents reviewed auth/scheduling, HTTP/streaming, the console and
   config/catalogue against the current tree; verified findings were fixed.
   Streaming pumps now cancel on client disconnect and release the chat permit
@@ -88,7 +95,7 @@ the scope was later extended for the planned control panel:
   accounting, credit coverage, never-refreshed detail, cached Intl formatters,
   open-only menu listeners and event-driven settings/key polling.
 - **The model manager surfaces input modalities and thinking-effort controls
-  (unreleased).** A live `/v3/config` read on 2027-01-02 showed all 25
+  (v0.1.6).** A live `/v3/config` read on 2027-01-02 showed all 25
   advertised CLI models accepting images (`supportsImages: true`) and carrying
   a per-model `reasoning` object: 21 publish `supportedEfforts` (11×
   `low/high/max`, 1× `low/high/xhigh`, 5× `low/medium/high/xhigh/max`, 1×
@@ -103,7 +110,7 @@ the scope was later extended for the planned control panel:
   2027-01-02 live fetch to the 25 models it listed (all priced, one free), so
   it now carries the same controls for every row it contains.
 - **The model manager reflects the current catalogue and marks stale selections
-  (unreleased).** The advertised-models dialog expands `prefix*` rules and
+  (v0.1.6).** The advertised-models dialog expands `prefix*` rules and
   resolves the saved list against the catalogue: entries that match nothing
   appear in a separate expired section (labelled “no longer offered” against a
   live fetch, “not found” against a last-known or bundled fallback) with their
@@ -116,7 +123,7 @@ the scope was later extended for the planned control panel:
   and `/v1/models` keeps intersecting any saved list with the current
   catalogue, so it can never advertise a model the catalogue does not hold.
 - **Login expiry was investigated against the live upstream and the renewal /
-  revalidation path hardened (unreleased).** Live probes: a valid refresh
+  revalidation path hardened (v0.1.6).** Live probes: a valid refresh
   succeeds with the current request headers; the access token lives 28 days and
   the refresh token is a sliding 30-day Keycloak `Offline` token (new `iat/exp`
   = refresh time + 30 days); a dead refresh token is refused as HTTP 401 JSON
@@ -156,7 +163,7 @@ the scope was later extended for the planned control panel:
   `githooks/check-docs`, `bun run check`, the full Rust test suite, `cargo
   clippy` and the dependency audits passed.
 
-- **v0.1.5 is the current release (2026-12-31).** Login-expiry hardening and
+- **v0.1.5 was the previous release (2026-12-31).** Login-expiry hardening and
   the re-login entry. Token renewal is its own minute pass outside the welfare switch,
   opens an hour before expiry, and also refreshes an expired-but-refreshable
   token before dispatch. A refresh the upstream refuses marks the account
@@ -1137,7 +1144,7 @@ Verification records below are chronological snapshots of the tree at their
 date. Names and UI arrangements in older records describe the state then; the
 Current state section above is authoritative for the current tree.
 
-## Verification record (2027-01-02 pre-release audit)
+## Verification record (2027-01-02 v0.1.6 preparation)
 
 - **Independent review.** Four read-only subagents audited auth/scheduling,
   HTTP/streaming, the console and config/catalogue; findings were re-checked
@@ -1151,6 +1158,10 @@ Current state section above is authoritative for the current tree.
   unmaintained warning), `cargo deny check` (advisories/bans/licenses/sources
   ok) and `cargo clippy --all-targets --all-features -- -D warnings` passed. No
   live upstream account, welfare run or model call was made in this audit pass.
+- **Release prep.** Version `0.1.6` is in `Cargo.toml`, `Cargo.lock` and
+  `web/package.json`; `CHANGELOG.md` has exactly one dated
+  `## [0.1.6] - 2027-01-02` section with an empty `[Unreleased]`. README,
+  release/deploy/usage/panel docs carry `0.1.6` and the current-release date.
 
 ## Verification record (2027-01-02 model manager catalogue alignment)
 

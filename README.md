@@ -118,8 +118,8 @@ What the crate does:
 - Configuration is operator environment variables and an optional `config.json`,
   plus panel-managed state (`accounts/panel/settings.json`); runtime state is
   JSON under `accounts/`. There is no database.
-- The license is MIT. Releases are `v*` tags; the manifest is `0.1.5`, the
-  current release is `v0.1.5` (2026-12-31), and `v0.1.0` is the first release.
+- The license is MIT. Releases are `v*` tags; the manifest is `0.1.6`, the
+  current release is `v0.1.6` (2027-01-02), and `v0.1.0` is the first release.
   The repository, release assets and GHCR image are public.
 
 ## Features
