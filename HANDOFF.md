@@ -1162,6 +1162,15 @@ Current state section above is authoritative for the current tree.
   `web/package.json`; `CHANGELOG.md` has exactly one dated
   `## [0.1.6] - 2027-01-02` section with an empty `[Unreleased]`. README,
   release/deploy/usage/panel docs carry `0.1.6` and the current-release date.
+- **Release outcome.** The tag `v0.1.6` was pushed after the explicit human
+  request. GitHub release run `53289737525` completed successfully and
+  published the five archives, checksums, SBOM, attestations and GHCR image;
+  the release is marked Latest. The `main` CI run `53289723880` also passed.
+- **Startup safety smoke.** A 0.1.6 debug binary started against an occupied
+  port exited with `cannot bind … Address already in use` and left the
+  temporary accounts directory empty — no `auth.json` was minted. With a
+  malformed `auth.json` it exited with `malformed password record` and left the
+  file byte-identical.
 
 ## Verification record (2027-01-02 model manager catalogue alignment)
 
